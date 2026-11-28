@@ -264,8 +264,28 @@ export interface DomainPack {
   prompts: PackPrompts;
   analysis_areas: PackAnalysisAreas;
   profile_schema: PackProfileSchema;
+  // Revision history, server-owned: the server strips both from a PUT body
+  // and applies the bump itself, so a client round-tripping a pack through a
+  // form cannot wipe the log. Absent on a pack that has never been edited.
+  revision?: number;
+  revisions?: PackRevision[];
   created_at: string;
   updated_at: string;
+}
+
+// PackRevision is one entry in a Playbook's change log.
+export interface PackRevision {
+  revision: number;
+  // 'user' for a direct edit, 'ask_session' for an approved proposal from a
+  // conversation (which also carries session_id / proposal_id).
+  origin: string;
+  actor_sub?: string;
+  session_id?: string;
+  proposal_id?: string;
+  summary?: string;
+  area_ids?: string[];
+  before?: PackAnalysisArea[];
+  created_at: string;
 }
 
 export interface PackCategory {
@@ -1806,6 +1826,12 @@ export interface AskRequest {
   // Sent on the first turn of a seeded conversation ({type,id} only — the server
   // hydrates the grounding text and persists it on the session).
   seed_context?: { type: string; id: string };
+  // The conversation surface for a NEW session; omitted means `ask`, which is
+  // what every session before the field existed is. On a follow-up turn the
+  // server only checks it against the session's own surface.
+  surface?: string;
+  // Which data source the turn is about. Omitted lets the server choose.
+  datasource_id?: string;
 }
 
 export interface AskSuggestionsResponse {
