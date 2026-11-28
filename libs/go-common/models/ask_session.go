@@ -29,9 +29,19 @@ type AskSession struct {
 	// is given and the system prompt it runs under are derived from the
 	// session rather than from the request that arrived. Read it through
 	// EffectiveSurface, never directly — absent means Ask.
-	Surface   string    `bson:"surface,omitempty" json:"surface,omitempty"`
-	CreatedAt time.Time `bson:"created_at" json:"created_at"`
-	UpdatedAt time.Time `bson:"updated_at" json:"updated_at"`
+	Surface string `bson:"surface,omitempty" json:"surface,omitempty"`
+	// DatasourceID is the data source this conversation is about, when it is
+	// about one — persisted at creation and never changed, so a follow-up
+	// turn cannot be pointed at a different one by a request.
+	//
+	// Absent means "not pinned": the turn resolves whichever data source its
+	// own request names, which is what a conversation that answers questions
+	// across a project's sources wants. A surface whose whole subject is one
+	// data source pins it here instead, because a conversation reopened from
+	// a history list carries no URL with it.
+	DatasourceID string    `bson:"datasource_id,omitempty" json:"datasource_id,omitempty"`
+	CreatedAt    time.Time `bson:"created_at" json:"created_at"`
+	UpdatedAt    time.Time `bson:"updated_at" json:"updated_at"`
 }
 
 // Ask conversation surfaces. A surface decides which tools the model is
