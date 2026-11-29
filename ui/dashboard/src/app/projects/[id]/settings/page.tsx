@@ -16,33 +16,8 @@ import { LLMProvidersPanel } from '@/components/projects/LLMProvidersPanel';
 import { LayerModelsPanel } from '@/components/projects/LayerModelsPanel';
 import { useLLMConfig } from '@/components/projects/useLLMConfig';
 import { api, Project } from '@/lib/api';
+import { DEFAULT_LANGUAGE, languageOptionsFor } from '@/lib/languages';
 
-// Output language choices rendered into prompt {{LANGUAGE}} substitutions
-// on the agent + API side. The wire format is the human-readable name
-// (the agent splices it directly into prompt text), so the value strings
-// must match what the prompt directive expects.
-const OUTPUT_LANGUAGE_OPTIONS = [
-  { value: 'English',    label: 'English' },
-  { value: 'Turkish',    label: 'Türkçe (Turkish)' },
-  { value: 'German',     label: 'Deutsch (German)' },
-  { value: 'Spanish',    label: 'Español (Spanish)' },
-  { value: 'French',     label: 'Français (French)' },
-  { value: 'Italian',    label: 'Italiano (Italian)' },
-  { value: 'Portuguese', label: 'Português (Portuguese)' },
-  { value: 'Dutch',      label: 'Nederlands (Dutch)' },
-  { value: 'Polish',     label: 'Polski (Polish)' },
-  { value: 'Russian',    label: 'Русский (Russian)' },
-  { value: 'Arabic',     label: 'العربية (Arabic)' },
-  { value: 'Hebrew',     label: 'עברית (Hebrew)' },
-  { value: 'Japanese',   label: '日本語 (Japanese)' },
-  { value: 'Korean',     label: '한국어 (Korean)' },
-  { value: 'Chinese (Simplified)',   label: '简体中文 (Chinese — Simplified)' },
-  { value: 'Chinese (Traditional)',  label: '繁體中文 (Chinese — Traditional)' },
-  { value: 'Hindi',      label: 'हिन्दी (Hindi)' },
-  { value: 'Indonesian', label: 'Bahasa Indonesia (Indonesian)' },
-  { value: 'Vietnamese', label: 'Tiếng Việt (Vietnamese)' },
-  { value: 'Thai',       label: 'ไทย (Thai)' },
-];
 
 // Validation verdicts that can qualify an insight for recommendation
 // generation (Advanced → Recommendation eligibility). Values mirror the
@@ -83,7 +58,7 @@ export default function ProjectSettingsPage() {
   // Output language for narrative fields (insight names/descriptions,
   // recommendation titles, /ask answers). Default "English" maps to the
   // legacy behavior — empty Project.Language on the wire.
-  const [language, setLanguage] = useState<string>('English');
+  const [language, setLanguage] = useState<string>(DEFAULT_LANGUAGE);
   const [savingGeneral, setSavingGeneral] = useState(false);
 
   // Profile tab state
@@ -177,7 +152,7 @@ export default function ProjectSettingsPage() {
         setAiConfigManaged(appConfig.ai_config_managed);
         setName(proj.name);
         setDescription(proj.description || '');
-        setLanguage(proj.language || 'English');
+        setLanguage(proj.language || DEFAULT_LANGUAGE);
         setValidationEnabled(proj.validation_enabled !== false);
         setSmartOverflowEnabled(proj.smart_overflow_enabled !== false);
         setClarifyingQuestionsEnabled(proj.clarifying_questions_enabled !== false);
@@ -244,7 +219,7 @@ export default function ProjectSettingsPage() {
       // compare against the displayed language (project.language ||
       // 'English') so a user reverting an explicit Turkish project back
       // to English does send 'English' and overwrites the stored value.
-      const displayed = project.language || 'English';
+      const displayed = project.language || DEFAULT_LANGUAGE;
       const payload: { name: string; description: string; language?: string } = { name, description };
       if (language !== displayed) {
         payload.language = language;
@@ -438,8 +413,8 @@ export default function ProjectSettingsPage() {
               label="Output language"
               description="Language used for insight names, recommendations, summaries, and /ask answers. SQL, identifiers, and JSON keys stay in English regardless of choice."
               value={language}
-              onChange={(v) => setLanguage(v || 'English')}
-              data={OUTPUT_LANGUAGE_OPTIONS}
+              onChange={(v) => setLanguage(v || DEFAULT_LANGUAGE)}
+              data={languageOptionsFor(language)}
               allowDeselect={false}
               searchable
             />
