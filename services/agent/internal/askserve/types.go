@@ -45,6 +45,16 @@ type TurnRequest struct {
 	// re-fetches. Hand-synced by JSON tag with the enterprise
 	// startTurnRequest.SeedContext (the two live in different modules).
 	SeedContext *SeedContext `json:"seed_context,omitempty"`
+	// ProfileBlock is the asker's profile, already RENDERED as a prompt
+	// section by the caller — never the profile's fields. The enterprise API
+	// decides what a profile may say to a model (which states are confirmed,
+	// what must never travel, how it is quoted), and keeping that decision in
+	// one place means this server needs no notion of a profile at all: it
+	// appends a bounded string it is handed, exactly as it does for
+	// SeedContext. Empty for the community API, for a deployment without the
+	// user-profile plugin, and for anyone who has not confirmed a profile.
+	// Hand-synced by JSON tag with the enterprise startTurnRequest.ProfileBlock.
+	ProfileBlock string `json:"profile_block,omitempty"`
 	// CallerSub is the auth subject of the user who started the turn, recorded on
 	// any proposal a mutation tool (e.g. save_note) creates so the resulting
 	// change is attributable. Audit metadata only — never an authorization input
