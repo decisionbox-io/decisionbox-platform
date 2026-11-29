@@ -116,7 +116,18 @@ type PackRevision struct {
 	// what changed and a removal is recoverable. Only the touched areas are
 	// snapshotted, never the pack: a pack runs to hundreds of kilobytes, and
 	// copying one per edit is how a document grows until it cannot be read.
+	//
+	// Because of that, a revision can be UNDONE — the areas it touched put
+	// back as they were — but the pack cannot be rewound to how it looked at
+	// some revision, because nothing here records the areas a revision left
+	// alone.
 	Before []PackAnalysisArea `bson:"before,omitempty" json:"before,omitempty"`
+	// Buckets maps each touched area id to the bucket it lived in — "base" or
+	// a category id. Needed to put an area back where it was after a merge
+	// deleted it, which Before alone cannot say. Absent on entries written
+	// before this field existed; those fall back to the base bucket, which is
+	// where every generated area lives.
+	Buckets map[string]string `bson:"buckets,omitempty" json:"buckets,omitempty"`
 
 	CreatedAt time.Time `bson:"created_at" json:"created_at"`
 }
