@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **ask-serve carries the asker's profile into its system prompt.** `StartTurnRequest.profile_block` is a bounded prompt section the CALLER has already rendered — never a profile's fields. Which states of a profile may be sent, what must never travel, and how it is quoted are all decided by the caller; this server appends the string it is handed, exactly as it already does for `seed_context`, and needs no notion of a profile at all. Written after the seed section, so an anchored conversation still leads with what it is anchored on. Empty unless a caller sends one, and an empty value leaves both prompts byte-for-byte as they were.
+
 - **A Playbook now carries its own revision history.** `domain_packs` documents gain `revision` — monotonic, bumped by every write that changes the pack's content — and `revisions[]`, a bounded log of who changed what, when, and how the change arrived (`origin: "user"` for a direct edit, `"ask_session"` for an approved proposal from a conversation, which also records the session and proposal). Each entry snapshots the areas it touched as they stood, so the history can say what changed rather than only that something did. [Details](docs/concepts/domain-packs.md#revision-history).
 
   `revision` is also the optimistic-concurrency token: `PUT /api/v1/domain-packs/{slug}` is pinned to the revision it read, so two people editing different parts of the same pack no longer silently overwrite one another — the second gets a `409` that says so. The previous behaviour was last-write-wins over the whole document.
