@@ -8,11 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-11-30
+
 ### Added
 
 - **A Playbook now carries its own revision history.** `domain_packs` documents gain `revision` — monotonic, bumped by every write that changes the pack's content — and `revisions[]`, a bounded log of who changed what, when, and how the change arrived (`origin: "user"` for a direct edit, `"ask_session"` for an approved proposal from a conversation, which also records the session and proposal). Each entry snapshots the areas it touched as they stood, so the history can say what changed rather than only that something did. [Details](docs/concepts/domain-packs.md#revision-history).
 
-  `revision` is also the optimistic-concurrency token: `PUT /api/v1/domain-packs/{slug}` is pinned to the revision it read, so two people editing different parts of the same pack no longer silently overwrite one another — the second gets a `409` that says so. The previous behaviour was last-write-wins over the whole document.
+  `revision` is also a concurrency guard on the server: `PUT /api/v1/domain-packs/{slug}` writes only if the pack is still at the revision the server read for that request, so a write that lands in between gets a `409` instead of being silently overwritten. The pin is taken server-side, not from the request body, so an editor that saves a copy it loaded earlier still replaces the whole document, as before.
 
   Both fields are server-owned. The Playbook editor round-trips a whole pack through a form and sends it back, so a `PUT` whose body omits them — which is every body an older client sends — would otherwise wipe the log; the repository strips them from the body and applies the bump itself, the same defence that already protected `_id`. A save that changes nothing records nothing, because a history where half the entries say "no change" is one nobody reads. The log is also deliberately **not** portable: `export` omits it and `import` drops it, since it names people, conversations and proposals that exist in one deployment and nowhere else.
 
