@@ -4,6 +4,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	gomongo "github.com/decisionbox-io/decisionbox/libs/go-common/mongodb"
@@ -266,7 +267,9 @@ func TestDomainPackRepo_Update(t *testing.T) {
 	updated := testPack("gaming")
 	updated.Name = "Updated Gaming"
 	updated.Description = "New description"
-	err := repo.Update(ctx, "gaming", updated)
+	err := repo.Update(ctx, "gaming", updated, original.Revision, &models.PackRevision{
+		Origin: models.PackRevisionOriginUser, Summary: "renamed",
+	})
 	if err != nil {
 		t.Fatalf("Update error: %v", err)
 	}
@@ -281,9 +284,14 @@ func TestDomainPackRepo_Update(t *testing.T) {
 	}
 
 	// Update nonexistent
-	err = repo.Update(ctx, "nonexistent", testPack("nonexistent"))
+	err = repo.Update(ctx, "nonexistent", testPack("nonexistent"), 0, &models.PackRevision{
+		Origin: models.PackRevisionOriginUser,
+	})
 	if err == nil {
 		t.Error("should fail for nonexistent slug")
+	}
+	if errors.Is(err, ErrPackRevisionConflict) {
+		t.Errorf("a missing pack must not report as a revision conflict: %v", err)
 	}
 }
 
@@ -457,9 +465,14 @@ func TestDomainPackRepo_UpdateCanClearTheRiskTaxonomy(t *testing.T) {
 		t.Fatalf("the taxonomy did not round-trip: %+v", stored.RiskTaxonomy)
 	}
 
-	// Remove every category, which the pack contract allows.
+	// Remove every category, which the pack contract allows. Written through
+	// the same revisioned route the Playbook editor uses, pinned on the
+	// revision the pack was read at, because that is the only route a client
+	// has to clear it.
 	stored.RiskTaxonomy = nil
-	if err := repo.Update(ctx, "healthcare", stored); err != nil {
+	if err := repo.Update(ctx, "healthcare", stored, stored.Revision, &models.PackRevision{
+		Origin: models.PackRevisionOriginUser, Summary: "cleared the risk taxonomy",
+	}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 
@@ -479,7 +492,9 @@ func TestDomainPackRepo_UpdateCanClearTheRiskTaxonomy(t *testing.T) {
 
 	// Setting one again still works, so the clear is not a one-way door.
 	after.RiskTaxonomy = []models.PackRiskCategory{{ID: "security", Label: "Security", Weight: 1.5}}
-	if err := repo.Update(ctx, "healthcare", after); err != nil {
+	if err := repo.Update(ctx, "healthcare", after, after.Revision, &models.PackRevision{
+		Origin: models.PackRevisionOriginUser, Summary: "set a risk taxonomy again",
+	}); err != nil {
 		t.Fatalf("Update (re-set): %v", err)
 	}
 	again, err := repo.GetBySlug(ctx, "healthcare")

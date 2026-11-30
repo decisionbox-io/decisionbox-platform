@@ -113,7 +113,9 @@ func TestInteg_RiskConfigHashTracksTheConfigurationOnUpdate(t *testing.T) {
 	prose := hashTestPack(slug)
 	prose.AnalysisAreas.Base[0].Prompt = "rewritten entirely"
 	prose.Description = "something else"
-	if err := repo.Update(ctx, slug, prose); err != nil {
+	if err := repo.Update(ctx, slug, prose, revOf(t, ctx, repo, slug), &models.PackRevision{
+		Origin: models.PackRevisionOriginUser, Summary: "rewrote the prose",
+	}); err != nil {
 		t.Fatalf("update prose: %v", err)
 	}
 	if got := storedRiskHash(t, db, slug); got != before {
@@ -123,7 +125,9 @@ func TestInteg_RiskConfigHashTracksTheConfigurationOnUpdate(t *testing.T) {
 	// A weight is.
 	reweighted := hashTestPack(slug)
 	reweighted.RiskTaxonomy[0].Weight = 0.5
-	if err := repo.Update(ctx, slug, reweighted); err != nil {
+	if err := repo.Update(ctx, slug, reweighted, revOf(t, ctx, repo, slug), &models.PackRevision{
+		Origin: models.PackRevisionOriginUser, Summary: "changed a weight",
+	}); err != nil {
 		t.Fatalf("update weight: %v", err)
 	}
 	after := storedRiskHash(t, db, slug)
@@ -161,7 +165,9 @@ func TestInteg_AnEchoedRiskConfigHashCannotOverwriteTheStoredOne(t *testing.T) {
 
 	echoed := hashTestPack(slug)
 	echoed.RiskConfigHash = "deadbeef-from-a-stale-client"
-	if err := repo.Update(ctx, slug, echoed); err != nil {
+	if err := repo.Update(ctx, slug, echoed, revOf(t, ctx, repo, slug), &models.PackRevision{
+		Origin: models.PackRevisionOriginUser, Summary: "echoed a stale fingerprint",
+	}); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 
@@ -171,4 +177,22 @@ func TestInteg_AnEchoedRiskConfigHashCannotOverwriteTheStoredOne(t *testing.T) {
 	if storedRiskHash(t, db, slug) == "deadbeef-from-a-stale-client" {
 		t.Error("a client's echo overwrote the stored fingerprint")
 	}
+}
+
+// revOf reads the pack's current revision.
+//
+// Update pins its filter on the revision the caller read the pack at, so these
+// tests have to pass the real one: a literal here would be a second statement
+// about what Create and each preceding update leave behind, and would fail as
+// "pack not found" the day either changes.
+func revOf(t *testing.T, ctx context.Context, repo *DomainPackRepository, slug string) int {
+	t.Helper()
+	p, err := repo.GetBySlug(ctx, slug)
+	if err != nil {
+		t.Fatalf("GetBySlug(%s): %v", slug, err)
+	}
+	if p == nil {
+		t.Fatalf("GetBySlug(%s): no such pack", slug)
+	}
+	return p.Revision
 }
