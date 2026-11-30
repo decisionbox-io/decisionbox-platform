@@ -41,6 +41,13 @@
      fits the insight tables whole with their labels unclipped. */
   --db-content-max-width-wide: 1600px;
   --db-content-padding: 24px;
+  /* The measure a scoring breakdown reads at: label on the left, figure on the
+     right, prose wrapping under both. It is the width of the hover card that
+     shows one axis, and the cap on the detail page where all three are listed
+     in a card -- so the same derivation is the same shape in both places. The
+     breakdown does NOT carry a minimum of its own: a hard floor made it wider
+     than its container on a narrow viewport, and the container there clips. */
+  --db-scoring-breakdown-width: 420px;
 
   /* Severity badge colors */
   --db-severity-critical-bg: #FCEBEB;

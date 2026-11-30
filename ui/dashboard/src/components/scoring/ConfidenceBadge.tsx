@@ -1,6 +1,6 @@
 'use client';
 
-import { Badge, HoverCard, Text } from '@mantine/core';
+import { Badge, HoverCard } from '@mantine/core';
 import { toneToMantineColor } from '@/components/validation/statusMeta';
 import type { Scoring } from '@/lib/api';
 import { confidenceMeta } from './confidenceMeta';
@@ -33,7 +33,7 @@ export function ConfidenceBadge({
   const meta = confidenceMeta(scoring.confidence_band);
 
   return (
-    <HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
+    <HoverCard width="var(--db-scoring-breakdown-width)" shadow="md" withinPortal position="bottom-start" openDelay={120}>
       <HoverCard.Target>
         <span style={{ display: 'inline-flex', alignItems: 'center', cursor: 'help' }}>
           <Badge

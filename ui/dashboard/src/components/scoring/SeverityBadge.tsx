@@ -38,7 +38,7 @@ export function SeverityBadge({
   const unquantified = notQuantified(scoring.severity_driver);
 
   return (
-    <HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
+    <HoverCard width="var(--db-scoring-breakdown-width)" shadow="md" withinPortal position="bottom-start" openDelay={120}>
       <HoverCard.Target>
         {/* The figure sits UNDER the band, not beside it. Beside, the two
             compete for one column's width in a list whose rows are already

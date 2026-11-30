@@ -17,7 +17,7 @@ import { ValidationRouter } from '@/components/validation/ValidationRouter';
 import { ConfidenceCell } from '@/components/scoring/ConfidenceCell';
 import { SeverityCell } from '@/components/scoring/SeverityCell';
 import { PriorityCell } from '@/components/scoring/PriorityCell';
-import { breakdownCardStyle, ScoringBreakdown } from '@/components/scoring/ScoringBreakdown';
+import { ScoringBreakdown } from '@/components/scoring/ScoringBreakdown';
 import { markRead } from '@/lib/readState';
 import { api, DiscoveryResult, Feedback, Insight, Project, Recommendation, SearchResultItem } from '@/lib/api';
 
@@ -224,7 +224,7 @@ export default function RecommendationDetailPage() {
             shows their driver; confidence is its own, from whether the
             verifier agreed this action follows from those findings. */}
         {recommendation.evidence_scoring && (
-          <Card withBorder p="lg" data-testid="scoring-card" style={breakdownCardStyle}>
+          <Card withBorder p="lg" data-testid="scoring-card">
             <ScoringBreakdown scoring={recommendation.evidence_scoring} axis="all" />
           </Card>
         )}

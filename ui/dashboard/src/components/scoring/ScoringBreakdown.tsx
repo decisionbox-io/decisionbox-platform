@@ -1,26 +1,11 @@
 'use client';
 
 import { Group, Stack, Text, Divider } from '@mantine/core';
-import type { CSSProperties } from 'react';
 import type { Scoring, ScoringEngine } from '@/lib/api';
 import { confidenceMeta, formatDock, formatScore } from './confidenceMeta';
 import { figureWords, notQuantified, severityMeta } from './severityMeta';
 import { matrixCellWords, priorityMeta } from './priorityMeta';
 import { engineFor, useScoringEngines } from './useScoringEngines';
-
-/**
- * The style a page must give the Card it puts a <ScoringBreakdown> in.
- *
- * The breakdown has a 260px floor below: its rows are label/value pairs that
- * stop being readable narrower than that. The app shell gives the content
- * column a `minWidth: 0` floor so that a wide table scrolls inside its own
- * wrapper instead of panning the whole page. On a narrow viewport those two
- * meet -- the card lands under 260px, and Mantine's Card clips with no
- * scrollbar, so the bottom of the derivation (the composed score, the line a
- * reader opened the page for) is cut and unreachable. Scrolling is the honest
- * alternative to cutting.
- */
-export const breakdownCardStyle: CSSProperties = { overflowX: 'auto' };
 
 // "How this was scored", for whichever axis was opened — or all three on a
 // detail page.
@@ -68,8 +53,12 @@ function Row({ label, value, testId, dimmed, strong }: {
   dimmed?: boolean;
   strong?: boolean;
 }) {
+  // The row wraps rather than holding one line: in a container too narrow for
+  // label and figure side by side, a `nowrap` row is wider than its parent,
+  // and the parent here is a Card that clips. The figure keeps its own
+  // `nowrap` -- what yields is the row, so a number is never split mid-token.
   return (
-    <Group justify="space-between" gap="xs" wrap="nowrap" align="flex-start">
+    <Group justify="space-between" gap="xs" align="flex-start">
       <Text size="xs" c={dimmed ? 'dimmed' : undefined} fw={strong ? 600 : undefined} style={{ flex: 1 }}>
         {label}
       </Text>
@@ -102,7 +91,7 @@ function ConfidenceSection({ scoring, engine }: { scoring: Scoring; engine?: Sco
       <Row label="Validation verdict" value={formatScore(base)} testId="scoring-base" />
 
       {docks.map((dock, i) => (
-        <Group key={`${dock.code}-${i}`} justify="space-between" gap="xs" wrap="nowrap" align="flex-start">
+        <Group key={`${dock.code}-${i}`} justify="space-between" gap="xs" align="flex-start">
           <Text size="xs" c="dimmed" style={{ flex: 1 }}>{dock.label}</Text>
           <Text size="xs" fw={600} c="red" data-testid={`scoring-dock-${dock.code}`}>
             {formatDock(dock.amount)}
@@ -261,7 +250,15 @@ export function ScoringBreakdown({
   const showPriority = (axis === 'priority' || axis === 'all') && hasPriority;
 
   return (
-    <Stack gap={6} style={{ minWidth: 260, maxWidth: 420 }}>
+    // No minimum width. This component does not know how much room it has --
+    // it is rendered both in a hover card and in a page card -- and a floor it
+    // sets here is a floor its container may not be able to honour: at a
+    // phone-width viewport the detail page's card is ~170px, and Mantine's
+    // Card clips rather than scrolls, so a floor of 260 cut the bottom of the
+    // derivation off and left no way to reach it. Each container states its
+    // own width instead; the cap keeps the rows at a readable measure wherever
+    // there is more room than they need.
+    <Stack gap={6} style={{ maxWidth: 'var(--db-scoring-breakdown-width)' }}>
       <Text size="sm" fw={600}>How this was scored</Text>
 
       {showPriority && <PrioritySection scoring={scoring} />}

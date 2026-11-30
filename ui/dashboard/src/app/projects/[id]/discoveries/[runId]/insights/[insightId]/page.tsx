@@ -19,7 +19,7 @@ import { isLegacyValidation } from '@/components/validation/validationShape';
 import { ConfidenceCell } from '@/components/scoring/ConfidenceCell';
 import { SeverityCell } from '@/components/scoring/SeverityCell';
 import { PriorityCell } from '@/components/scoring/PriorityCell';
-import { breakdownCardStyle, ScoringBreakdown } from '@/components/scoring/ScoringBreakdown';
+import { ScoringBreakdown } from '@/components/scoring/ScoringBreakdown';
 import { RiskFlagChips } from '@/components/scoring/RiskFlagChips';
 import { DatasourceBadge } from '@/components/common/UIComponents';
 import { markRead } from '@/lib/readState';
@@ -322,7 +322,7 @@ export default function InsightDetailPage() {
             findings side by side needs. Absent on a document the scorer never
             reached. */}
         {insight.evidence_scoring && (
-          <Card withBorder p="lg" data-testid="scoring-card" style={breakdownCardStyle}>
+          <Card withBorder p="lg" data-testid="scoring-card">
             <ScoringBreakdown scoring={insight.evidence_scoring} axis="all" />
           </Card>
         )}
