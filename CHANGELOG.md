@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-11-30
+
 ### Added
 
 - **A Playbook now carries its own revision history.** `domain_packs` documents gain `revision` — monotonic, bumped by every write that changes the pack's content — and `revisions[]`, a bounded log of who changed what, when, and how the change arrived (`origin: "user"` for a direct edit, `"ask_session"` for an approved proposal from a conversation, which also records the session and proposal). Each entry snapshots the areas it touched as they stood, so the history can say what changed rather than only that something did. [Details](docs/concepts/domain-packs.md#revision-history).
