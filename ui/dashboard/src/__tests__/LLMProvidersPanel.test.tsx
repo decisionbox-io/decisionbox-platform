@@ -396,3 +396,39 @@ describe('LLMProvidersPanel — the reserved entry', () => {
     expect(screen.getByRole('button', { name: 'Remove cheap' })).toBeInTheDocument();
   });
 });
+
+// #581 — the reserved slot on a project that has never been configured.
+//
+// Such a project arrives here with the blank entry entryFormsFrom unshifts,
+// and that entry IS the reserved one: its id is already `default`, it just
+// has nothing in it yet. Rendered as an ordinary new card it was handed a
+// name field and a remove button, and both were one-way. Naming it moved
+// its id off `default` (llmProviderIdFromName keeps every reserved id out
+// of reach, so even typing "default" yields `default-2`); removing it
+// dropped the only entry that could hold the id. The save gate requires an
+// entry whose id is exactly `default`, and entryFormsFrom — the only thing
+// that creates the slot — runs once, on load. So the save died with no
+// route back, taking the credential already typed with the reload that was
+// the only way out.
+describe('LLMProvidersPanel — the reserved slot before it is saved', () => {
+  const blankSlot = () => entryFormsFrom([], PROVIDERS);
+
+  it('is the reserved entry, not an ordinary new one', () => {
+    expect(blankSlot()).toEqual([expect.objectContaining({ id: 'default', isNew: true })]);
+  });
+
+  it('offers neither a name to edit nor a way to remove it', () => {
+    renderPanel(blankSlot());
+    expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Remove/i })).not.toBeInTheDocument();
+  });
+
+  // The same change must not freeze the entries that SHOULD be editable:
+  // a secondary connection is named by the user and is removable while no
+  // layer points at it.
+  it('leaves a secondary entry added beside it nameable and removable', () => {
+    renderPanel([...blankSlot(), form({ id: '', isNew: true })]);
+    expect(screen.getAllByLabelText('Name')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /^Remove/i })).toBeInTheDocument();
+  });
+});

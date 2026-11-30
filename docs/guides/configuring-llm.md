@@ -430,6 +430,10 @@ A project holds a set of named **provider entries** — connections, each with i
 
 **Settings → LLM Providers** manages the connections. **Settings → Models** chooses the models: one default pair that every layer uses, plus an override for any layer that wants something else. The common case is three controls — provider, model, reasoning — and a project never has to touch the rest.
 
+Every project has the reserved `default` connection, and it is a slot rather than a pointer: it is always present, it cannot be removed, and it has no name of its own to edit, because its id is what an older agent image reads credentials under.
+To change what every layer inherits, point that card at another provider.
+Connections you add beside it are named by you, and each can be removed while no layer uses it.
+
 ### The layers
 
 `GET /api/v1/llm/layers` is the authoritative list; the dashboard reads it rather than holding a copy. There are seventeen, grouped by whether the model choice changes what people see.

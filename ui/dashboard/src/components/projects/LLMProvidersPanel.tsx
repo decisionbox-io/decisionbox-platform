@@ -273,13 +273,25 @@ export function LLMProvidersPanel({
       {value.map((form, index) => {
         const meta = providers.find((p) => p.id === form.provider) || null;
         const inUseBy = layersByProviderId[form.id] || [];
-        // The RESERVED default entry, which is always one the server sent:
-        // its id is fixed and it cannot be removed. A new card whose id the
-        // user has typed as "default" is not that entry — treating it as one
-        // took away both the id field and the remove button the moment the
-        // word was complete, while duplicate-id validation blocked the save,
-        // leaving a reload as the only way out and every other edit lost.
-        const isDefault = form.id === DEFAULT_LLM_PROVIDER_ID && !form.isNew;
+        // The RESERVED default entry: its id is fixed, so it has no name of
+        // its own to edit and it cannot be removed.
+        //
+        // The id ALONE decides that, and deliberately — a form cannot hold
+        // this id by accident. The only two things that produce one are
+        // entryFormsFrom, for the slot itself, and llmProviderIdFromName,
+        // which keeps every reserved id out of reach however the user spells
+        // it. An earlier reading also required the entry to be SAVED, from
+        // when the id was a field the user typed; once it became derived,
+        // that clause only ever excluded the one entry it was protecting —
+        // the blank slot entryFormsFrom unshifts for a project with no
+        // llm_providers, which is every project arriving at this screen for
+        // the first time. It was handed a name field, so naming it moved its
+        // id off `default`; and a remove button, so deleting it dropped the
+        // slot entirely. Either way the save gate — which requires an entry
+        // whose id is exactly `default` — then refused, and nothing in the
+        // form could put the id back, so the credential just typed was lost
+        // with the reload that was the only way out.
+        const isDefault = form.id === DEFAULT_LLM_PROVIDER_ID;
         const secretKey = llmProviderSecretKey(form.id);
         const savedSecret = secrets.find((s) => s.key === secretKey);
         const idInvalid = !isValidLLMProviderId(form.id);

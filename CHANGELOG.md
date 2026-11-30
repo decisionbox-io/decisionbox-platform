@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **LLM settings could not be saved once the default provider entry was renamed or deleted ([#581](https://github.com/decisionbox-io/decisionbox-platform/issues/581)).** A project with no saved `llm_providers` — which is every project arriving at **Settings → LLM Providers** for the first time — opens with the blank slot the form supplies for the reserved `default` entry. That slot *is* the reserved entry; it just has nothing in it yet. The panel decided which card was reserved by asking for the id **and** that the entry already be saved, so it read the one card it was meant to protect as an ordinary new one and handed it a name field and a remove button.
+
+  Both were one-way. Naming it re-derived its id, and the derivation keeps every reserved id out of reach — so even typing `default` yielded `default-2`. Removing it dropped the only card that could carry the id. The save gate requires an entry whose id is exactly `default`, and the slot is created once, on load, so from either direction the form reached a state nothing in it could clear: Save disabled under *"One provider must be the default"*, with reloading the page — and losing the credential already typed — the only way out. The Models tab showed the same cause from the other side, since the default layer still pointed at provider id `default` and so could be offered none of the models the connection had just reported.
+
+  The id alone identifies the reserved entry now, which is what it always meant: no form can hold that id by accident, because the only two things that produce one are the slot itself and a name derivation that refuses it. The extra clause dated from when the id was a field the user typed, and once it became derived it only ever excluded the entry it was protecting.
+
+  The message that blocked the save was also wrong about what to do. It is the reserved card's **provider** that is missing, not a default among several, and there is no control that marks an entry as the default — it is a slot, not a pointer. It now says *"Choose a provider for the default connection"*, naming the card on screen. The original wording remains for the case it describes, where no reserved slot is present at all.
+
 ## [0.43.0] - 2026-11-30
 
 ### Added
