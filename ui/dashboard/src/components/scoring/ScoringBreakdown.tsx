@@ -1,11 +1,26 @@
 'use client';
 
 import { Group, Stack, Text, Divider } from '@mantine/core';
+import type { CSSProperties } from 'react';
 import type { Scoring, ScoringEngine } from '@/lib/api';
 import { confidenceMeta, formatDock, formatScore } from './confidenceMeta';
 import { figureWords, notQuantified, severityMeta } from './severityMeta';
 import { matrixCellWords, priorityMeta } from './priorityMeta';
 import { engineFor, useScoringEngines } from './useScoringEngines';
+
+/**
+ * The style a page must give the Card it puts a <ScoringBreakdown> in.
+ *
+ * The breakdown has a 260px floor below: its rows are label/value pairs that
+ * stop being readable narrower than that. The app shell gives the content
+ * column a `minWidth: 0` floor so that a wide table scrolls inside its own
+ * wrapper instead of panning the whole page. On a narrow viewport those two
+ * meet -- the card lands under 260px, and Mantine's Card clips with no
+ * scrollbar, so the bottom of the derivation (the composed score, the line a
+ * reader opened the page for) is cut and unreachable. Scrolling is the honest
+ * alternative to cutting.
+ */
+export const breakdownCardStyle: CSSProperties = { overflowX: 'auto' };
 
 // "How this was scored", for whichever axis was opened — or all three on a
 // detail page.
