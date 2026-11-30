@@ -34,6 +34,87 @@ Returns `503` (with `"status": "degraded"` and per-service errors under `service
 
 ---
 
+## Service Discovery
+
+### GET /.well-known/decisionbox
+
+Unauthenticated deployment discovery.
+A client reads this **before it has any credentials** to learn the API contract version, which capabilities the deployment has, and how to authenticate against it.
+
+Two things about this endpoint are unlike every other one here.
+It is mounted ahead of the auth chain, so it answers without a token — and its body is **not** wrapped in the `{"data": ...}` envelope, because a client fetches it before it knows any of the platform's conventions.
+
+```bash
+curl http://localhost:8080/.well-known/decisionbox
+```
+
+A deployment with authentication off:
+
+```json
+{
+  "api_version": "v1",
+  "features": ["projects", "grounded_chat", "ask_sessions", "ask_session_rename", "me",
+               "insights", "recommendations", "lists", "reads", "search", "cross_project_search"],
+  "auth": {"type": "none"}
+}
+```
+
+A deployment with OIDC enabled adds a top-level `oidc` sibling:
+
+```json
+{
+  "api_version": "v1",
+  "features": ["..."],
+  "auth": {"type": "oidc"},
+  "oidc": {
+    "issuer": "https://id.example/realms/decisionbox",
+    "mobile_client_id": "decisionbox-mobile",
+    "scopes": ["openid", "profile", "email", "roles"],
+    "audience": "decisionbox-api"
+  }
+}
+```
+
+A deployment whose API does **not** accept the identity provider's own tokens reports `brokered` and adds a `broker` sibling alongside `oidc`:
+
+```json
+{
+  "api_version": "v1",
+  "features": ["..."],
+  "auth": {"type": "brokered"},
+  "oidc": {
+    "issuer": "https://id.example/",
+    "mobile_client_id": "decisionbox-mobile",
+    "scopes": ["openid", "profile", "email"],
+    "audience": "https://broker.example"
+  },
+  "broker": {
+    "url": "https://broker.example",
+    "deployment_id": "6a5e9999169725e95aa71f1d",
+    "kind": "decisionbox-cloud"
+  }
+}
+```
+
+In this mode the client signs in at `oidc.issuer` as usual, then exchanges that identity at `broker.url` for a token scoped to this one deployment, and calls the API with **that** token — the access token from the issuer is not accepted.
+The distinction matters wherever several deployments share one identity provider: an IdP token says who the holder is and nothing about which deployment they may use, while a brokered token is issued for one deployment by the party that knows the answer.
+`broker.kind` names the exchange protocol (`decisionbox-cloud` is the managed-cloud control plane's); a client that does not recognise the value should say so rather than guess at a flow it cannot finish.
+
+`auth.type` is **always explicit** (`none`, `oidc` or `brokered`), so a client never infers "no authentication" from a missing field — a misconfigured OIDC deployment would otherwise be silently downgraded to anonymous access.
+`oidc` is present for `oidc` and `brokered` (both begin with a sign-in at the issuer); `mobile_client_id` may be an empty string on a deployment that runs the dashboard client only.
+`broker` is present if and only if `auth.type` is `brokered`.
+
+An optional `branding` object is passed through verbatim when a deployment overlay registers one.
+
+Any method other than `GET` returns `405`, not `401` — the endpoint exists to be read without a login, so it never asks for one.
+The response is served `Cache-Control: no-store`, so a shared proxy cannot hand one deployment's auth mode to a client pointed at another.
+
+**What is deliberately absent.** The `features` list carries only capabilities the server mounts unconditionally.
+Plan- or licence-gated features (executive summaries, reports) are reported after login by `GET /api/v1/capabilities`, which knows the entitlement.
+Whether a question runs as an asynchronous Ask turn is not here either: that depends on the project and on the caller's role, so it is not a property of the deployment — a client discovers it per response (a `202` carrying a turn id instead of an answer).
+
+---
+
 ## System
 
 ### GET /api/v1/system
@@ -530,6 +611,68 @@ curl "http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/schema-inde
 ```
 
 A `failed` run carries the same shape with `"status": "failed"` and an `"error"` string.
+
+### GET /api/v1/projects/{id}/schema-cache/tables
+
+List a data source's qualified table names, one entry per table.
+The exact form is provider-dependent — `<dataset>.<table>` for BigQuery, `<schema>.<table>` for Postgres / Snowflake / Databricks, `dbo.orders` for MSSQL.
+Requires `viewer`.
+
+Query parameters (both optional):
+
+- `warehouse_id` — the data source to list (empty resolves to the primary). An id that is not on the project answers `404`.
+- `source` — which catalogue to answer from:
+  - `index` (the default) — the names the agent has indexed for that data source, falling back to a live names-only enumeration of the warehouse while that cache is empty (i.e. before the first index). An unwired cache repository, or a failed live enumeration, answers with an empty list.
+  - `warehouse` — always the live enumeration, so the response is the warehouse's catalogue regardless of what is **indexed**. A caller choosing which tables to index needs this: a registered [`ListTables` filter](../concepts/plugin-hooks.md) narrows the set that gets indexed, which makes the index a subset of the warehouse, and an index-sourced list could then only ever offer the tables already indexed. This option bypasses the index, **not** deployment-level filtering — a registered `ListTables` filter runs on the live listing too, so a plugin that filters both paths returns its restricted set either way. A failed enumeration answers `503` rather than falling back to the indexed names. Its body is deliberately generic, and the handler logs no driver text either: it can quote the connection string it failed to parse, password included, and this route is open to a `viewer`. `POST /test/warehouse` returns the agent's message to an `admin`, the tier raw warehouse diagnostics belong to. The API logs a failure *class* alongside the project and data source — `refused_by_warehouse_or_filter`, `agent_failed_to_run`, `agent_returned_no_result` — which is the distinction an operator acts on and is safe to write to a log sink; in the default subprocess runner mode the runner buffers the agent's stderr without writing it anywhere, so this is the only trace the failure leaves. (Note that in the docker and kubernetes runner modes the runner relays the agent's container output to the API's log, so a driver message can still land there by that route — [#588](https://github.com/decisionbox-io/decisionbox-platform/issues/588).) The failure is not necessarily the connection: a registered `ListTables` filter failing for every dataset answers the same `503`, and a connection test would pass.
+
+  Any other value answers `400`, as does repeating the parameter — two well-formed values naming different catalogues is a request to resolve, not to guess at.
+
+The live enumeration lists names only — no schema pull, no table descriptions, no embeddings — and runs the agent's `--list-tables` mode against the warehouse under `LIST_TABLES_TIMEOUT_SECONDS` (see [Configuration](configuration.md)).
+Results are cached per data-source configuration for a short TTL and concurrent callers share one run, so repeated polls do not each spawn an agent.
+A deployment with no agent runner has no live enumeration: `source=warehouse` answers `503` there.
+
+```bash
+curl "http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/schema-cache/tables?source=warehouse"
+```
+
+```json
+{
+  "data": {
+    "tables": ["public.customers", "public.orders", "public.payments"]
+  }
+}
+```
+
+An empty result is `[]`, never `null`.
+
+A `source=warehouse` enumeration **skips a dataset it cannot read** and still
+succeeds on the strength of the others — blanking a usable picker over one
+unreadable schema would be worse. Those datasets are named, so a partial
+catalogue is never served as a complete one:
+
+```json
+{
+  "data": {
+    "tables": ["public.customers", "public.orders"],
+    "unlisted_datasets": ["staging"]
+  }
+}
+```
+
+`unlisted_datasets` is **omitted** when every dataset listed, so its presence
+means the catalogue is incomplete. The converse needs an agent that sends the
+field: an agent image older than the API never emits it, so on a deployment
+mid-upgrade an absent field means "this agent doesn't say" rather than "nothing
+was skipped". The API takes that at face value, because treating it as unknown
+would flag every normal listing from such a deployment. It is never sent for `source=index`, which
+answers from the cache and enumerates nothing. Only an all-datasets failure is a
+`503`.
+
+The granularity is the dataset. A provider may also drop an individual table
+whose metadata it cannot fetch and still return the rest without an error
+([#587](https://github.com/decisionbox-io/decisionbox-platform/issues/587)), so
+an absent `unlisted_datasets` means every dataset answered — not that every
+table in the warehouse is in the response.
 
 ---
 
@@ -1212,6 +1355,38 @@ curl http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/secrets
 ```
 
 **Note:** There is no DELETE endpoint for secrets. Secrets are removed manually via cloud console, CLI, or direct database access. This is intentional to prevent accidental deletion.
+
+---
+
+## Ask Sessions
+
+A conversation with the Ask agent. A session belongs to the person who started it: every lookup is scoped on `(project_id, user_id, session_id)`, so another user's conversation reads as `404` rather than `403` — the wrong tier is a `403`, the wrong scope is a `404`, and somebody else's conversation is scope.
+
+Sessions written before per-user scoping existed (owner: the anonymous subject) stay readable by everyone, so a deployment that has since turned authentication on does not hide rows people were already reading.
+
+A session also carries a **surface** (`ask` by default). `GET /api/v1/projects/{id}/ask/sessions` accepts `?surface=` to list one surface's conversations; omitted, it lists `ask`, which is every session this endpoint has ever returned, including rows written before the field existed. An unrecognised surface is a `400`. See [Ask sessions](../concepts/ask.md#which-surface-a-conversation-is-on).
+
+### PATCH /api/v1/projects/{id}/ask/sessions/{sessionId}
+
+Rename a conversation. Requires `viewer`: a user who can hold a conversation can name it, and the ownership key stops a viewer touching anyone else's.
+
+Advertised in discovery as the `ask_session_rename` feature, so a client can hide the control on a deployment that predates it.
+
+```bash
+curl -X PATCH http://localhost:8080/api/v1/projects/$PID/ask/sessions/$SID \
+  -H 'Content-Type: application/json' \
+  -d '{"title": "Q3 churn"}'
+```
+
+```json
+{"data": {"id": "...", "title": "Q3 churn"}}
+```
+
+The title is trimmed, must be non-empty (`400` otherwise), and is capped at 200 **characters** — counted in runes, so a title in a non-Latin script gets the same allowance as an English one and truncation never splits a character.
+
+The response echoes the **stored** title, not the submitted one, so a client renders a truncated title as truncated instead of drifting from the document until the next reload.
+
+Returns `404` for an unknown session, one in another project, or one belonging to another user — including when a concurrent `DELETE` lands between the request and the write.
 
 ---
 

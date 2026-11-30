@@ -135,7 +135,7 @@ The agent uses Qdrant to store and index embeddings during the discovery process
 |----------|---------|-------------|
 | `QDRANT_URL` | *(empty)* | Qdrant gRPC endpoint (e.g., `qdrant:6334`). If empty, vector indexing is disabled. |
 | `QDRANT_API_KEY` | *(empty)* | Optional API key for authenticated Qdrant instances. |
-| `LIST_TABLES_TIMEOUT_SECONDS` | `120` | Deadline for the pre-index table-name listing that populates the table picker before a project is indexed. Raise it for very large warehouses (e.g. BigQuery, which makes a metadata call per table); set the same value on the API and agent so their deadlines match. |
+| `LIST_TABLES_TIMEOUT_SECONDS` | `120` | Deadline for the live table-name listing that populates the table picker (before a project is indexed, and on every `GET /schema-cache/tables?source=warehouse`). Raise it for very large warehouses (e.g. BigQuery, which makes a metadata call per table); set the same value on the API and agent so their deadlines match. |
 
 ### Telemetry
 
@@ -267,6 +267,7 @@ Same variables as the agent — see the [Agent Telemetry](#telemetry) section ab
 | `SERVICE_NAME` | `decisionbox-api` | Service name in logs. |
 | `ENV` | `dev` | Environment (`dev` or `prod`). |
 | `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error`. |
+| `PLAYBOOK_REVISION_HISTORY_MAX` | `50` | How many entries a Playbook's [revision log](../concepts/domain-packs.md#revision-history) keeps. The log is trimmed oldest-first inside the same write that appends to it, so this bounds the pack document rather than scheduling a cleanup. Values `<= 0` fall back to the default. |
 
 ---
 
