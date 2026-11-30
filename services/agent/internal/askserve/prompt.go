@@ -674,6 +674,14 @@ func writeResultHandling(b *strings.Builder, cfg Config, hasCube bool) {
 	fmt.Fprintf(b, "- You may run at most %d queries and take at most %d steps this turn. Be economical; reuse results already in this conversation instead of re-querying.\n", cfg.MaxQueriesPerTurn, cfg.MaxRounds)
 }
 
+// profileBlockCap bounds the profile section inside the prompt.
+//
+// The caller already bounds what it renders — comfortably under this — but
+// the size of THIS server's prompt is not a caller's to decide. The cap is
+// generous enough that a legitimate block is never clipped and small enough
+// that a wrong one cannot eat the context window or the bill.
+const profileBlockCap = 4000
+
 // writeProfileSection appends the asker's profile, when the caller sent one.
 //
 // Rendered upstream and appended verbatim: this server has no notion of a
@@ -684,6 +692,12 @@ func writeProfileSection(b *strings.Builder, profile string) {
 	p := strings.TrimSpace(profile)
 	if p == "" {
 		return
+	}
+	if r := []rune(p); len(r) > profileBlockCap {
+		// Cut on a rune boundary: every language this product offers is
+		// written in its own script, so a byte cut would leave a broken
+		// character in the prompt.
+		p = string(r[:profileBlockCap]) + "…"
 	}
 	b.WriteString(p)
 	b.WriteString("\n\n")

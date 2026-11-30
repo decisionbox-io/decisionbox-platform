@@ -65,3 +65,25 @@ func TestProfileIsWrittenAfterTheSeedSection(t *testing.T) {
 		t.Errorf("the profile was written before the seed section")
 	}
 }
+
+func TestProfileBlockIsBoundedWhateverTheCallerSends(t *testing.T) {
+	// The caller bounds what it renders, but the size of this server's
+	// prompt is not a caller's to decide.
+	rt := &ProjectRuntime{}
+	huge := strings.Repeat("é", profileBlockCap*3)
+	got := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, huge)
+
+	base := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, "")
+	added := len([]rune(got)) - len([]rune(base))
+	if added > profileBlockCap+8 {
+		t.Errorf("profile section added %d runes, cap is %d", added, profileBlockCap)
+	}
+	if !strings.Contains(got, "…") {
+		t.Error("an over-long block should be marked as cut")
+	}
+	// Cut on a rune boundary, not a byte one: every language this product
+	// offers is written in its own script.
+	if strings.Contains(got, "�") {
+		t.Error("the cut broke a character")
+	}
+}
