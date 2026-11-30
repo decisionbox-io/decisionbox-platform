@@ -249,15 +249,28 @@ Indexing runs are all-or-nothing: on failure the collection is left dropped and 
 
 ### Reading a "no tables discovered" failure
 
-Two different situations end with an empty index, and the error says which.
+Three different situations end with an empty index. The error distinguishes
+the third from the first two; telling the first two apart is on you.
 
 ```
 no tables discovered — check datasets and warehouse permissions
 ```
 
-The warehouse was reached and genuinely had nothing to index: every configured
-dataset listed successfully and returned no tables, or a discovery-scope plugin
-filtered them all out of scope. Check the dataset names and the scope rules.
+Every configured dataset listed *successfully* and yielded nothing. Usually
+that is the honest answer — the datasets are empty, or a discovery-scope
+plugin filtered them all out of scope — so check the dataset names and the
+scope rules first.
+
+But a dataset can also list successfully and yield nothing while being far
+from empty, and this message is all you get. On BigQuery, a table whose
+metadata cannot be read is skipped rather than reported: listing a dataset
+needs `tables.list`, reading each table's type needs `tables.get`, and an
+identity granted only the first sees every table dropped on the second. The
+result is indistinguishable from an empty dataset in both the error and the
+run record, and the per-table `Failed to discover table, skipping` warning
+does **not** fire for it — that warning covers tables that were returned, and
+here none were. If the datasets and scope rules look right, check that the
+indexing identity can read table metadata, not merely list tables.
 
 ```
 no tables discovered; 1 of 2 dataset(s) failed to list: public: postgres: \
