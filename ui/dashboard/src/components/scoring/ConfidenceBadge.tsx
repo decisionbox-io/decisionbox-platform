@@ -33,7 +33,7 @@ export function ConfidenceBadge({
   const meta = confidenceMeta(scoring.confidence_band);
 
   return (
-    <HoverCard width="var(--db-scoring-breakdown-width)" shadow="md" withinPortal position="bottom-start" openDelay={120}>
+    <HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
       <HoverCard.Target>
         <span style={{ display: 'inline-flex', alignItems: 'center', cursor: 'help' }}>
           <Badge
