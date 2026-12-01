@@ -339,3 +339,82 @@ describe('useLLMConfig — entry-level model settings survive the round trip', (
     expect(hook.result.current.layerModels).toEqual(CONFIG.layer_models);
   });
 });
+
+// #581 — a project that has never been configured, which is every project
+// arriving at this screen for the first time. GET llm/config answers with
+// no providers at all when there is no legacy LLM to seed from, so the
+// form holds nothing but the reserved slot entryFormsFrom supplies.
+describe('useLLMConfig — a project with no provider entries', () => {
+  const UNCONFIGURED = { seeded: true, configured: false, providers: [], layer_models: {} };
+
+  beforeEach(() => {
+    (api.getProjectLLMConfig as jest.Mock).mockResolvedValue(UNCONFIGURED);
+  });
+
+  async function loaded() {
+    const hook = renderHook(() => useLLMConfig('p1'));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    return hook;
+  }
+
+  it('starts with the reserved slot, so the default is a card to fill in', async () => {
+    const hook = await loaded();
+    expect(hook.result.current.entryForms).toEqual([
+      expect.objectContaining({ id: 'default', provider: '', isNew: true }),
+    ]);
+  });
+
+  // The slot is there and simply has no provider yet. "One provider must be
+  // the default" sent that user looking for a control that marks an entry as
+  // the default, and there is none — the default is a slot, not a pointer.
+  it('asks for the default card to be filled in, not for a default to be chosen', async () => {
+    const hook = await loaded();
+    expect(hook.result.current.validationError)
+      .toMatch(/Choose a provider for the default connection/i);
+  });
+
+  // The original wording is still the right one when the slot really is
+  // gone, which a host driving setEntryForms itself can still produce.
+  it('falls back to the original wording when there is no default slot at all', async () => {
+    const hook = await loaded();
+    act(() => { hook.result.current.setEntryForms([]); });
+    expect(hook.result.current.validationError)
+      .toMatch(/One provider must be the default/i);
+  });
+
+  // The issue, end to end: fill the default card in and the configuration
+  // saves, carrying the reserved id. Before the fix the card's name field
+  // moved that id on the first keystroke and nothing could move it back, so
+  // this save was unreachable — the gate below never passed again.
+  // On a provider that actually HAS a credential field: Ollama does not, so
+  // the same assertion against it proved less than it looked.
+  it('saves the filled-in slot as the reserved default entry', async () => {
+    const hook = await loaded();
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, provider: 'openai', apiKey: 'a-key' })),
+      );
+    });
+    act(() => {
+      hook.result.current.setLayerModels({ default: { provider_id: 'default', model: 'gpt-4o' } });
+    });
+
+    expect(hook.result.current.validationError).toBeNull();
+    // The id the Models tab resolves a discovered model list against, and
+    // the id an older agent image reads llm-credentials for.
+    expect(hook.result.current.entries).toEqual([
+      { id: 'default', label: undefined, provider: 'openai', config: {} },
+    ]);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+
+    expect(ok).toBe(true);
+    expect(api.updateProject).toHaveBeenCalledWith('p1', {
+      llm_providers: [{ id: 'default', label: undefined, provider: 'openai', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'gpt-4o' } },
+    });
+    // Under the legacy key, which is the whole reason the slot is reserved.
+    expect(api.setSecret).toHaveBeenCalledWith('p1', 'llm-credentials', 'a-key');
+  });
+});

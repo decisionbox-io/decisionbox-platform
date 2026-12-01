@@ -16,12 +16,37 @@ jest.mock('@/components/projects/WarehouseConfigPanel', () => ({
 // (ProviderCredentialsPhase.handleLoad builds it). The mock does the same, so
 // which endpoint the panel then asks is testable.
 jest.mock('@/components/ProviderCredentialsPhase', () => ({
-  ProviderCredentialsPhase: ({ value, onLoad, children }: {
+  ProviderCredentialsPhase: ({ value, onChange, onLoad, children }: {
     value: { provider: string; authMethod: string; config: Record<string, string>; apiKey: string };
+    onChange: (next: { provider: string; authMethod: string; config: Record<string, string>; apiKey: string }) => void;
     onLoad: (cfg: Record<string, string>) => Promise<unknown>;
     children?: React.ReactNode;
   }) => (
     <div>
+      {/*
+        * The two inputs the real phase has, so a test can prove a card
+        * still ACCEPTS a provider and a credential rather than merely
+        * rendering. Labelled distinctly from the panel's own "Name".
+        *
+        * WRAPPED in their labels rather than linked by id: the panel
+        * renders one of these per card, and a shared id would point every
+        * card's label at the FIRST card's input, so a multi-card test
+        * could not reach the connection it meant.
+        */}
+      <label>
+        mock provider
+        <input
+          value={value.provider}
+          onChange={(e) => onChange({ ...value, provider: e.currentTarget.value })}
+        />
+      </label>
+      <label>
+        mock api key
+        <input
+          value={value.apiKey}
+          onChange={(e) => onChange({ ...value, apiKey: e.currentTarget.value })}
+        />
+      </label>
       <button
         type="button"
         onClick={() => {
@@ -394,5 +419,66 @@ describe('LLMProvidersPanel — the reserved entry', () => {
     expect(screen.getAllByLabelText('Name')).toHaveLength(1);
     expect(screen.queryByRole('button', { name: 'Remove default' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Remove cheap' })).toBeInTheDocument();
+  });
+});
+
+// #581 — the reserved slot on a project that has never been configured.
+//
+// Such a project arrives here with the blank entry entryFormsFrom unshifts,
+// and that entry IS the reserved one: its id is already `default`, it just
+// has nothing in it yet. Rendered as an ordinary new card it was handed a
+// name field and a remove button, and both were one-way. Naming it moved
+// its id off `default` (llmProviderIdFromName keeps every reserved id out
+// of reach, so even typing "default" yields `default-2`); removing it
+// dropped the only entry that could hold the id. The save gate requires an
+// entry whose id is exactly `default`, and entryFormsFrom — the only thing
+// that creates the slot — runs once, on load. So the save died with no
+// route back, taking the credential already typed with the reload that was
+// the only way out.
+describe('LLMProvidersPanel — the reserved slot before it is saved', () => {
+  const blankSlot = () => entryFormsFrom([], PROVIDERS);
+
+  it('is the reserved entry, not an ordinary new one', () => {
+    expect(blankSlot()).toEqual([expect.objectContaining({ id: 'default', isNew: true })]);
+  });
+
+  it('offers neither a name to edit nor a way to remove it', () => {
+    renderPanel(blankSlot());
+    expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Remove/i })).not.toBeInTheDocument();
+  });
+
+  // The same change must not freeze the entries that SHOULD be editable:
+  // a secondary connection is named by the user and is removable while no
+  // layer points at it.
+  it('leaves a secondary entry added beside it nameable and removable', () => {
+    const onChange = renderPanel([...blankSlot(), form({ id: '', isNew: true })]);
+    expect(screen.getAllByLabelText('Name')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: /^Remove/i })).toBeInTheDocument();
+    // And each card edits its OWN entry: the second card's provider input
+    // must reach the second form, not the reserved slot.
+    fireEvent.change(screen.getAllByLabelText('mock provider')[1], { target: { value: 'claude' } });
+    const next = onChange.mock.calls.at(-1)![0];
+    expect(next[0]).toMatchObject({ id: 'default', provider: '' });
+    expect(next[1]).toMatchObject({ provider: 'claude' });
+  });
+
+  // Taking the name field away must not take the card's REASON for existing
+  // with it. Asserting only that the two controls are gone would pass just
+  // as well if the whole card had stopped accepting input, and the point of
+  // this slot is that a provider and a credential CAN be entered on it —
+  // under the reserved id, which is what files the credential.
+  it('still accepts a provider on the reserved slot, under the reserved id', () => {
+    const onChange = renderPanel(blankSlot());
+    fireEvent.change(screen.getByLabelText('mock provider'), { target: { value: 'openai' } });
+    expect(onChange.mock.calls.at(-1)![0][0]).toMatchObject({ id: 'default', provider: 'openai' });
+  });
+
+  it('files a credential typed on it under the legacy llm-credentials key', () => {
+    const onChange = renderPanel([{ ...blankSlot()[0], provider: 'openai' }]);
+    fireEvent.change(screen.getByLabelText('mock api key'), { target: { value: 'a-key' } });
+    const next = onChange.mock.calls.at(-1)![0][0];
+    expect(next).toMatchObject({ id: 'default', apiKey: 'a-key' });
+    expect(pendingCredentialWrites([next])).toEqual([{ key: 'llm-credentials', value: 'a-key' }]);
   });
 });
