@@ -130,20 +130,37 @@ func (m *mockProjectRepo) List(_ context.Context, limit, offset int) ([]*models.
 	return result, nil
 }
 
-// UpdateIfLLMConfigRevision mirrors the real repository's compare-and-set:
-// the write lands only while the STORED revision is still the expected one.
-// Modelling it as an unconditional write would let the handler tests pass
-// while the guard they are about did nothing.
-func (m *mockProjectRepo) UpdateIfLLMConfigRevision(ctx context.Context, id string, p *models.Project, expected int) error {
+// UpdateProjectWrite mirrors the real repository's three LLM behaviours —
+// the compare-and-set, the atomic increment, and leaving the configuration
+// out of a write that did not name it. Modelling any of them as a plain write
+// would let the handler tests pass while the guards they are about did
+// nothing.
+func (m *mockProjectRepo) UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts database.ProjectWriteOptions) error {
 	m.mu.Lock()
 	stored, ok := m.projects[id]
 	current := 0
+	var snapshot models.Project
 	if ok {
 		current = stored.LLMConfigRevision
+		snapshot = *stored
 	}
 	m.mu.Unlock()
-	if ok && current != expected {
+
+	if ok && opts.ExpectLLMConfigRevision != nil && current != *opts.ExpectLLMConfigRevision {
 		return database.ErrLLMConfigRevisionConflict
+	}
+	if ok && opts.LeaveLLMConfigAlone {
+		p.LLMProviders = snapshot.LLMProviders
+		p.LayerModels = snapshot.LayerModels
+		p.LLM = snapshot.LLM
+		p.BlurbLLM = snapshot.BlurbLLM
+		p.ReasoningEnabled = snapshot.ReasoningEnabled
+		p.PromptCacheEnabled = snapshot.PromptCacheEnabled
+		p.LLMConfigVersion = snapshot.LLMConfigVersion
+		p.LLMConfigRevision = snapshot.LLMConfigRevision
+	}
+	if opts.AdvanceLLMConfigRevision {
+		p.LLMConfigRevision = current + 1
 	}
 	return m.Update(ctx, id, p)
 }

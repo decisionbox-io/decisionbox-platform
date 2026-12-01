@@ -552,13 +552,21 @@ for a project with no stored rows includes the legacy `llm` / `blurb_llm`
 fields and the `prompt_cache_enabled` / `reasoning_enabled` toggles the
 settings pre-fill is derived from. A save that changes nothing moves nothing.
 
-It is also **raised, never set**. This endpoint writes the whole project
-document, so a write made from a stale read carries a stale copy of every
-field — and setting the revision from one would move it backwards, after
-which a pin that should have been stale would be accepted. Keeping it
-monotonic means the pin stays trustworthy whatever order concurrent writers
-land in. The stale copy of the *other* fields is the pre-existing property of
-a whole-document read-modify-write and is not addressed by this precondition.
+It **advances inside the write**, never from a value the request computed.
+Two requests that read one revision and compute different configurations
+would both propose the next, and whichever landed second would publish its
+configuration under a revision an editor already holds — so a stale save
+would pass. An atomic increment gives two changing writes two revisions.
+
+A request that names **no** LLM field does not write one. This endpoint reads
+the project, merges the request onto it and writes the whole document back, so
+a rename made from a stale read would otherwise replay its own copy of the
+configuration over whatever landed in between. Leaving those keys out is
+exactly equivalent for a request that did not touch them.
+
+An explicit `null` precondition is a `400`, not an omission: a client that
+serialises a missing revision as `null` is asking for a conditional write and
+would otherwise silently get an unconditional one.
 
 ```bash
 curl -X PUT http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011 \

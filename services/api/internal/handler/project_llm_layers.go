@@ -282,6 +282,10 @@ func llmProviderRepointConflict(
 	storedEntries []llmlayer.ProviderEntry,
 	storedRows map[string]llmlayer.LayerModel,
 	incoming *models.Project,
+	// afterMerge is what the entries resolve to once this write lands, for a
+	// request that clears the list and leaves the resolver to synthesise them
+	// from the legacy block.
+	afterMerge []llmlayer.ProviderEntry,
 ) string {
 	// Only STORED rows can be stranded. With none, "connections stored, no
 	// models" is the gated, unrunnable state the settings page opens in, and
@@ -307,8 +311,19 @@ func llmProviderRepointConflict(
 	for _, e := range storedEntries {
 		before[canonical(e.ID)] = e
 	}
+	// What the rows will resolve through AFTER this write, which is not
+	// always what the request listed: clearing llm_providers leaves the
+	// resolver synthesising entries from the legacy block, and
+	// applyLLMLayerUpdate materialises exactly those when rows are present.
+	// Reading the request's list alone meant an empty one skipped every row,
+	// and a cleared list plus a different legacy block repointed a configured
+	// project while keeping its old model ids.
+	resolved := incoming.LLMProviders
+	if len(resolved) == 0 {
+		resolved = afterMerge
+	}
 	after := map[string]llmlayer.ProviderEntry{}
-	for _, e := range incoming.LLMProviders {
+	for _, e := range resolved {
 		after[canonical(e.ID)] = e
 	}
 
@@ -680,7 +695,18 @@ func seedProjectLLMConfig(project *models.Project, resp *projectLLMConfigRespons
 	entries, rows := project.LLMLayerConfig().SeedFromLegacy()
 
 	if len(resp.Providers) == 0 && len(entries) > 0 {
-		resp.Providers = entries
+		// Unstripped when the ROWS are stored. SeedFromLegacy partitions the
+		// pair it returns, moving each entry's model-scoped half onto the
+		// rows it also derives — but those rows are not used when real ones
+		// exist, so a legacy token cap ended up in neither half of the form
+		// and an unchanged save deleted a live setting. Handing the entries
+		// over whole lets the dashboard's own materialisation move them onto
+		// the stored rows, which is what it is for.
+		if len(resp.LayerModels) > 0 {
+			resp.Providers = project.EffectiveLLMProviders()
+		} else {
+			resp.Providers = entries
+		}
 		resp.SeededProviders = true
 	}
 	if len(resp.LayerModels) == 0 && len(rows) > 0 {
@@ -913,7 +939,7 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 	// one is a client error whatever the deployment does with the
 	// configuration afterwards, and documenting a 400 that a managed
 	// deployment answers 200 to would be a lie about the API.
-	if status, msg := llmConfigRevisionConflict(existing, sentFields); msg != "" {
+	if status, msg := llmConfigRevisionConflict(existing, before.pin); msg != "" {
 		writeError(w, status, msg)
 		return false, nil
 	}
@@ -922,6 +948,12 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 		existing.LLMProviders = incoming.LLMProviders
 		existing.LayerModels = incoming.LayerModels
 		existing.LLMConfigVersion = incoming.LLMConfigVersion
+		// The gateway preset replaces the configuration wholesale, and the
+		// first write after it is enabled or changed moves what every client
+		// is shown. Skipping the bump here left a client holding the old
+		// revision able to pass a precondition against a configuration it
+		// has never seen.
+		bumpLLMConfigRevision(existing, before.fingerprint)
 		return true, nil
 	}
 
@@ -1022,7 +1054,16 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 		// below judges them — the settings page repoints and re-chooses in
 		// one request, which is the shape this refusal asks for.
 		if !layersSent {
-			if msg := llmProviderRepointConflict(before.entries, existing.LayerModels, incoming); msg != "" {
+			// What a CLEARED list leaves behind: the resolver's synthesis
+			// from the legacy block, which is also what
+			// applyLLMLayerUpdate materialises below. existing.LLMProviders
+			// still holds the stored list at this point, so asking it
+			// would answer about the configuration being replaced.
+			synthesised := existing.LLMLayerConfig()
+			synthesised.Providers = nil
+			if msg := llmProviderRepointConflict(
+				before.entries, existing.LayerModels, incoming, synthesised.EffectiveProviders(),
+			); msg != "" {
 				writeError(w, http.StatusBadRequest, msg)
 				return false, nil
 			}
@@ -1164,13 +1205,39 @@ func mirrorLegacyLLMOntoDefaultLayer(p *models.Project) {
 type llmPreMergeState struct {
 	fingerprint string
 	entries     []llmlayer.ProviderEntry
+	// pin is the revision the request asserted, parsed ONCE: nil when it
+	// asserted none. Carried here so the comparison the handler makes and
+	// the expectation the write enforces cannot disagree about what was
+	// sent.
+	pin *int
 }
 
-func captureLLMPreMergeState(p *models.Project) llmPreMergeState {
+func captureLLMPreMergeState(p *models.Project, pin *int) llmPreMergeState {
 	return llmPreMergeState{
 		fingerprint: llmConfigFingerprint(p),
 		entries:     p.EffectiveLLMProviders(),
+		pin:         pin,
 	}
+}
+
+// llmConfigChanged reports whether this request moved the configuration, so
+// the write can advance the revision inside its own atomic update.
+func llmConfigChanged(p *models.Project, before llmPreMergeState) bool {
+	return llmConfigFingerprint(p) != before.fingerprint
+}
+
+// llmFieldSent reports whether a request named any part of the LLM
+// configuration. A request that named none must not write one.
+func llmFieldSent(sentFields map[string]json.RawMessage) bool {
+	for _, k := range []string{
+		"llm_providers", "layer_models", "llm", "blurb_llm",
+		"prompt_cache_enabled", "reasoning_enabled",
+	} {
+		if _, ok := sentFields[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // llmConfigFingerprint renders the two halves of a project's per-layer
@@ -1245,10 +1312,40 @@ func llmConfigFingerprint(p *models.Project) string {
 		b.WriteString("\x00")
 		b.WriteString(lm.Model)
 		b.WriteString("\x00")
-		writeSortedConfig(&b, lm.Config)
+		// RESOLVED, not raw, for the default row's two toggles.
+		//
+		// GET /llm/config states them explicitly on that row whatever the
+		// stored map says, filling an omission from the legacy project
+		// toggles — so the raw map and the shown configuration disagree in
+		// both directions. A legacy toggle write changed what the next
+		// editor sees while the raw row stood still (no bump, and a stale
+		// form could undo it), and a client echoing the GET response back
+		// added the stated keys and bumped the revision for a change nobody
+		// made (a 409 nobody earned).
+		writeSortedConfig(&b, resolvedRowConfig(p, key, lm))
 		b.WriteString("\x01")
 	}
 	return b.String()
+}
+
+// resolvedRowConfig renders a row's config with the DEFAULT row's two
+// toggles stated the way GET /llm/config states them, so the fingerprint
+// compares the configuration a client is shown rather than the map as typed.
+func resolvedRowConfig(p *models.Project, key string, lm llmlayer.LayerModel) map[string]string {
+	if key != llmlayer.DefaultLayer {
+		return lm.Config
+	}
+	spec, err := p.LayerSpecUnchecked(llmlayer.DefaultLayer)
+	if err != nil {
+		return lm.Config
+	}
+	out := make(map[string]string, len(lm.Config)+2)
+	for k, v := range lm.Config {
+		out[k] = v
+	}
+	out[gollm.PromptCacheKey] = boolConfigValue(spec.PromptCache)
+	out[gollm.ReasoningEnabledKey] = boolConfigValue(spec.Reasoning)
+	return out
 }
 
 // boolPointerKey renders a tri-state legacy toggle: unset is its own value,
@@ -1303,16 +1400,11 @@ func bumpLLMConfigRevision(p *models.Project, before string) {
 // proceed. A malformed pin is the CLIENT's mistake and gets a 400: answering
 // 409 would tell the user to reload a page whose next save would be refused
 // the same way.
-func llmConfigRevisionConflict(existing *models.Project, sentFields map[string]json.RawMessage) (int, string) {
-	raw, sent := sentFields["if_llm_config_revision"]
-	if !sent || !isNonNullJSON(raw) {
+func llmConfigRevisionConflict(existing *models.Project, pin *int) (int, string) {
+	if pin == nil {
 		return 0, ""
 	}
-	var pin int
-	if err := json.Unmarshal(raw, &pin); err != nil {
-		return http.StatusBadRequest, "if_llm_config_revision: must be a number — send the revision this page loaded"
-	}
-	if pin == existing.LLMConfigRevision {
+	if *pin == existing.LLMConfigRevision {
 		return 0, ""
 	}
 	return http.StatusConflict, llmConfigRevisionConflictMessage
@@ -1322,18 +1414,34 @@ func llmConfigRevisionConflict(existing *models.Project, sentFields map[string]j
 // the conditional write, which can refuse the same request a moment later.
 const llmConfigRevisionConflictMessage = "this project's LLM configuration was changed by someone else while you were editing it — reload and re-apply your change"
 
-// llmConfigRevisionPin reads the revision a request asserted, and whether it
-// asserted one at all.
-func llmConfigRevisionPin(sentFields map[string]json.RawMessage) (int, bool) {
+// parseLLMConfigRevisionPin reads the revision a request asserted.
+//
+// Parsed once, here, so the comparison the handler makes and the expectation
+// the write enforces cannot disagree about what was sent — two readings of
+// the same field was how a malformed value ended up refused by one and
+// ignored by the other.
+//
+// An explicit null is a client error, not an omission. A client that
+// serialises a missing revision as null is asking for a conditional write and
+// would otherwise get an unconditional one, silently losing the protection it
+// asked for.
+func parseLLMConfigRevisionPin(sentFields map[string]json.RawMessage) (*int, string) {
 	raw, sent := sentFields["if_llm_config_revision"]
-	if !sent || !isNonNullJSON(raw) {
-		return 0, false
+	if !sent {
+		return nil, ""
+	}
+	// Checked before Unmarshal, which treats a JSON null as a no-op and
+	// leaves the int at zero — so a null read as "revision 0", which is the
+	// revision of every project that has never been configured. That is an
+	// assertion the client never made, and on such a project it would pass.
+	if !isNonNullJSON(raw) {
+		return nil, "if_llm_config_revision: must be a number — send the revision this page loaded, or omit the field"
 	}
 	var pin int
 	if err := json.Unmarshal(raw, &pin); err != nil {
-		return 0, false
+		return nil, "if_llm_config_revision: must be a number — send the revision this page loaded"
 	}
-	return pin, true
+	return &pin, ""
 }
 
 // stampLLMConfigVersion records that this project has been configured for the

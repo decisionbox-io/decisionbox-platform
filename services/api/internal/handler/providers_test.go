@@ -13,6 +13,7 @@ import (
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/secrets"
+	"github.com/decisionbox-io/decisionbox/services/api/database"
 	"github.com/decisionbox-io/decisionbox/services/api/models"
 
 	// Register real providers so GetProviderMeta finds them.
@@ -235,7 +236,7 @@ func (r *stubProjectRepo) GetByID(_ context.Context, _ string) (*models.Project,
 func (r *stubProjectRepo) Create(context.Context, *models.Project) error             { return nil }
 func (r *stubProjectRepo) List(context.Context, int, int) ([]*models.Project, error) { return nil, nil }
 func (r *stubProjectRepo) Update(context.Context, string, *models.Project) error     { return nil }
-func (r *stubProjectRepo) UpdateIfLLMConfigRevision(context.Context, string, *models.Project, int) error {
+func (r *stubProjectRepo) UpdateProjectWrite(context.Context, string, *models.Project, database.ProjectWriteOptions) error {
 	return nil
 }
 func (r *stubProjectRepo) Delete(context.Context, string) error                      { return nil }

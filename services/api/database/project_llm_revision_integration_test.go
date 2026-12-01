@@ -1,0 +1,203 @@
+//go:build integration
+
+package database
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
+	"github.com/decisionbox-io/decisionbox/services/api/models"
+)
+
+// The LLM configuration's conditional write, against real MongoDB.
+//
+// Every property here is a property of the UPDATE DOCUMENT — a filter on the
+// stored revision, an $inc rather than a $set, and a $set that omits keys —
+// so a fake repository can only restate what it was told. These were the
+// findings a review reproduced against Mongo rather than reasoned about.
+
+func revisionFixture(t *testing.T, repo *ProjectRepository, name string) *models.Project {
+	t.Helper()
+	p := &models.Project{Name: name, Domain: "retail", Status: "active"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock"},
+	}
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	p.LLMConfigVersion = llmlayer.ConfigVersion
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	return p
+}
+
+func TestInteg_ProjectWrite_RevisionAdvancesInsideTheWrite(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+	p := revisionFixture(t, repo, "revision-inc")
+
+	// Two writers that both read revision 0 and compute different
+	// configurations. Setting the revision from a value either one computed
+	// would publish both configurations under revision 1, and an editor
+	// holding the first would then pass the precondition against the second.
+	first, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	second, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+
+	first.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{
+		ProviderID: llmlayer.DefaultProviderID, Model: "sonnet",
+	}
+	if err := repo.UpdateProjectWrite(ctx, p.ID, first, ProjectWriteOptions{
+		AdvanceLLMConfigRevision: true,
+	}); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+
+	second.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{
+		ProviderID: llmlayer.DefaultProviderID, Model: "haiku",
+	}
+	if err := repo.UpdateProjectWrite(ctx, p.ID, second, ProjectWriteOptions{
+		AdvanceLLMConfigRevision: true,
+	}); err != nil {
+		t.Fatalf("second write: %v", err)
+	}
+
+	stored, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if stored.LLMConfigRevision != 2 {
+		t.Fatalf("revision = %d after two changing writes, want 2 — one each", stored.LLMConfigRevision)
+	}
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "haiku" {
+		t.Fatalf("model = %q, want the second write", got)
+	}
+
+	// So the editor holding the FIRST write's revision is stale, and the
+	// precondition says so instead of letting it overwrite.
+	stale := 1
+	first.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{
+		ProviderID: llmlayer.DefaultProviderID, Model: "sonnet",
+	}
+	err = repo.UpdateProjectWrite(ctx, p.ID, first, ProjectWriteOptions{
+		ExpectLLMConfigRevision: &stale,
+	})
+	if !errors.Is(err, ErrLLMConfigRevisionConflict) {
+		t.Fatalf("a write at revision 1 = %v, want a conflict", err)
+	}
+	stored, _ = repo.GetByID(ctx, p.ID)
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "haiku" {
+		t.Errorf("model = %q, want the refused write to have changed nothing", got)
+	}
+}
+
+func TestInteg_ProjectWrite_RevisionPinMatchesTheStoredValue(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+	p := revisionFixture(t, repo, "revision-pin")
+
+	// A project that has never been written since the field existed carries
+	// no revision at all, so the filter has to accept both spellings of zero.
+	zero := 0
+	if err := repo.UpdateProjectWrite(ctx, p.ID, p, ProjectWriteOptions{
+		ExpectLLMConfigRevision: &zero,
+	}); err != nil {
+		t.Fatalf("a write pinned at zero against an absent field = %v, want it applied", err)
+	}
+
+	if err := repo.UpdateProjectWrite(ctx, p.ID, p, ProjectWriteOptions{
+		AdvanceLLMConfigRevision: true,
+	}); err != nil {
+		t.Fatalf("advance: %v", err)
+	}
+	one := 1
+	if err := repo.UpdateProjectWrite(ctx, p.ID, p, ProjectWriteOptions{
+		ExpectLLMConfigRevision: &one,
+	}); err != nil {
+		t.Fatalf("a write pinned at the stored revision = %v, want it applied", err)
+	}
+	if err := repo.UpdateProjectWrite(ctx, p.ID, p, ProjectWriteOptions{
+		ExpectLLMConfigRevision: &zero,
+	}); !errors.Is(err, ErrLLMConfigRevisionConflict) {
+		t.Fatalf("a write pinned at zero against revision 1 = %v, want a conflict", err)
+	}
+}
+
+// A write that names no LLM field must not write one: this document is
+// written whole, so a rename made from a stale read would otherwise replay
+// its own copy of the configuration over whatever landed in between.
+func TestInteg_ProjectWrite_LeavesTheConfigurationAloneWhenAsked(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+	p := revisionFixture(t, repo, "revision-leave-alone")
+
+	// A writer reads the project, then someone else changes the models.
+	renamer, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+
+	editor, _ := repo.GetByID(ctx, p.ID)
+	editor.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer:     {ProviderID: llmlayer.DefaultProviderID, Model: "haiku"},
+		llmlayer.LayerExploration: {ProviderID: llmlayer.DefaultProviderID, Model: "haiku"},
+	}
+	if err := repo.UpdateProjectWrite(ctx, p.ID, editor, ProjectWriteOptions{
+		AdvanceLLMConfigRevision: true,
+	}); err != nil {
+		t.Fatalf("editor: %v", err)
+	}
+
+	// The rename lands second, holding the OLD configuration.
+	renamer.Name = "renamed from a stale read"
+	if err := repo.UpdateProjectWrite(ctx, p.ID, renamer, ProjectWriteOptions{
+		LeaveLLMConfigAlone: true,
+	}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	stored, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if stored.Name != "renamed from a stale read" {
+		t.Errorf("name = %q, want the rename applied", stored.Name)
+	}
+	if _, ok := stored.LayerModels[llmlayer.LayerExploration]; !ok {
+		t.Errorf("layer_models = %+v, want the editor's override kept", stored.LayerModels)
+	}
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "haiku" {
+		t.Errorf("default model = %q, want the editor's change kept", got)
+	}
+	if stored.LLMConfigRevision != 1 {
+		t.Errorf("revision = %d, want the rename to have left it at 1", stored.LLMConfigRevision)
+	}
+}
+
+// And the ordinary path still writes the configuration, so the option is a
+// narrowing rather than a new default.
+func TestInteg_ProjectWrite_StillWritesTheConfigurationByDefault(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+	p := revisionFixture(t, repo, "revision-default-path")
+
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "sonnet"},
+	}
+	if err := repo.Update(ctx, p.ID, p); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	stored, _ := repo.GetByID(ctx, p.ID)
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "sonnet" {
+		t.Errorf("model = %q, want the plain Update to have written it", got)
+	}
+}

@@ -9,20 +9,41 @@ import (
 )
 
 // ProjectRepo abstracts project CRUD operations for handler unit testing.
+// ProjectWriteOptions are the LLM-configuration concerns of a project write.
+//
+// They are options on the WRITE rather than properties of the project because
+// each is about what this particular request may do, which the document
+// cannot say.
+type ProjectWriteOptions struct {
+	// ExpectLLMConfigRevision, when set, makes the write apply only while the
+	// stored llm_config_revision still equals it, and returns
+	// ErrLLMConfigRevisionConflict otherwise. The handler compares the
+	// revision too, against the document it read — but that alone leaves a
+	// window one request wide in which two saves both pass and the second
+	// silently replaces the first.
+	ExpectLLMConfigRevision *int
+	// AdvanceLLMConfigRevision increments the stored revision as part of the
+	// write. Set when this request CHANGED the configuration, so that two
+	// concurrent changes cannot publish different configurations under one
+	// revision — which would make a stale pin acceptable.
+	AdvanceLLMConfigRevision bool
+	// LeaveLLMConfigAlone omits every LLM field from the write. Set when the
+	// request named none of them: writing them back would replay this
+	// request's stale copy over whatever landed in between.
+	LeaveLLMConfigAlone bool
+}
+
 type ProjectRepo interface {
 	Create(ctx context.Context, p *models.Project) error
 	GetByID(ctx context.Context, id string) (*models.Project, error)
 	List(ctx context.Context, limit, offset int) ([]*models.Project, error)
 	Update(ctx context.Context, id string, p *models.Project) error
-	// UpdateIfLLMConfigRevision writes the project only while its STORED
-	// llm_config_revision still equals expected, and returns
-	// ErrLLMConfigRevisionConflict otherwise.
-	//
-	// The handler compares the revision too, against the document it read —
-	// but that leaves a window one request wide in which two saves both pass
-	// the comparison and the second silently replaces the first. Putting the
-	// expectation in the write itself closes it.
-	UpdateIfLLMConfigRevision(ctx context.Context, id string, p *models.Project, expected int) error
+	// UpdateProjectWrite writes a project with the LLM-configuration options
+	// below, which exist because this document is written whole: a request
+	// that names no LLM field must not replay its stale copy of one, and the
+	// revision has to advance inside the atomic write rather than be set from
+	// a value the handler computed.
+	UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts ProjectWriteOptions) error
 	Delete(ctx context.Context, id string) error
 	// DeleteCascade removes the project AND all rows in its
 	// project-scoped child collections + feedback by discovery_id.

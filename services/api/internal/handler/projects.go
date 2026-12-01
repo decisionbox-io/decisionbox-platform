@@ -514,12 +514,6 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The configuration as STORED, before any merge below touches it. Both
-	// the revision bump and the repoint guard read through the legacy fields
-	// for a project with no entries of its own, and the merge is about to
-	// rewrite them.
-	llmBefore := captureLLMPreMergeState(existing)
-
 	bodyBytes, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
@@ -537,6 +531,18 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	var sentFields map[string]json.RawMessage
 	_ = json.Unmarshal(bodyBytes, &sentFields)
 	_, warehousesSent := sentFields["warehouses"]
+
+	// The configuration as STORED, before any merge below touches it. Both
+	// the revision bump and the repoint guard read through the legacy fields
+	// for a project with no entries of its own, and the merge is about to
+	// rewrite them.
+	llmPin, pinErr := parseLLMConfigRevisionPin(sentFields)
+	if pinErr != "" {
+		writeError(w, http.StatusBadRequest, pinErr)
+		return
+	}
+	llmBefore := captureLLMPreMergeState(existing, llmPin)
+
 
 	// Managed-inference override (no-op unless AI_GATEWAY_URL is set):
 	// canonicalize the incoming AI config to the gateway preset before
@@ -724,20 +730,15 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The revision the client asserted, read before applyLLMLayerUpdate
-	// bumped it. Carried into the write so the expectation is checked by the
-	// write itself: comparing it in the handler alone leaves a window one
-	// request wide in which two saves both pass and the second silently
-	// replaces the first.
-	//
-	// Only for a request that sent one. A write carrying no pin keeps the
-	// unconditional path it has always had.
-	writeErr := error(nil)
-	if pin, pinned := llmConfigRevisionPin(sentFields); pinned {
-		writeErr = h.repo.UpdateIfLLMConfigRevision(r.Context(), id, existing, pin)
-	} else {
-		writeErr = h.repo.Update(r.Context(), id, existing)
-	}
+	// What this write may do to the LLM configuration, decided from the
+	// request rather than from the document: the expectation the client
+	// asserted, whether the configuration actually changed, and whether the
+	// request named any LLM field at all.
+	writeErr := h.repo.UpdateProjectWrite(r.Context(), id, existing, database.ProjectWriteOptions{
+		ExpectLLMConfigRevision:  llmBefore.pin,
+		AdvanceLLMConfigRevision: llmConfigChanged(existing, llmBefore),
+		LeaveLLMConfigAlone:      !llmFieldSent(sentFields),
+	})
 	if errors.Is(writeErr, database.ErrLLMConfigRevisionConflict) {
 		writeError(w, http.StatusConflict, llmConfigRevisionConflictMessage)
 		return

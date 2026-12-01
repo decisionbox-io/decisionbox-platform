@@ -197,9 +197,6 @@ func clearedProjectFields(p *models.Project) bson.M {
 			unset[f.bsonName] = ""
 		}
 	}
-	if len(unset) == 0 {
-		return nil
-	}
 	return unset
 }
 
@@ -208,7 +205,25 @@ func clearedProjectFields(p *models.Project) bson.M {
 var ErrLLMConfigRevisionConflict = errors.New("the LLM configuration changed since it was read")
 
 func (r *ProjectRepository) Update(ctx context.Context, id string, p *models.Project) error {
-	return r.update(ctx, id, p, nil)
+	return r.update(ctx, id, p, nil, ProjectWriteOptions{})
+}
+
+// UpdateProjectWrite writes with the LLM-configuration options below.
+func (r *ProjectRepository) UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts ProjectWriteOptions) error {
+	if opts.ExpectLLMConfigRevision == nil {
+		return r.update(ctx, id, p, nil, opts)
+	}
+	return r.update(ctx, id, p, revisionFilter(*opts.ExpectLLMConfigRevision), opts)
+}
+
+// revisionFilter matches a stored revision, accepting both spellings of zero:
+// the field is omitempty in bson, and every project written before it existed
+// has none.
+func revisionFilter(expected int) bson.M {
+	if expected == 0 {
+		return bson.M{"$in": bson.A{0, nil}}
+	}
+	return bson.M{"$eq": expected}
 }
 
 // UpdateIfLLMConfigRevision writes only while the stored
@@ -218,16 +233,16 @@ func (r *ProjectRepository) Update(ctx context.Context, id string, p *models.Pro
 // bson, and every project written before the field existed has none — so the
 // filter has to accept both spellings of zero.
 func (r *ProjectRepository) UpdateIfLLMConfigRevision(ctx context.Context, id string, p *models.Project, expected int) error {
-	var pin bson.M
-	if expected == 0 {
-		pin = bson.M{"$in": bson.A{0, nil}}
-	} else {
-		pin = bson.M{"$eq": expected}
-	}
-	return r.update(ctx, id, p, pin)
+	return r.update(ctx, id, p, revisionFilter(expected), ProjectWriteOptions{})
 }
 
-func (r *ProjectRepository) update(ctx context.Context, id string, p *models.Project, revisionPin bson.M) error {
+func (r *ProjectRepository) update(
+	ctx context.Context,
+	id string,
+	p *models.Project,
+	revisionPin bson.M,
+	opts ProjectWriteOptions,
+) error {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
 		return fmt.Errorf("invalid project id %q: %w", id, err)
@@ -241,25 +256,43 @@ func (r *ProjectRepository) update(ctx context.Context, id string, p *models.Pro
 	p.ID = ""
 	p.UpdatedAt = time.Now()
 
-	// The revision is raised, never set.
+	// The revision is never SET from a value this process computed.
 	//
-	// This handler reads the project, merges a request onto it and writes the
-	// whole document back, so an UNPINNED write made from a stale read — a
-	// rename, say — carries a stale copy of every field, the revision
-	// included. Setting it would move the revision BACKWARDS, and a pin that
-	// should have been stale would then be accepted. $max keeps it monotonic
-	// whatever order concurrent writers land in, so the pin stays
-	// trustworthy even where the stale field copy is not.
-	//
-	// The stale copy of the other fields is the pre-existing property of a
-	// whole-document read-modify-write and is not addressed here.
+	// Two requests that read revision 1 and compute different configurations
+	// would both propose 2, and whichever landed second would publish its
+	// configuration under a revision an editor already holds — so a stale
+	// save would pass the precondition. $inc makes the advance part of the
+	// atomic write instead: two changing writes get 2 and 3, and the editor
+	// holding 2 is stale, which is the truth.
 	revision := p.LLMConfigRevision
 	p.LLMConfigRevision = 0 // omitempty keeps it out of $set
-	update := bson.M{"$set": p}
-	if revision > 0 {
-		update["$max"] = bson.M{"llm_config_revision": revision}
+
+	set, err := projectSetDocument(p)
+	if err != nil {
+		return err
 	}
-	if unset := clearedProjectFields(p); len(unset) > 0 {
+	unset := clearedProjectFields(p)
+
+	// A write that names no LLM field must not write one.
+	//
+	// This handler reads the project, merges a request onto it and writes the
+	// whole document back — so a rename made from a stale read would replay
+	// its stale copy of the configuration over whatever landed in between,
+	// silently reverting it. Leaving those keys out of the write is exactly
+	// equivalent for a request that did not touch them, and removes the
+	// replay.
+	if opts.LeaveLLMConfigAlone {
+		for _, k := range llmConfigBSONFields {
+			delete(set, k)
+			delete(unset, k)
+		}
+	}
+
+	update := bson.M{"$set": set}
+	if opts.AdvanceLLMConfigRevision {
+		update["$inc"] = bson.M{"llm_config_revision": 1}
+	}
+	if len(unset) > 0 {
 		update["$unset"] = unset
 	}
 
@@ -279,13 +312,53 @@ func (r *ProjectRepository) update(ctx context.Context, id string, p *models.Pro
 		// two apart, so a concurrent edit does not report as a missing
 		// project — the same distinction the Playbook repository draws.
 		if revisionPin != nil {
-			if n, cerr := r.col.CountDocuments(ctx, bson.M{"_id": oid}); cerr == nil && n > 0 {
+			n, cerr := r.col.CountDocuments(ctx, bson.M{"_id": oid})
+			if cerr != nil {
+				// A timeout or a dropped connection is not a deleted
+				// project, and reporting one as the other sends the caller —
+				// and whoever reads the log — after the wrong thing.
+				return fmt.Errorf("update project: could not tell a revision conflict from a missing project: %w", cerr)
+			}
+			if n > 0 {
 				return ErrLLMConfigRevisionConflict
 			}
 		}
 		return fmt.Errorf("project not found")
 	}
+	// The caller's struct is its own JSON response, so it has to carry what
+	// the write actually produced rather than what it proposed.
+	if opts.AdvanceLLMConfigRevision {
+		p.LLMConfigRevision = revision + 1
+	}
 	return nil
+}
+
+// projectSetDocument renders the project as the document $set would receive,
+// so individual keys can be left out of a write.
+func projectSetDocument(p *models.Project) (bson.M, error) {
+	raw, err := bson.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("encode project: %w", err)
+	}
+	var out bson.M
+	if err := bson.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode project: %w", err)
+	}
+	return out, nil
+}
+
+// llmConfigBSONFields are every stored field the LLM configuration is spread
+// across — the plural halves, the legacy mirror an older agent image reads,
+// and the two generation counters.
+var llmConfigBSONFields = []string{
+	"llm_providers",
+	"layer_models",
+	"llm",
+	"blurb_llm",
+	"reasoning_enabled",
+	"prompt_cache_enabled",
+	"llm_config_version",
+	"llm_config_revision",
 }
 
 func (r *ProjectRepository) Delete(ctx context.Context, id string) error {

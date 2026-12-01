@@ -56,7 +56,7 @@ func (m *mockProjectRepoForSearch) Update(_ context.Context, _ string, _ *models
 
 // Search never writes the LLM configuration; present so this stub satisfies
 // the repository interface.
-func (m *mockProjectRepoForSearch) UpdateIfLLMConfigRevision(_ context.Context, _ string, _ *models.Project, _ int) error {
+func (m *mockProjectRepoForSearch) UpdateProjectWrite(_ context.Context, _ string, _ *models.Project, _ database.ProjectWriteOptions) error {
 	return nil
 }
 func (m *mockProjectRepoForSearch) Delete(_ context.Context, _ string) error        { return nil }
