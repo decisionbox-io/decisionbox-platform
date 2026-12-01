@@ -386,22 +386,24 @@ describe('useLLMConfig — a project with no provider entries', () => {
   // saves, carrying the reserved id. Before the fix the card's name field
   // moved that id on the first keystroke and nothing could move it back, so
   // this save was unreachable — the gate below never passed again.
+  // On a provider that actually HAS a credential field: Ollama does not, so
+  // the same assertion against it proved less than it looked.
   it('saves the filled-in slot as the reserved default entry', async () => {
     const hook = await loaded();
     act(() => {
       hook.result.current.setEntryForms(
-        hook.result.current.entryForms.map((f) => ({ ...f, provider: 'ollama', apiKey: 'sk-typed' })),
+        hook.result.current.entryForms.map((f) => ({ ...f, provider: 'openai', apiKey: 'a-key' })),
       );
     });
     act(() => {
-      hook.result.current.setLayerModels({ default: { provider_id: 'default', model: 'qwen2.5' } });
+      hook.result.current.setLayerModels({ default: { provider_id: 'default', model: 'gpt-4o' } });
     });
 
     expect(hook.result.current.validationError).toBeNull();
     // The id the Models tab resolves a discovered model list against, and
     // the id an older agent image reads llm-credentials for.
     expect(hook.result.current.entries).toEqual([
-      { id: 'default', label: undefined, provider: 'ollama', config: {} },
+      { id: 'default', label: undefined, provider: 'openai', config: {} },
     ]);
 
     let ok: boolean | undefined;
@@ -409,10 +411,10 @@ describe('useLLMConfig — a project with no provider entries', () => {
 
     expect(ok).toBe(true);
     expect(api.updateProject).toHaveBeenCalledWith('p1', {
-      llm_providers: [{ id: 'default', label: undefined, provider: 'ollama', config: {} }],
-      layer_models: { default: { provider_id: 'default', model: 'qwen2.5' } },
+      llm_providers: [{ id: 'default', label: undefined, provider: 'openai', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'gpt-4o' } },
     });
     // Under the legacy key, which is the whole reason the slot is reserved.
-    expect(api.setSecret).toHaveBeenCalledWith('p1', 'llm-credentials', 'sk-typed');
+    expect(api.setSecret).toHaveBeenCalledWith('p1', 'llm-credentials', 'a-key');
   });
 });

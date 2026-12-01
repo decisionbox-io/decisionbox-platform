@@ -16,12 +16,30 @@ jest.mock('@/components/projects/WarehouseConfigPanel', () => ({
 // (ProviderCredentialsPhase.handleLoad builds it). The mock does the same, so
 // which endpoint the panel then asks is testable.
 jest.mock('@/components/ProviderCredentialsPhase', () => ({
-  ProviderCredentialsPhase: ({ value, onLoad, children }: {
+  ProviderCredentialsPhase: ({ value, onChange, onLoad, children }: {
     value: { provider: string; authMethod: string; config: Record<string, string>; apiKey: string };
+    onChange: (next: { provider: string; authMethod: string; config: Record<string, string>; apiKey: string }) => void;
     onLoad: (cfg: Record<string, string>) => Promise<unknown>;
     children?: React.ReactNode;
   }) => (
     <div>
+      {/*
+        * The two inputs the real phase has, so a test can prove a card
+        * still ACCEPTS a provider and a credential rather than merely
+        * rendering. Labelled distinctly from the panel's own "Name".
+        */}
+      <label htmlFor="mock-provider">mock provider</label>
+      <input
+        id="mock-provider"
+        value={value.provider}
+        onChange={(e) => onChange({ ...value, provider: e.currentTarget.value })}
+      />
+      <label htmlFor="mock-api-key">mock api key</label>
+      <input
+        id="mock-api-key"
+        value={value.apiKey}
+        onChange={(e) => onChange({ ...value, apiKey: e.currentTarget.value })}
+      />
       <button
         type="button"
         onClick={() => {
@@ -430,5 +448,24 @@ describe('LLMProvidersPanel — the reserved slot before it is saved', () => {
     renderPanel([...blankSlot(), form({ id: '', isNew: true })]);
     expect(screen.getAllByLabelText('Name')).toHaveLength(1);
     expect(screen.getByRole('button', { name: /^Remove/i })).toBeInTheDocument();
+  });
+
+  // Taking the name field away must not take the card's REASON for existing
+  // with it. Asserting only that the two controls are gone would pass just
+  // as well if the whole card had stopped accepting input, and the point of
+  // this slot is that a provider and a credential CAN be entered on it —
+  // under the reserved id, which is what files the credential.
+  it('still accepts a provider on the reserved slot, under the reserved id', () => {
+    const onChange = renderPanel(blankSlot());
+    fireEvent.change(screen.getByLabelText('mock provider'), { target: { value: 'openai' } });
+    expect(onChange.mock.calls.at(-1)![0][0]).toMatchObject({ id: 'default', provider: 'openai' });
+  });
+
+  it('files a credential typed on it under the legacy llm-credentials key', () => {
+    const onChange = renderPanel([{ ...blankSlot()[0], provider: 'openai' }]);
+    fireEvent.change(screen.getByLabelText('mock api key'), { target: { value: 'a-key' } });
+    const next = onChange.mock.calls.at(-1)![0][0];
+    expect(next).toMatchObject({ id: 'default', apiKey: 'a-key' });
+    expect(pendingCredentialWrites([next])).toEqual([{ key: 'llm-credentials', value: 'a-key' }]);
   });
 });
