@@ -730,3 +730,58 @@ func TestInteg_Feedback_BackfillCannotBlockStartup(t *testing.T) {
 		t.Errorf("mine = %+v, want the no-auth caller's own like", target.Mine)
 	}
 }
+
+func TestInteg_Feedback_SubjectBeginningWithDollarIsData(t *testing.T) {
+	// A subject is whatever the identity provider mints, and nothing forbids a
+	// leading "$". Compared as an aggregation expression rather than as data,
+	// "$bob" resolves to a missing field (so a reader never sees their own
+	// rating) and "$user_id" resolves to each row's own owner (so the
+	// comparison is true for EVERY row, and the caller is handed another
+	// reader's record and private comment as "mine").
+	ctx := context.Background()
+	repo := NewFeedbackRepository(testDB)
+
+	const disc = "disc-dollar"
+	t.Cleanup(func() { _, _ = testDB.Collection("feedback").DeleteMany(ctx, bson.M{"discovery_id": disc}) })
+
+	for _, sub := range []string{"$bob", "$user_id", "plain-carol"} {
+		if _, err := repo.Upsert(ctx, fbRating(disc, sub, "insight", "i-1", models.RatingLike, "comment of "+sub)); err != nil {
+			t.Fatalf("upsert as %q: %v", sub, err)
+		}
+	}
+
+	for _, sub := range []string{"$bob", "$user_id", "plain-carol"} {
+		entries, err := repo.ListByDiscovery(ctx, disc, sub)
+		if err != nil {
+			t.Fatalf("list as %q: %v", sub, err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("as %q: entries = %d, want 1", sub, len(entries))
+		}
+		got := entries[0]
+		if got.Mine == nil {
+			t.Fatalf("as %q: mine = null — the subject was not compared as data", sub)
+		}
+		if got.Mine.UserID != sub {
+			t.Errorf("as %q: mine belongs to %q — another reader's record was served", sub, got.Mine.UserID)
+		}
+		if got.Mine.Comment != "comment of "+sub {
+			t.Errorf("as %q: comment = %q, want this reader's own", sub, got.Mine.Comment)
+		}
+		if got.Likes != 3 {
+			t.Errorf("as %q: likes = %d, want 3", sub, got.Likes)
+		}
+	}
+
+	// And withdrawal still reaches only the caller's own row.
+	after, err := repo.DeleteMine(ctx, disc, "$user_id", "insight", "i-1")
+	if err != nil {
+		t.Fatalf("DeleteMine: %v", err)
+	}
+	if after.Mine != nil {
+		t.Errorf("mine = %+v after withdrawing", after.Mine)
+	}
+	if after.Likes != 2 {
+		t.Errorf("likes = %d after one withdrawal, want 2 — the other readers' rows must survive", after.Likes)
+	}
+}

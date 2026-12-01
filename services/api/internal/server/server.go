@@ -137,7 +137,7 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	// same path as POST /api/v1/projects/{id}/discover, reusing all
 	// lifecycle/schema-index gating, run reservation, and policy checks.
 	discoverytrigger.Register(discoveries.StartRun)
-	feedback := handler.NewFeedbackHandler(feedbackRepo)
+	feedback := handler.NewFeedbackHandler(feedbackRepo, discoveryRepo, projectRepo)
 	pricing := handler.NewPricingHandler(pricingRepo)
 	secretsHandler := handler.NewSecretsHandler(secretProvider, projectRepo)
 	testConn := handler.NewTestConnectionHandler(projectRepo, agentRunner)

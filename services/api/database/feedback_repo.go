@@ -165,8 +165,16 @@ func (r *FeedbackRepository) aggregate(ctx context.Context, match bson.M, userID
 			"discovery_id": bson.M{"$first": "$discovery_id"},
 			"likes":        ratingCount(models.RatingLike),
 			"dislikes":     ratingCount(models.RatingDislike),
+			// $literal, because a subject is DATA. An OIDC sub is whatever
+			// the identity provider mints, and nothing forbids a leading
+			// "$" — which the aggregation language would otherwise read as a
+			// field path. "$bob" would resolve to a missing field and match
+			// nobody, so a reader would never see their own rating; "$user_id"
+			// would resolve to the row's own owner and make the comparison
+			// true for EVERY row, handing the caller another reader's record
+			// and private comment as "mine".
 			"mine": bson.M{"$push": bson.M{"$cond": bson.A{
-				bson.M{"$eq": bson.A{"$user_id", userID}}, "$$ROOT", "$$REMOVE",
+				bson.M{"$eq": bson.A{"$user_id", bson.M{"$literal": userID}}}, "$$ROOT", "$$REMOVE",
 			}}},
 		}}},
 		{{Key: "$set", Value: bson.M{

@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   The agent folds each finding's readers into one line of `{{PREVIOUS_CONTEXT}}` and renders the split with it ("marked not useful by 3 of 4 readers"). Per-reader rows would otherwise repeat a finding once per reader and list a finding its readers disagree about under *both* "disliked (AVOID)" and "liked (MONITOR)". An even split reads as MONITOR, since AVOID tells the next run to suppress a line of enquiry.
 
+  Writes are authorised against the project the run belongs to, resolved from the stored discovery and not from the request body. These routes are keyed by run id, so they sit outside the project-ACL middleware — the same gap `POST /api/v1/runs/{runId}/resume` and its siblings each close by hand — and it matters more now that rating is open to `viewer`: the old role floor kept an excluded viewer out of the write path incidentally, and a rating is not inert, it steers what the next run investigates and avoids. `target_id` is bounded at 200 characters (it is part of the stored key) and `comment` at 2000 (it is rendered into the next run's prompt).
+
 - **Rating a finding and marking one read no longer require `member`.** `POST`/`DELETE /api/v1/discoveries/{runId}/feedback` and `POST`/`DELETE /api/v1/projects/{id}/reads` are now open to `viewer`. Both are the reader reacting to a finding rather than changing project configuration, and both key every write on the caller, so the tier gate only has to admit someone who could own one. The old floor collected the signal from the smallest group and left out the readers it exists to hear from: most business readers can only ever be viewers.
 
 ## [0.43.0] - 2026-11-30

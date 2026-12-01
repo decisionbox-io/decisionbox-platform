@@ -9,8 +9,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/decisionbox-io/decisionbox/libs/go-common/auth"
+	"github.com/decisionbox-io/decisionbox/services/api/database"
 	"github.com/decisionbox-io/decisionbox/services/api/models"
 )
+
+// newTestFeedbackHandler builds the handler with no discovery or project repo,
+// which leaves the project-ACL check inert. The ACL path has its own tests
+// below, where the two repos are wired and a restricted project is seeded.
+func newTestFeedbackHandler(repo database.FeedbackRepo) *FeedbackHandler {
+	return NewFeedbackHandler(repo, nil, nil)
+}
 
 // feedbackReq builds a request carrying an authenticated caller. Every request
 // that reaches these handlers in production has come through the auth chain —
@@ -53,7 +62,7 @@ func decodeTargetsFrom(t *testing.T, body string) []models.TargetFeedback {
 // --- validation ---
 
 func TestFeedbackHandler_Submit_MissingFields(t *testing.T) {
-	h := NewFeedbackHandler(nil)
+	h := newTestFeedbackHandler(nil)
 	req, w := feedbackReq("POST", `{}`, "alice")
 	h.Submit(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -62,7 +71,7 @@ func TestFeedbackHandler_Submit_MissingFields(t *testing.T) {
 }
 
 func TestFeedbackHandler_Submit_InvalidRating(t *testing.T) {
-	h := NewFeedbackHandler(nil)
+	h := newTestFeedbackHandler(nil)
 	req, w := feedbackReq("POST", `{"target_type":"insight","target_id":"0","rating":"meh"}`, "alice")
 	h.Submit(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -76,7 +85,7 @@ func TestFeedbackHandler_Submit_InvalidRating(t *testing.T) {
 }
 
 func TestFeedbackHandler_Submit_InvalidTargetType(t *testing.T) {
-	h := NewFeedbackHandler(nil)
+	h := newTestFeedbackHandler(nil)
 	req, w := feedbackReq("POST", `{"target_type":"sql_query","target_id":"0","rating":"like"}`, "alice")
 	h.Submit(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -85,7 +94,7 @@ func TestFeedbackHandler_Submit_InvalidTargetType(t *testing.T) {
 }
 
 func TestFeedbackHandler_Submit_InvalidBody(t *testing.T) {
-	h := NewFeedbackHandler(nil)
+	h := newTestFeedbackHandler(nil)
 	req, w := feedbackReq("POST", `not json`, "alice")
 	h.Submit(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -94,7 +103,7 @@ func TestFeedbackHandler_Submit_InvalidBody(t *testing.T) {
 }
 
 func TestFeedbackHandler_Submit_EmptyRating(t *testing.T) {
-	h := NewFeedbackHandler(nil)
+	h := newTestFeedbackHandler(nil)
 	req, w := feedbackReq("POST", `{"target_type":"insight","target_id":"0","rating":""}`, "alice")
 	h.Submit(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -103,7 +112,7 @@ func TestFeedbackHandler_Submit_EmptyRating(t *testing.T) {
 }
 
 func TestFeedbackHandler_Submit_EmptyTargetID(t *testing.T) {
-	h := NewFeedbackHandler(nil)
+	h := newTestFeedbackHandler(nil)
 	req, w := feedbackReq("POST", `{"target_type":"insight","target_id":"","rating":"like"}`, "alice")
 	h.Submit(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -113,7 +122,7 @@ func TestFeedbackHandler_Submit_EmptyTargetID(t *testing.T) {
 
 func TestFeedbackHandler_Submit_ExplorationStepAccepted(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 	req, w := feedbackReq("POST", `{"target_type":"exploration_step","target_id":"3","rating":"like"}`, "alice")
 	h.Submit(w, req)
 	if w.Code != http.StatusOK {
@@ -125,7 +134,7 @@ func TestFeedbackHandler_Submit_ExplorationStepAccepted(t *testing.T) {
 
 func TestFeedbackHandler_RoutesRequireACaller(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 
 	cases := []struct {
 		name string
@@ -162,7 +171,7 @@ func TestFeedbackHandler_RoutesRequireACaller(t *testing.T) {
 
 func TestFeedbackHandler_Submit_TwoReadersBothKeepTheirRating(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 
 	req, w := feedbackReq("POST", `{"target_type":"insight","target_id":"i-1","rating":"like","comment":"useful"}`, "alice")
 	h.Submit(w, req)
@@ -201,7 +210,7 @@ func TestFeedbackHandler_Submit_TwoReadersBothKeepTheirRating(t *testing.T) {
 
 func TestFeedbackHandler_Submit_SameReaderReplacesOwnRating(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 
 	req, w := feedbackReq("POST", `{"target_type":"insight","target_id":"i-1","rating":"like"}`, "alice")
 	h.Submit(w, req)
@@ -220,7 +229,7 @@ func TestFeedbackHandler_Submit_SameReaderReplacesOwnRating(t *testing.T) {
 func TestFeedbackHandler_Submit_RepoError(t *testing.T) {
 	repo := newMockFeedbackRepo()
 	repo.upsertErr = fmt.Errorf("mongo down")
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 
 	req, w := feedbackReq("POST", `{"target_type":"insight","target_id":"i-1","rating":"like"}`, "alice")
 	h.Submit(w, req)
@@ -233,7 +242,7 @@ func TestFeedbackHandler_Submit_RepoError(t *testing.T) {
 
 func TestFeedbackHandler_List_MineIsOnlyMineAndTotalsAreEveryones(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 	ctx := context.Background()
 
 	for _, fb := range []*models.Feedback{
@@ -298,7 +307,7 @@ func TestFeedbackHandler_List_MineIsOnlyMineAndTotalsAreEveryones(t *testing.T) 
 
 func TestFeedbackHandler_List_Empty(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 	req, w := feedbackReq("GET", "", "alice")
 	h.List(w, req)
 	if w.Code != http.StatusOK {
@@ -312,7 +321,7 @@ func TestFeedbackHandler_List_Empty(t *testing.T) {
 func TestFeedbackHandler_List_RepoError(t *testing.T) {
 	repo := newMockFeedbackRepo()
 	repo.listErr = fmt.Errorf("mongo down")
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 	req, w := feedbackReq("GET", "", "alice")
 	h.List(w, req)
 	if w.Code != http.StatusInternalServerError {
@@ -324,7 +333,7 @@ func TestFeedbackHandler_List_RepoError(t *testing.T) {
 
 func TestFeedbackHandler_Withdraw_RemovesOnlyTheCallersOwn(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 	ctx := context.Background()
 
 	for _, fb := range []*models.Feedback{
@@ -360,7 +369,7 @@ func TestFeedbackHandler_Withdraw_RemovesOnlyTheCallersOwn(t *testing.T) {
 
 func TestFeedbackHandler_Withdraw_Idempotent(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 
 	req, w := feedbackReq("DELETE", `{"target_type":"insight","target_id":"i-never-rated"}`, "alice")
 	h.Withdraw(w, req)
@@ -377,7 +386,7 @@ func TestFeedbackHandler_Withdraw_Idempotent(t *testing.T) {
 }
 
 func TestFeedbackHandler_Withdraw_Validation(t *testing.T) {
-	h := NewFeedbackHandler(newMockFeedbackRepo())
+	h := newTestFeedbackHandler(newMockFeedbackRepo())
 	cases := map[string]string{
 		"empty target_id":   `{"target_type":"insight","target_id":""}`,
 		"empty target_type": `{"target_type":"","target_id":"i-1"}`,
@@ -398,7 +407,7 @@ func TestFeedbackHandler_Withdraw_Validation(t *testing.T) {
 func TestFeedbackHandler_Withdraw_RepoError(t *testing.T) {
 	repo := newMockFeedbackRepo()
 	repo.deleteErr = fmt.Errorf("mongo down")
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 	req, w := feedbackReq("DELETE", `{"target_type":"insight","target_id":"i-1"}`, "alice")
 	h.Withdraw(w, req)
 	if w.Code != http.StatusInternalServerError {
@@ -410,7 +419,7 @@ func TestFeedbackHandler_Withdraw_RepoError(t *testing.T) {
 
 func TestFeedbackHandler_Delete_RemovesAnotherReadersRating(t *testing.T) {
 	repo := newMockFeedbackRepo()
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 	ctx := context.Background()
 
 	bob := &models.Feedback{DiscoveryID: "disc-1", UserID: "bob", TargetType: "insight", TargetID: "i-1", Rating: models.RatingLike}
@@ -436,7 +445,7 @@ func TestFeedbackHandler_Delete_RemovesAnotherReadersRating(t *testing.T) {
 }
 
 func TestFeedbackHandler_Delete_NotFound(t *testing.T) {
-	h := NewFeedbackHandler(newMockFeedbackRepo())
+	h := newTestFeedbackHandler(newMockFeedbackRepo())
 	req := httptest.NewRequest("DELETE", "/api/v1/feedback/nope", nil)
 	req.SetPathValue("id", "nope")
 	w := httptest.NewRecorder()
@@ -449,12 +458,158 @@ func TestFeedbackHandler_Delete_NotFound(t *testing.T) {
 func TestFeedbackHandler_Delete_RepoError(t *testing.T) {
 	repo := newMockFeedbackRepo()
 	repo.deleteErr = fmt.Errorf("mongo down")
-	h := NewFeedbackHandler(repo)
+	h := newTestFeedbackHandler(repo)
 	req := httptest.NewRequest("DELETE", "/api/v1/feedback/fb-1", nil)
 	req.SetPathValue("id", "fb-1")
 	w := httptest.NewRecorder()
 	h.Delete(w, req)
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
+
+// --- the run's project ACL ---
+
+// aclHandler wires a handler over one discovery that belongs to a project with
+// the given allowed_roles, so the project-access path is exercised for real.
+func aclHandler(t *testing.T, allowedRoles []string) *FeedbackHandler {
+	t.Helper()
+	projects := newMockProjectRepo()
+	proj := &models.Project{Name: "restricted", AllowedRoles: allowedRoles}
+	if err := projects.Create(context.Background(), proj); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	discoveries := newMockDiscoveryRepo()
+	discoveries.add(&models.DiscoveryResult{ID: "disc-1", ProjectID: proj.ID})
+	return NewFeedbackHandler(newMockFeedbackRepo(), discoveries, projects)
+}
+
+// asRole attaches a principal carrying exactly the given roles.
+func asRole(r *http.Request, sub string, roles ...string) *http.Request {
+	return r.WithContext(auth.WithUser(r.Context(), &auth.UserPrincipal{
+		Sub:   sub,
+		OrgID: "default",
+		Roles: roles,
+	}))
+}
+
+func TestFeedbackHandler_Writes_AreRefusedForAProjectTheReaderCannotOpen(t *testing.T) {
+	// Rating is open to viewer, and a rating is not inert — it steers what the
+	// next discovery run investigates and avoids. These routes are keyed by
+	// run id, so they sit outside ProjectACLMiddleware; without the by-hand
+	// check a viewer the project excludes could shape its analysis.
+	cases := []struct {
+		name string
+		call func(*FeedbackHandler) func(http.ResponseWriter, *http.Request)
+		body string
+	}{
+		{"Submit", func(h *FeedbackHandler) func(http.ResponseWriter, *http.Request) { return h.Submit },
+			`{"target_type":"insight","target_id":"i-1","rating":"like"}`},
+		{"Withdraw", func(h *FeedbackHandler) func(http.ResponseWriter, *http.Request) { return h.Withdraw },
+			`{"target_type":"insight","target_id":"i-1"}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/excluded viewer is refused", func(t *testing.T) {
+			h := aclHandler(t, []string{"member"})
+			req, w := feedbackReq("POST", tc.body, "")
+			req = asRole(req, "viewer-1", "viewer")
+			tc.call(h)(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want 403", w.Code)
+			}
+		})
+		t.Run(tc.name+"/admitted member goes through", func(t *testing.T) {
+			h := aclHandler(t, []string{"member"})
+			req, w := feedbackReq("POST", tc.body, "")
+			req = asRole(req, "member-1", "member")
+			tc.call(h)(w, req)
+			if w.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200", w.Code)
+			}
+		})
+		t.Run(tc.name+"/an open project admits a viewer", func(t *testing.T) {
+			h := aclHandler(t, nil)
+			req, w := feedbackReq("POST", tc.body, "")
+			req = asRole(req, "viewer-1", "viewer")
+			tc.call(h)(w, req)
+			if w.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200 — an unrestricted project is open to every role", w.Code)
+			}
+		})
+		t.Run(tc.name+"/admin is never locked out", func(t *testing.T) {
+			h := aclHandler(t, []string{"member"})
+			req, w := feedbackReq("POST", tc.body, "")
+			req = asRole(req, "admin-1", "admin")
+			tc.call(h)(w, req)
+			if w.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200", w.Code)
+			}
+		})
+	}
+}
+
+func TestFeedbackHandler_Submit_IgnoresTheBodysProjectID(t *testing.T) {
+	// The body's project_id is the caller's claim about where the rating
+	// belongs. A caller that wanted to reach a restricted project would
+	// simply name an open one, so the project comes from the stored discovery.
+	h := aclHandler(t, []string{"member"})
+	req, w := feedbackReq("POST",
+		`{"project_id":"some-open-project","target_type":"insight","target_id":"i-1","rating":"like"}`, "")
+	req = asRole(req, "viewer-1", "viewer")
+	h.Submit(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403 — a project_id in the body must not decide access", w.Code)
+	}
+}
+
+func TestFeedbackHandler_Writes_AllowedForARunWithNoStoredDiscovery(t *testing.T) {
+	// Nothing to authorise against, and nothing to reach: the agent resolves
+	// feedback only for discoveries it loads, so a row keyed to a run with
+	// none is never read back into a prompt.
+	h := NewFeedbackHandler(newMockFeedbackRepo(), newMockDiscoveryRepo(), newMockProjectRepo())
+	req, w := feedbackReq("POST", `{"target_type":"insight","target_id":"i-1","rating":"like"}`, "")
+	req = asRole(req, "viewer-1", "viewer")
+	h.Submit(w, req)
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", w.Code)
+	}
+}
+
+// --- bounds on the free-form strings ---
+
+func TestFeedbackHandler_Submit_RejectsAnOversizedTargetIDOrComment(t *testing.T) {
+	h := newTestFeedbackHandler(newMockFeedbackRepo())
+
+	longID := strings.Repeat("x", models.MaxFeedbackTargetIDLen+1)
+	req, w := feedbackReq("POST", `{"target_type":"insight","target_id":"`+longID+`","rating":"like"}`, "alice")
+	h.Submit(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("oversized target_id: status = %d, want 400 — it is part of the stored key", w.Code)
+	}
+
+	longComment := strings.Repeat("y", models.MaxFeedbackCommentLen+1)
+	req, w = feedbackReq("POST", `{"target_type":"insight","target_id":"i-1","rating":"dislike","comment":"`+longComment+`"}`, "alice")
+	h.Submit(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("oversized comment: status = %d, want 400 — it is rendered into the next run's prompt", w.Code)
+	}
+
+	// At the limit is fine.
+	atLimit := strings.Repeat("z", models.MaxFeedbackTargetIDLen)
+	req, w = feedbackReq("POST", `{"target_type":"insight","target_id":"`+atLimit+`","rating":"like"}`, "alice")
+	h.Submit(w, req)
+	if w.Code != http.StatusOK {
+		t.Errorf("target_id at the limit: status = %d, want 200", w.Code)
+	}
+}
+
+func TestFeedbackHandler_Withdraw_RejectsAnOversizedTargetID(t *testing.T) {
+	h := newTestFeedbackHandler(newMockFeedbackRepo())
+	longID := strings.Repeat("x", models.MaxFeedbackTargetIDLen+1)
+	req, w := feedbackReq("DELETE", `{"target_type":"insight","target_id":"`+longID+`"}`, "alice")
+	h.Withdraw(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", w.Code)
 	}
 }

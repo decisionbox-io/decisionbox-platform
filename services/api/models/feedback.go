@@ -68,6 +68,33 @@ type TargetFeedback struct {
 	Dislikes int `bson:"dislikes" json:"dislikes"`
 }
 
+// Bounds on the two free-form strings a reader supplies.
+//
+// A target id names an insight or recommendation (a UUID), or an exploration
+// step (a small number), so 200 characters is already far beyond anything real
+// — and it is a KEY, which means an unbounded one is an unbounded index entry.
+//
+// A comment is prose, but it is prose that gets rendered into the next
+// discovery run's prompt, so an unbounded one is both unbounded storage and
+// unbounded prompt. 2000 characters is a long paragraph of explanation, which
+// is what the field is for.
+const (
+	MaxFeedbackTargetIDLen = 200
+	MaxFeedbackCommentLen  = 2000
+)
+
+// IsValidFeedbackTargetID reports whether a target id is one a reader may
+// submit: present, and bounded.
+func IsValidFeedbackTargetID(id string) bool {
+	return id != "" && len(id) <= MaxFeedbackTargetIDLen
+}
+
+// IsValidFeedbackComment reports whether a comment is within bounds. Empty is
+// valid — most ratings carry none.
+func IsValidFeedbackComment(c string) bool {
+	return len(c) <= MaxFeedbackCommentLen
+}
+
 // IsValidFeedbackRating reports whether r is a rating a reader may submit.
 func IsValidFeedbackRating(r string) bool {
 	return r == RatingLike || r == RatingDislike

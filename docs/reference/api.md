@@ -1132,10 +1132,18 @@ curl -X POST http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/f
 | `target_type` | Yes | `insight`, `recommendation`, `exploration_step` | What is being rated |
 | `target_id` | Yes | string | ID of the target (insight ID, recommendation ID, step number) |
 | `rating` | Yes | `like`, `dislike` | The rating |
-| `comment` | No | string | Optional comment (typically with dislikes) |
+| `comment` | No | string | Optional comment (typically with dislikes), up to 2000 characters |
+
+`target_id` is limited to 200 characters — it is part of the stored key — and a
+longer `target_id` or `comment` is a `400`.
 
 Upserted per reader: submitting again replaces **your own** previous rating of
 that target and nobody else's.
+
+Writes are authorised against the project the run belongs to, resolved from the
+stored discovery rather than from the request body: a reader a project excludes
+through `allowed_roles` gets a `403`, because a rating steers what the next
+discovery run investigates and avoids.
 
 The response is the finding as it now stands, so a client can update both what
 it says about you and what it says about everyone from one call:
