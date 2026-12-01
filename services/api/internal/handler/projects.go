@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -513,6 +514,12 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The configuration as STORED, before any merge below touches it. The
+	// revision has to move when the configuration a client is shown changes,
+	// and for a project with no stored rows that includes the legacy fields
+	// the settings page is seeded from — which the merge is about to rewrite.
+	llmFingerprintBefore := llmConfigFingerprint(existing)
+
 	bodyBytes, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
@@ -712,14 +719,32 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// the dual-write it performs rewrites existing.LLM / existing.BlurbLLM
 	// from the resolved default and table-description layers — so it has to
 	// run after the legacy merge above rather than be overwritten by it.
-	ok, removedProviders := h.applyLLMLayerUpdate(w, r, existing, &incoming, sentFields)
+	ok, removedProviders := h.applyLLMLayerUpdate(w, r, existing, &incoming, sentFields, llmFingerprintBefore)
 	if !ok {
 		return
 	}
 
-	if err := h.repo.Update(r.Context(), id, existing); err != nil {
-		apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Error("Failed to update project")
-		writeError(w, http.StatusInternalServerError, "failed to update project: "+err.Error())
+	// The revision the client asserted, read before applyLLMLayerUpdate
+	// bumped it. Carried into the write so the expectation is checked by the
+	// write itself: comparing it in the handler alone leaves a window one
+	// request wide in which two saves both pass and the second silently
+	// replaces the first.
+	//
+	// Only for a request that sent one. A write carrying no pin keeps the
+	// unconditional path it has always had.
+	writeErr := error(nil)
+	if pin, pinned := llmConfigRevisionPin(sentFields); pinned {
+		writeErr = h.repo.UpdateIfLLMConfigRevision(r.Context(), id, existing, pin)
+	} else {
+		writeErr = h.repo.Update(r.Context(), id, existing)
+	}
+	if errors.Is(writeErr, database.ErrLLMConfigRevisionConflict) {
+		writeError(w, http.StatusConflict, llmConfigRevisionConflictMessage)
+		return
+	}
+	if writeErr != nil {
+		apilog.WithFields(apilog.Fields{"project_id": id, "error": writeErr.Error()}).Error("Failed to update project")
+		writeError(w, http.StatusInternalServerError, "failed to update project: "+writeErr.Error())
 		return
 	}
 

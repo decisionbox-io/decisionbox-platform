@@ -235,6 +235,9 @@ func (r *stubProjectRepo) GetByID(_ context.Context, _ string) (*models.Project,
 func (r *stubProjectRepo) Create(context.Context, *models.Project) error             { return nil }
 func (r *stubProjectRepo) List(context.Context, int, int) ([]*models.Project, error) { return nil, nil }
 func (r *stubProjectRepo) Update(context.Context, string, *models.Project) error     { return nil }
+func (r *stubProjectRepo) UpdateIfLLMConfigRevision(context.Context, string, *models.Project, int) error {
+	return nil
+}
 func (r *stubProjectRepo) Delete(context.Context, string) error                      { return nil }
 func (r *stubProjectRepo) DeleteCascade(context.Context, string) error               { return nil }
 func (r *stubProjectRepo) Count(context.Context) (int, error)                        { return 0, nil }

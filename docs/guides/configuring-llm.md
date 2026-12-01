@@ -495,7 +495,9 @@ That is the one dependency between the halves, and it runs one way. Rows need en
 
 ### Saving while someone else is editing
 
-Both tabs write the whole `layer_models` map, so a page loaded before another editor's change could replace it. Every write therefore carries `if_llm_config_revision`, the `llm_config_revision` the page loaded, and the API refuses a write made against a revision that has since moved with a `409` telling the user to reload. The revision is server-owned and bumped only by a write that actually changes `llm_providers` or `layer_models`, so saving an unchanged form does not refuse anyone else's pending save.
+Both tabs write the whole `layer_models` map, so a page loaded before another editor's change could replace it. Every write therefore carries `if_llm_config_revision`, the `llm_config_revision` the page loaded, and the API refuses a write made against a revision that has since moved with a `409` telling the user to reload. The expectation is carried into the database write itself, so two saves cannot both pass the check and have the second silently replace the first. The revision is server-owned and moves only when the configuration a client is shown actually changes, so saving an unchanged form does not refuse anyone else's pending save.
+
+The per-layer tab additionally waits on the connections. It writes `layer_models` alone, so a row it stores is judged against the connections **as stored** — and a row saved while the Providers tab holds an unsaved repoint could name a model the stored connection does not serve. While a connection differs from the stored one, that tab says so and points at the Providers tab, whose save writes both halves together.
 
 ### A connection can be stored before any model is chosen
 

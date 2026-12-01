@@ -37,14 +37,29 @@ import {
   LiveModel, SecretEntryResponse, api, isValidLLMProviderId,
 } from '@/lib/api';
 import {
-  ProviderEntryForm, entriesFrom, entryFormsFrom, materialiseEntrySettings,
-  pendingCredentialWrites,
+  ProviderEntryForm, connectionKeyFor, entriesFrom, entryFormsFrom,
+  materialiseEntrySettings, pendingCredentialWrites,
 } from './LLMProvidersPanel';
 import { DEFAULT_LAYER } from './LayerModelsPanel';
 import { UseLiveLayerModels, useLiveLayerModels } from './useLiveLayerModels';
 
 /** The two settings tabs the LLM configuration is spread across. */
 export type LLMConfigTab = 'providers' | 'models';
+
+/**
+ * The revision to hold after a write: the one the server reports, and
+ * otherwise the one we already had.
+ *
+ * NEVER an increment of our own. A save that changes nothing does not move
+ * the server's revision, so guessing "it must be one more now" sent a pin
+ * the server had never issued and the next edit came back a false 409 —
+ * telling the user to reload a page that was not stale. Standing still is
+ * the answer that is wrong in only one direction, and that direction is a
+ * genuine conflict the server will report.
+ */
+function nextRevision(saved: Project, current: number): number {
+  return typeof saved.llm_config_revision === 'number' ? saved.llm_config_revision : current;
+}
 
 export interface UseLLMConfig {
   loading: boolean;
@@ -123,6 +138,12 @@ export interface UseLLMConfig {
   configRevision: number;
   /** True once the project has a stored default pair to override. */
   hasStoredDefaultModel: boolean;
+  /**
+   * True while a connection on the Providers tab differs from the stored
+   * one, so the per-layer tab cannot write rows that would be judged
+   * against a connection the server does not have. See the hook's own note.
+   */
+  connectionsEdited: boolean;
   /** The shared live-model instance both tabs render from. */
   liveModels: UseLiveLayerModels;
   /** Writes layer_models alone — the per-layer tab's save. */
@@ -273,6 +294,28 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
 
   const entries = useMemo(() => entriesFrom(entryForms), [entryForms]);
 
+  /**
+   * True when a connection in the form differs from the one the server has.
+   *
+   * The per-layer tab writes `layer_models` ALONE, so a row it stores is
+   * judged against the connections as STORED — not the ones on screen. Save
+   * a row while the Providers tab holds an unsaved repoint and the server
+   * accepts an Ollama model id against the stored Bedrock connection: every
+   * layer inheriting the default then asks Bedrock for a model it does not
+   * serve, which is the exact shape of the defect the server's repoint guard
+   * refuses from the other direction. The guard cannot see this one, because
+   * no connection is sent.
+   *
+   * Compared on the CONNECTION rather than the entry id, because an entry
+   * keeps its id when its provider or endpoint change — that is what an id
+   * is for.
+   */
+  const connectionsEdited = useMemo(() => {
+    if (entries.length !== savedEntries.length) return true;
+    const stored = new Map(savedEntries.map((e) => [e.id, connectionKeyFor(e)]));
+    return entries.some((e) => stored.get(e.id) !== connectionKeyFor(e));
+  }, [entries, savedEntries]);
+
   // ONE instance, shared by both tabs. Two would each fetch their own lists,
   // neither would notice the other's save, and the token caps the default row
   // auto-filled would be invisible to an override created from it — the same
@@ -379,6 +422,15 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         // without the pin a stale tab replaces an override it never saw.
         if_llm_config_revision: configRevision,
       });
+      // Recorded HERE, before the credentials, because the configuration has
+      // already landed and the server's revision has already moved. Leaving
+      // it until after the secret writes meant a failed credential write —
+      // which is the one failure this screen exists to recover from — left
+      // the form holding a revision the server had passed, so pressing Save
+      // again got a 409 telling the user to reload, and the reload threw the
+      // credential away.
+      setConfigRevision(nextRevision(saved, configRevision));
+      setHasStoredDefaultModel(Boolean(layerModels[DEFAULT_LAYER]));
       await Promise.all(
         pendingCredentialWrites(entryForms).map(({ key, value }) => api.setSecret(projectId, key, value)),
       );
@@ -388,8 +440,6 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setSavedGeneration((n) => n + 1);
       setSeeded(false);
       setConfigured(true);
-      setConfigRevision(saved.llm_config_revision ?? configRevision + 1);
-      setHasStoredDefaultModel(Boolean(layerModels[DEFAULT_LAYER]));
       // Best-effort, and deliberately NOT part of whether the save
       // succeeded: listing secrets needs admin, while editing the
       // configuration does not. A member's valid save would otherwise be
@@ -426,6 +476,9 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
    */
   const saveModels = useCallback(async (): Promise<boolean> => {
     if (!projectId || validationError || !hasStoredDefaultModel) return false;
+    // A row must never reach the server describing a connection the server
+    // does not have yet. See connectionsEdited.
+    if (connectionsEdited) return false;
     setSavingModels(true);
     try {
       const saved = await api.updateProject(projectId, {
@@ -433,7 +486,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         if_llm_config_revision: configRevision,
       });
       setSavedGeneration((n) => n + 1);
-      setConfigRevision(saved.llm_config_revision ?? configRevision + 1);
+      setConfigRevision(nextRevision(saved, configRevision));
       notifications.show({ title: 'Saved', message: 'Per-layer models updated', color: 'green' });
       onSaved?.(saved);
       return true;
@@ -443,7 +496,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     } finally {
       setSavingModels(false);
     }
-  }, [projectId, layerModels, validationError, hasStoredDefaultModel, configRevision, onSaved]);
+  }, [projectId, layerModels, validationError, hasStoredDefaultModel, connectionsEdited, configRevision, onSaved]);
 
   return {
     loading, error, saving, seeded, configured, providers,
@@ -451,6 +504,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     secrets, savedIds, savedEntries, savedGeneration,
     discoveredModels, reportDiscoveredModels,
     layersByProviderId, validationError, validationTab, save, entries,
-    configRevision, hasStoredDefaultModel, liveModels, saveModels, savingModels,
+    configRevision, hasStoredDefaultModel, connectionsEdited,
+    liveModels, saveModels, savingModels,
   };
 }

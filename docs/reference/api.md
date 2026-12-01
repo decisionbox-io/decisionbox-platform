@@ -230,9 +230,16 @@ curl http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/llm/config
 Each half is seeded **independently**, so `seeded_providers` and
 `seeded_layer_models` can differ: storing `llm_providers` alone leaves the
 rows still pre-filled from the legacy fields for review. `seeded` stays true
-while either half is derived. The rows half is withheld where the stored
-connections name a provider `llm` does not describe, since one provider's
-model id is not a sensible suggestion against another's endpoint.
+while either half is derived.
+
+A derived row is withheld unless the connection it names still matches the one
+its model was chosen for — same provider, same effective endpoint — and unless
+that connection is one the project actually has. One provider's model id is
+not a sensible suggestion against another's endpoint, a publisher model cannot
+be sent to a dedicated endpoint that serves its own, and a row naming an entry
+the project does not have would be refused on save with a message about an id
+nobody typed. The default row is required, so an incomplete pre-fill is no
+pre-fill.
 
 `revision` is the project's `llm_config_revision`. Send it back as
 `if_llm_config_revision` on `PUT /api/v1/projects/{id}` to make the write
@@ -524,11 +531,22 @@ dashboard still sends the user to settings.
 #### Conditional writes
 
 `if_llm_config_revision` makes a write conditional on the project still being
-at that `llm_config_revision`, and is checked only when the body also carries
-`llm_providers`, `layer_models`, `llm`, `blurb_llm`, `prompt_cache_enabled` or
-`reasoning_enabled`. A stale value is refused with a `409` telling the user to
-reload; a value that is not a number is a `400`. Omit it and the write
-proceeds as it always has, so no existing client is affected.
+at that `llm_config_revision`. A stale value is refused with a `409` telling
+the user to reload; a value that is not a number is a `400`. Omit it and the
+write proceeds as it always has, so no existing client is affected.
+
+It is honoured on **any** request that sends it, not only one naming an LLM
+field. This endpoint reads the project, merges the request onto it and writes
+the whole document back, so an unrelated edit made from a stale read writes
+its stale copy of the LLM fields too — a pin on such a request is a
+meaningful assertion. The expectation is also carried into the database write
+itself, so two saves cannot both pass the check and have the second silently
+replace the first.
+
+The revision moves when the configuration a client is **shown** changes, which
+for a project with no stored rows includes the legacy `llm` / `blurb_llm`
+fields the settings pre-fill is derived from. A save that changes nothing
+moves nothing.
 
 ```bash
 curl -X PUT http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011 \
@@ -541,8 +559,11 @@ curl -X PUT http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011 \
 ```
 
 `llm_config_revision` itself is server-owned: a value in a request body is
-ignored, so a client that round-trips `GET /api/v1/projects/{id}` into a `PUT`
-cannot assert its own revision.
+ignored on `PUT` **and** on `POST`, so neither round-tripping a project
+through an update nor cloning one from its `GET` response can assert a
+revision. It is always present in a response, including as `0`, because
+"still zero" and "not told" are different answers and a client that has to
+guess between them gets a conflict it did not earn.
 
 ### DELETE /api/v1/projects/{id}
 

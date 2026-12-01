@@ -103,7 +103,13 @@ type Project struct {
 	// own revision and defeat the guard — so the update handler never copies
 	// it from a request body. The same defence domain_packs applies to its
 	// revision and to _id.
-	LLMConfigRevision int `bson:"llm_config_revision,omitempty" json:"llm_config_revision,omitempty"`
+	// The JSON tag is deliberately NOT omitempty, though the bson one is: a
+	// revision of 0 is a real answer — every project written before this
+	// field existed is at 0, and so is one whose save changed nothing — and
+	// omitting it left a client unable to tell "still 0" from "not told",
+	// which it then guessed at and got a false conflict for. Mongo still
+	// stores no zero.
+	LLMConfigRevision int `bson:"llm_config_revision,omitempty" json:"llm_config_revision"`
 
 	// LLMConfigRequired is a READ-TIME flag (never stored, bson:"-") telling
 	// the dashboard that this project has not been configured for per-layer

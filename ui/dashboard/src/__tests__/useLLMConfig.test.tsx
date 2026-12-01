@@ -543,12 +543,132 @@ describe('useLLMConfig — the revision moves with each write', () => {
     expect((api.updateProject as jest.Mock).mock.calls[1][1].if_llm_config_revision).toBe(9);
   });
 
-  // An older API build answers without the field; a second save must not
-  // then re-send the revision the first one superseded.
-  it('advances it even when the response omits it', async () => {
+  // Never an increment of our own. A save that changes nothing does not move
+  // the server's revision, so guessing "it must be one more now" sent a pin
+  // the server had never issued, and the next edit came back a false 409 —
+  // telling the user to reload a page that was not stale. Every project
+  // written before the field existed is at 0, so this is the common case,
+  // not a corner.
+  it('keeps the revision it had when the response does not report one', async () => {
     (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1' });
     const hook = await loadedWith(CONFIGURED);
     await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.configRevision).toBe(7);
+
+    // And the next save sends that same revision, not an invented one.
+    await act(async () => { await hook.result.current.saveModels(); });
+    expect((api.updateProject as jest.Mock).mock.calls[1][1].if_llm_config_revision).toBe(7);
+  });
+
+  it('takes an explicit zero as the answer it is', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 0 });
+    const hook = await loadedWith(CONFIGURED);
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.configRevision).toBe(0);
+  });
+});
+
+
+// --- review round 1 ---------------------------------------------------
+
+describe('useLLMConfig — a failed credential write does not strand the next save', () => {
+  // The configuration has already landed and the server's revision has
+  // already moved. Leaving the recorded revision until after the secret
+  // writes meant a failed credential write — the one failure this screen
+  // exists to recover from — left the form holding a revision the server had
+  // passed, so pressing Save again got a 409 telling the user to reload, and
+  // the reload threw the credential away.
+  it('records the revision the configuration write earned', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 8 });
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-key' })),
+      );
+    });
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+    expect(ok).toBe(false);
     expect(hook.result.current.configRevision).toBe(8);
+
+    // So the retry is a retry, not a conflict.
+    (api.setSecret as jest.Mock).mockResolvedValue({});
+    await act(async () => { ok = await hook.result.current.save(); });
+    expect(ok).toBe(true);
+    expect((api.updateProject as jest.Mock).mock.calls[1][1].if_llm_config_revision).toBe(8);
+  });
+});
+
+describe('useLLMConfig.saveModels — rows are judged against the STORED connections', () => {
+  /** A configured project whose default connection has been repointed in the form. */
+  async function withRepointedConnection() {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => (
+        f.id === 'default' ? { ...f, provider: 'ollama', config: { base_url: 'http://x' } } : f
+      )));
+    });
+    // The repoint clears the rows' models, so re-choose one for the new
+    // connection — which is what makes this reachable at all.
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        default: { provider_id: 'default', model: 'llama3.1:8b' },
+        exploration: { provider_id: 'default', model: 'llama3.1:8b' },
+      });
+    });
+    return hook;
+  }
+
+  // Without this the server accepts an Ollama model id against the stored
+  // Bedrock connection, and every layer inheriting the default asks Bedrock
+  // for a model it does not serve — the same defect the server's repoint
+  // guard refuses from the other direction, which it cannot see here because
+  // no connection is sent.
+  it('refuses while a connection in the form is not the stored one', async () => {
+    const hook = await withRepointedConnection();
+    expect(hook.result.current.connectionsEdited).toBe(true);
+    expect(hook.result.current.validationError).toBeNull();
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+    expect(ok).toBe(false);
+    expect(api.updateProject).not.toHaveBeenCalled();
+  });
+
+  it('allows it once the connections match what is stored', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    expect(hook.result.current.connectionsEdited).toBe(false);
+    await act(async () => { await hook.result.current.saveModels(); });
+    expect(api.updateProject).toHaveBeenCalled();
+  });
+
+  // The whole-configuration save is the way through, and it is not blocked.
+  it('leaves the Providers tab able to save the repoint and its models', async () => {
+    const hook = await withRepointedConnection();
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+    expect(ok).toBe(true);
+    const body = (api.updateProject as jest.Mock).mock.calls[0][1];
+    expect(body.llm_providers[0].provider).toBe('ollama');
+    expect(body.layer_models.default.model).toBe('llama3.1:8b');
+  });
+
+  // An added connection is an edit too: a row could name it, and the server
+  // does not have it yet.
+  it('refuses while an entry has been added but not saved', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms([
+        ...hook.result.current.entryForms,
+        { id: 'cheap', label: 'Cheap', provider: 'ollama', authMethod: '', config: {}, apiKey: '', isNew: true },
+      ]);
+    });
+    expect(hook.result.current.connectionsEdited).toBe(true);
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+    expect(ok).toBe(false);
   });
 });

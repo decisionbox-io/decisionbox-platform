@@ -1,6 +1,7 @@
 package database
 
 import (
+	"errors"
 	"context"
 	"fmt"
 	"time"
@@ -202,7 +203,31 @@ func clearedProjectFields(p *models.Project) bson.M {
 	return unset
 }
 
+// ErrLLMConfigRevisionConflict is returned when a conditional LLM
+// configuration write does not match the project's stored revision.
+var ErrLLMConfigRevisionConflict = errors.New("the LLM configuration changed since it was read")
+
 func (r *ProjectRepository) Update(ctx context.Context, id string, p *models.Project) error {
+	return r.update(ctx, id, p, nil)
+}
+
+// UpdateIfLLMConfigRevision writes only while the stored
+// llm_config_revision still equals expected.
+//
+// A revision of 0 is absent from the document — the field is omitempty in
+// bson, and every project written before the field existed has none — so the
+// filter has to accept both spellings of zero.
+func (r *ProjectRepository) UpdateIfLLMConfigRevision(ctx context.Context, id string, p *models.Project, expected int) error {
+	var pin bson.M
+	if expected == 0 {
+		pin = bson.M{"$in": bson.A{0, nil}}
+	} else {
+		pin = bson.M{"$eq": expected}
+	}
+	return r.update(ctx, id, p, pin)
+}
+
+func (r *ProjectRepository) update(ctx context.Context, id string, p *models.Project, revisionPin bson.M) error {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
 		return fmt.Errorf("invalid project id %q: %w", id, err)
@@ -220,12 +245,25 @@ func (r *ProjectRepository) Update(ctx context.Context, id string, p *models.Pro
 		update["$unset"] = unset
 	}
 
-	result, err := r.col.UpdateOne(ctx, bson.M{"_id": oid}, update)
+	filter := bson.M{"_id": oid}
+	if revisionPin != nil {
+		filter["llm_config_revision"] = revisionPin
+	}
+
+	result, err := r.col.UpdateOne(ctx, filter, update)
 	p.ID = id
 	if err != nil {
 		return fmt.Errorf("update project: %w", err)
 	}
 	if result.MatchedCount == 0 {
+		// Either the project is gone or the revision moved under us. Tell the
+		// two apart, so a concurrent edit does not report as a missing
+		// project — the same distinction the Playbook repository draws.
+		if revisionPin != nil {
+			if n, cerr := r.col.CountDocuments(ctx, bson.M{"_id": oid}); cerr == nil && n > 0 {
+				return ErrLLMConfigRevisionConflict
+			}
+		}
 		return fmt.Errorf("project not found")
 	}
 	return nil

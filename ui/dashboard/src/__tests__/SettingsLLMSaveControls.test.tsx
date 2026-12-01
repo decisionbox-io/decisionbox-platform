@@ -83,6 +83,7 @@ const llmConfig = {
   validationTab: null as 'providers' | 'models' | null,
   configRevision: 0,
   hasStoredDefaultModel: false,
+  connectionsEdited: false,
   liveModels: { marker: true },
   save: jest.fn().mockResolvedValue(true),
   saveModels: jest.fn().mockResolvedValue(true),
@@ -118,6 +119,7 @@ beforeEach(() => {
   llmConfig.validationError = null;
   llmConfig.validationTab = null;
   llmConfig.hasStoredDefaultModel = false;
+  llmConfig.connectionsEdited = false;
   llmConfig.save = jest.fn().mockResolvedValue(true);
   llmConfig.saveModels = jest.fn().mockResolvedValue(true);
   (api.getProject as jest.Mock).mockResolvedValue({
@@ -263,6 +265,39 @@ describe('settings — a server-only refusal leaves the save reachable', () => {
     expect(llmConfig.save).toHaveBeenCalled();
     // Still there to press again, which is the whole difference from a
     // control that was disabled by something on another tab.
+    expect(screen.getByRole('button', { name: 'Save LLM configuration' })).toBeEnabled();
+  });
+});
+
+// A row written while the Providers tab holds an unsaved repoint would be
+// judged against the connection the server still has, so it could name a
+// model that connection does not serve. A silent refusal would read as a
+// broken button, which is the bug this whole screen is about.
+describe('settings — an unsaved connection blocks the per-layer save, and says so', () => {
+  it('disables the save and names the tab to fix it on', async () => {
+    llmConfig.hasStoredDefaultModel = true;
+    llmConfig.connectionsEdited = true;
+    await renderPage('Per-layer models');
+
+    expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeDisabled();
+    expect(screen.getByText(/A connection has unsaved changes/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Go to LLM Providers' })).toBeInTheDocument();
+  });
+
+  it('leaves it enabled when the connections match what is stored', async () => {
+    llmConfig.hasStoredDefaultModel = true;
+    llmConfig.connectionsEdited = false;
+    await renderPage('Per-layer models');
+
+    expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeEnabled();
+    expect(screen.queryByText(/A connection has unsaved changes/)).not.toBeInTheDocument();
+  });
+
+  // The Providers tab is the way through, and it is not blocked by this.
+  it('leaves the Providers save available', async () => {
+    llmConfig.hasStoredDefaultModel = true;
+    llmConfig.connectionsEdited = true;
+    await renderPage('LLM Providers');
     expect(screen.getByRole('button', { name: 'Save LLM configuration' })).toBeEnabled();
   });
 });

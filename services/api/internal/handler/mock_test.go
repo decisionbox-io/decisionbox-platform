@@ -130,6 +130,24 @@ func (m *mockProjectRepo) List(_ context.Context, limit, offset int) ([]*models.
 	return result, nil
 }
 
+// UpdateIfLLMConfigRevision mirrors the real repository's compare-and-set:
+// the write lands only while the STORED revision is still the expected one.
+// Modelling it as an unconditional write would let the handler tests pass
+// while the guard they are about did nothing.
+func (m *mockProjectRepo) UpdateIfLLMConfigRevision(ctx context.Context, id string, p *models.Project, expected int) error {
+	m.mu.Lock()
+	stored, ok := m.projects[id]
+	current := 0
+	if ok {
+		current = stored.LLMConfigRevision
+	}
+	m.mu.Unlock()
+	if ok && current != expected {
+		return database.ErrLLMConfigRevisionConflict
+	}
+	return m.Update(ctx, id, p)
+}
+
 func (m *mockProjectRepo) Update(_ context.Context, id string, p *models.Project) error {
 	if m.updateErr != nil {
 		return m.updateErr

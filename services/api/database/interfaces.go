@@ -14,6 +14,15 @@ type ProjectRepo interface {
 	GetByID(ctx context.Context, id string) (*models.Project, error)
 	List(ctx context.Context, limit, offset int) ([]*models.Project, error)
 	Update(ctx context.Context, id string, p *models.Project) error
+	// UpdateIfLLMConfigRevision writes the project only while its STORED
+	// llm_config_revision still equals expected, and returns
+	// ErrLLMConfigRevisionConflict otherwise.
+	//
+	// The handler compares the revision too, against the document it read —
+	// but that leaves a window one request wide in which two saves both pass
+	// the comparison and the second silently replaces the first. Putting the
+	// expectation in the write itself closes it.
+	UpdateIfLLMConfigRevision(ctx context.Context, id string, p *models.Project, expected int) error
 	Delete(ctx context.Context, id string) error
 	// DeleteCascade removes the project AND all rows in its
 	// project-scoped child collections + feedback by discovery_id.

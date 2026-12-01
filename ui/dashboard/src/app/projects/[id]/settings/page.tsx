@@ -545,6 +545,24 @@ export default function ProjectSettingsPage() {
               />
             )}
             {/*
+              * An unsaved connection change blocks this tab for a reason the
+              * user cannot see from here: a row written now would be judged
+              * against the connection the server still has, so it could name
+              * a model that connection does not serve. Said plainly, with
+              * the way across — a silent refusal would read as a broken
+              * button, which is the bug this whole screen is about.
+              */}
+            {!llmConfig.validationError
+              && llmConfig.hasStoredDefaultModel
+              && llmConfig.connectionsEdited && (
+              <LLMSaveBlockedAlert
+                message={'A connection has unsaved changes. Save the configuration first, so a layer here cannot name a model its connection does not serve.'}
+                owner="providers"
+                current="models"
+                onGo={(tab) => setActiveTab(tab === 'models' ? 'models' : 'ai')}
+              />
+            )}
+            {/*
               * No save control at all until the project has a stored default
               * pair: this tab writes layer_models alone, and an override of a
               * pair nobody has saved is an override of nothing. The panel
@@ -555,7 +573,7 @@ export default function ProjectSettingsPage() {
                 <Button
                   onClick={() => { void llmConfig.saveModels().then((ok) => { if (ok) refreshProject(); }); }}
                   loading={llmConfig.savingModels}
-                  disabled={!!llmConfig.validationError}
+                  disabled={!!llmConfig.validationError || llmConfig.connectionsEdited}
                 >
                   Save per-layer models
                 </Button>
