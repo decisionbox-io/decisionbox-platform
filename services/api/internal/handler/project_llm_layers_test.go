@@ -3432,3 +3432,48 @@ func TestUpdate_ALegacyConnectionChangeMovesTheRevisionWhenEntriesAreSynthesised
 		t.Fatalf("status = %d, want 409: %s", w.Code, w.Body.String())
 	}
 }
+
+// --- review round 10 --------------------------------------------------
+
+// The decoder collapses two IDENTICAL keys with the last one silently
+// winning, so counting from a decoded map could not see the ambiguity at all.
+func TestUpdate_RefusesADuplicatedPrecondition(t *testing.T) {
+	cases := []struct{ name, body string }{
+		{
+			"the same key twice",
+			`{"if_llm_config_revision": 0, "if_llm_config_revision": 99,
+			  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+			  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}}`,
+		},
+		{
+			"two cases of it",
+			`{"If_LLM_Config_Revision": 0, "IF_LLM_CONFIG_REVISION": 99,
+			  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+			  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}}`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			repo := newMockProjectRepo()
+			h := NewProjectsHandler(repo, newMockDomainPackRepo())
+			p := configuredProject(t, repo)
+			if w := putProject(t, h, p.ID, c.body); w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+
+	// And one occurrence, nested copies of the name included, is fine.
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+	w := putProject(t, h, p.ID, `{
+	  "if_llm_config_revision": 0,
+	  "profile": {"if_llm_config_revision": "not the top level"},
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+}

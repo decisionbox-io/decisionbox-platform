@@ -8,6 +8,7 @@ import (
 
 	goauth "github.com/decisionbox-io/decisionbox/libs/go-common/auth"
 	gomongo "github.com/decisionbox-io/decisionbox/libs/go-common/mongodb"
+	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	"github.com/decisionbox-io/decisionbox/services/api/models"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -312,6 +313,25 @@ func (r *ProjectRepository) update(
 		return nil
 	}
 
+	// FindOneAndUpdate here too when the write deliberately LEAVES the
+	// configuration alone: Mongo keeps whatever landed in between, but the
+	// caller's struct is its own JSON response — and the handler derives
+	// llm_config_required from it — so returning the copy this request was
+	// holding would report a project as still needing setup moments after it
+	// was configured.
+	if opts.LeaveLLMConfigAlone {
+		kept, ferr := r.findOneAndUpdateLLMConfig(ctx, filter, update)
+		p.ID = id
+		if ferr != nil {
+			if errors.Is(ferr, mongo.ErrNoDocuments) {
+				return r.revisionMissOrConflict(ctx, oid, revisionPin)
+			}
+			return fmt.Errorf("update project: %w", ferr)
+		}
+		kept.applyTo(p)
+		return nil
+	}
+
 	result, err := r.col.UpdateOne(ctx, filter, update)
 	p.ID = id
 	p.LLMConfigRevision = revision
@@ -322,6 +342,51 @@ func (r *ProjectRepository) update(
 		return r.revisionMissOrConflict(ctx, oid, revisionPin)
 	}
 	return nil
+}
+
+// storedLLMConfig is the LLM half of a project as the database holds it.
+type storedLLMConfig struct {
+	LLMProviders       []llmlayer.ProviderEntry       `bson:"llm_providers"`
+	LayerModels        map[string]llmlayer.LayerModel `bson:"layer_models"`
+	LLM                models.LLMConfig               `bson:"llm"`
+	BlurbLLM           *models.BlurbLLMConfig         `bson:"blurb_llm"`
+	ReasoningEnabled   *bool                          `bson:"reasoning_enabled"`
+	PromptCacheEnabled *bool                          `bson:"prompt_cache_enabled"`
+	LLMConfigVersion   int                            `bson:"llm_config_version"`
+	LLMConfigRevision  int                            `bson:"llm_config_revision"`
+}
+
+func (c storedLLMConfig) applyTo(p *models.Project) {
+	p.LLMProviders = c.LLMProviders
+	p.LayerModels = c.LayerModels
+	p.LLM = c.LLM
+	p.BlurbLLM = c.BlurbLLM
+	p.ReasoningEnabled = c.ReasoningEnabled
+	p.PromptCacheEnabled = c.PromptCacheEnabled
+	p.LLMConfigVersion = c.LLMConfigVersion
+	p.LLMConfigRevision = c.LLMConfigRevision
+}
+
+// findOneAndUpdateLLMConfig applies the update and returns the LLM
+// configuration as it stands AFTER it.
+func (r *ProjectRepository) findOneAndUpdateLLMConfig(
+	ctx context.Context,
+	filter, update bson.M,
+) (storedLLMConfig, error) {
+	var after storedLLMConfig
+	err := r.col.FindOneAndUpdate(ctx, filter, update,
+		options.FindOneAndUpdate().SetReturnDocument(options.After).SetProjection(bson.M{
+			"llm_providers":        1,
+			"layer_models":         1,
+			"llm":                  1,
+			"blurb_llm":            1,
+			"reasoning_enabled":    1,
+			"prompt_cache_enabled": 1,
+			"llm_config_version":   1,
+			"llm_config_revision":  1,
+		}),
+	).Decode(&after)
+	return after, err
 }
 
 // findOneAndUpdateRevision applies the update and returns the stored

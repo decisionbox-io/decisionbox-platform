@@ -913,3 +913,43 @@ describe('useLLMConfig.save — a connection is stored only once its key is', ()
     expect(hook.result.current.discoveredModels[connectionKey]).toBeUndefined();
   });
 });
+
+// --- review round 10 --------------------------------------------------
+
+// Checking a replacement key against an unchanged connection leaves nothing
+// else looking dirty — the connection matches, nothing is pending — while
+// the pickers offer what that key could reach. A row saved from them names a
+// model only the draft credential can access, and the server runs it with
+// the stored one.
+describe('useLLMConfig — a typed credential holds the per-layer tab', () => {
+  it('blocks while a key is typed but not saved', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
+
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-replacement' })),
+      );
+    });
+    // Nothing about the connection or the rows has changed...
+    expect(hook.result.current.providersTabDirty).toBe(false);
+    // ...and yet the tab is held, because the pickers are now showing what
+    // an unsaved key can reach.
+    expect(hook.result.current.modelsTabBlocked).toBe(true);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+    expect(ok).toBe(false);
+  });
+
+  it('releases it once the key is stored', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-replacement' })),
+      );
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
+  });
+});

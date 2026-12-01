@@ -539,7 +539,7 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// map, so collapsing two spellings onto one key loses nothing.
 	var rawSentFields map[string]json.RawMessage
 	_ = json.Unmarshal(bodyBytes, &rawSentFields)
-	if msg := ambiguousLLMConfigRevisionPin(rawSentFields); msg != "" {
+	if msg := ambiguousLLMConfigRevisionPin(bodyBytes); msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}

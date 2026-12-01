@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1341,18 +1342,63 @@ func canonicaliseSentFields(sent map[string]json.RawMessage) map[string]json.Raw
 	return out
 }
 
-// ambiguousLLMConfigRevisionPin reports a body that spells the precondition
-// more than one way.
+// ambiguousLLMConfigRevisionPin reports a body that names the precondition
+// more than once, in any spelling.
 //
-// Only one can be honoured, and with no canonical spelling among them the
-// winner is whichever Go's map iteration reached first — so the same request
-// could save or conflict from one call to the next. A client asking for a
-// conditional write deserves a refusal it can read rather than a coin toss.
-func ambiguousLLMConfigRevisionPin(raw map[string]json.RawMessage) string {
+// Only one can be honoured. Two different cases leave the winner to map
+// iteration order, and two IDENTICAL keys are collapsed by the decoder with
+// the last one silently winning — so the same body could save or conflict
+// depending on nothing the client can see. A request asking for a
+// conditional write deserves a refusal it can read.
+//
+// Counted from the raw TOKENS rather than from a decoded map, because
+// decoding is what loses the duplicate.
+func ambiguousLLMConfigRevisionPin(body []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return "" // not an object; the body decode reports it
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return ""
+	}
 	seen := 0
-	for k := range raw {
-		if strings.ToLower(k) == "if_llm_config_revision" {
+	depth := 0
+	for dec.More() || depth > 0 {
+		t, terr := dec.Token()
+		if terr != nil {
+			return ""
+		}
+		if delim, ok := t.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth < 0 {
+					return ""
+				}
+			}
+			continue
+		}
+		// A string at the top level, in key position, is a field name.
+		if depth > 0 {
+			continue
+		}
+		key, ok := t.(string)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(key, "if_llm_config_revision") {
 			seen++
+		}
+		// Skip its value, whatever shape it is.
+		if !dec.More() {
+			break
+		}
+		var discard json.RawMessage
+		if derr := dec.Decode(&discard); derr != nil {
+			return ""
 		}
 	}
 	if seen > 1 {

@@ -229,11 +229,22 @@ export interface LLMProvidersPanelProps {
   onDefaultModelChange?: (next: LayerModel) => void;
   /** The shared model-list instance — see DefaultLayerModelProps.live. */
   live?: UseLiveLayerModels;
+  /**
+   * Entry ids whose credential write has not landed.
+   *
+   * Their connection IS stored — so with the credential field empty this
+   * card would otherwise check it through the entry, server-side, with the
+   * credential the server still holds. For a connection that was just
+   * repointed that is the previous host's key, sent to the new host. The
+   * check is withheld until the replacement lands.
+   */
+  credentialsPending?: string[];
 }
 
 export function LLMProvidersPanel({
   projectId, providers, value, onChange, secrets, layersByProviderId, savedIds,
   savedEntries, onModelsDiscovered, defaultModel, onDefaultModelChange, live,
+  credentialsPending,
 }: LLMProvidersPanelProps) {
   const [liveModels, setLiveModels] = useState<Record<string, LiveModel[] | null>>({});
 
@@ -402,6 +413,15 @@ export function LLMProvidersPanel({
                 </Group>
               )}
 
+              {credentialsPending?.includes(form.id) && (
+                <Alert color="orange" icon={<IconAlertCircle size={16} />}>
+                  This connection is saved but its credential is not. Type it
+                  again and press <b>Save LLM configuration</b> — until it
+                  lands, the connection is not checked and no layer can be
+                  saved against it.
+                </Alert>
+              )}
+
               <ProviderCredentialsPhase<ProviderMeta>
                 providers={providers}
                 label="Provider"
@@ -417,7 +437,10 @@ export function LLMProvidersPanel({
                 // blank here — without this the button stayed disabled and a
                 // saved secondary connection could not be checked at all
                 // without re-entering its secret.
-                hasStoredCredential={Boolean(savedSecret)}
+                // Not while a replacement is pending: the stored credential
+                // is the one this save is replacing, and offering a check
+                // that uses it would send it to the host just stored.
+                hasStoredCredential={Boolean(savedSecret) && !credentialsPending?.includes(form.id)}
                 onLoad={async (cfg) => {
                   // Which endpoint this check actually exercises matters, and
                   // the two routes answer different questions:

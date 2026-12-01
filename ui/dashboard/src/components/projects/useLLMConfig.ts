@@ -386,7 +386,16 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
    * the entry would keep supplying it and the value would come back on
    * reload. Only the combined save strips the entry.
    */
-  const modelsTabBlocked = providersTabDirty || entrySettingsStored || credentialsPending.length > 0;
+  const modelsTabBlocked = providersTabDirty
+    || entrySettingsStored
+    || credentialsPending.length > 0
+    // A credential TYPED but not yet saved counts too. Checking a
+    // replacement key against an unchanged connection leaves nothing else
+    // looking dirty — the connection matches, nothing is pending — while the
+    // pickers offer what that key could reach. A row saved from them names a
+    // model only the draft credential can access, and the server runs it
+    // with the stored one.
+    || entryForms.some((f) => Boolean(f.apiKey));
 
   // ONE instance, shared by both tabs. Two would each fetch their own lists,
   // neither would notice the other's save, and the token caps the default row

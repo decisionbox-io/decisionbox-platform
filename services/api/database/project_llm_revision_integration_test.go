@@ -242,3 +242,52 @@ func TestInteg_ProjectWrite_ReportsTheStoredRevision(t *testing.T) {
 		}
 	}
 }
+
+// The caller's struct is its own JSON response, and the handler derives
+// llm_config_required from it — so a write that deliberately leaves the
+// configuration alone must hand back what the DATABASE kept, not the copy
+// this request was holding.
+func TestInteg_ProjectWrite_ReportsTheKeptConfiguration(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+	p := revisionFixture(t, repo, "revision-kept-config")
+
+	// A renamer reads the project...
+	renamer, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	// ...then an editor changes the models and advances the revision.
+	editor, _ := repo.GetByID(ctx, p.ID)
+	editor.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer:     {ProviderID: llmlayer.DefaultProviderID, Model: "haiku"},
+		llmlayer.LayerExploration: {ProviderID: llmlayer.DefaultProviderID, Model: "haiku"},
+	}
+	if err := repo.UpdateProjectWrite(ctx, p.ID, editor, ProjectWriteOptions{
+		AdvanceLLMConfigRevision: true,
+	}); err != nil {
+		t.Fatalf("editor: %v", err)
+	}
+
+	renamer.Name = "renamed"
+	if err := repo.UpdateProjectWrite(ctx, p.ID, renamer, ProjectWriteOptions{
+		LeaveLLMConfigAlone: true,
+	}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	// The struct the handler will answer with carries the editor's
+	// configuration, not the one the rename was holding.
+	if got := renamer.LayerModels[llmlayer.DefaultLayer].Model; got != "haiku" {
+		t.Errorf("response model = %q, want the configuration the database kept", got)
+	}
+	if _, ok := renamer.LayerModels[llmlayer.LayerExploration]; !ok {
+		t.Errorf("response layer_models = %+v, want the editor's override", renamer.LayerModels)
+	}
+	if renamer.LLMConfigRevision != 1 {
+		t.Errorf("response revision = %d, want the stored 1", renamer.LLMConfigRevision)
+	}
+	if !renamer.LLMConfigured() {
+		t.Error("the response says the project still needs setup, moments after it was configured")
+	}
+}

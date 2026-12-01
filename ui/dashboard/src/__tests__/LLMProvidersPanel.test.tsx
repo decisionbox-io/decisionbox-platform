@@ -16,12 +16,16 @@ jest.mock('@/components/projects/WarehouseConfigPanel', () => ({
 // (ProviderCredentialsPhase.handleLoad builds it). The mock does the same, so
 // which endpoint the panel then asks is testable.
 jest.mock('@/components/ProviderCredentialsPhase', () => ({
-  ProviderCredentialsPhase: ({ value, onLoad, children }: {
+  ProviderCredentialsPhase: ({ value, onLoad, children, hasStoredCredential }: {
     value: { provider: string; authMethod: string; config: Record<string, string>; apiKey: string };
     onLoad: (cfg: Record<string, string>) => Promise<unknown>;
     children?: React.ReactNode;
+    // The real component disables its load button when a credential is
+    // needed and neither a typed nor a stored one is available, so whether
+    // the panel reports a stored one IS the behaviour under test.
+    hasStoredCredential?: boolean;
   }) => (
-    <div>
+    <div data-has-stored-credential={hasStoredCredential ? 'yes' : 'no'}>
       <button
         type="button"
         onClick={() => {
@@ -398,5 +402,54 @@ describe('LLMProvidersPanel — the reserved entry', () => {
     expect(screen.getAllByLabelText('Name')).toHaveLength(1);
     expect(screen.queryByRole('button', { name: 'Remove default' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Remove cheap' })).toBeInTheDocument();
+  });
+});
+
+// The connection IS stored, so with the credential field empty this card
+// would otherwise check it through the entry, server-side, with the
+// credential the server still holds — which for a connection just repointed
+// is the previous host's key, sent to the new host.
+describe('LLMProvidersPanel — a pending credential withholds the check', () => {
+  it('says so and does not offer a stored-credential check', () => {
+    render(
+      <MantineProvider>
+        <LLMProvidersPanel
+          projectId="proj-1"
+          providers={[{ id: 'openai', name: 'OpenAI', description: '', config_fields: [], auth_methods: [{ id: 'api_key', name: 'API Key', fields: [{ key: 'api_key', label: 'API Key', type: 'credential', required: true, placeholder: '', description: '', default: '', options: [] }] }] } as never]}
+          value={[{ id: 'default', label: '', provider: 'openai', authMethod: 'api_key', config: {}, apiKey: '', isNew: false }]}
+          onChange={jest.fn()}
+          secrets={[{ key: 'llm-credentials', masked: 'sk-***old', updated_at: '' }]}
+          layersByProviderId={{}}
+          savedIds={['default']}
+          credentialsPending={['default']}
+        />
+      </MantineProvider>,
+    );
+    expect(screen.getByText(/its credential is not/)).toBeInTheDocument();
+    // The stored credential is withheld, so with no key typed the real
+    // component has nothing to check with and disables its control.
+    expect(document.querySelector('[data-has-stored-credential="no"]')).not.toBeNull();
+  });
+});
+
+// And with no replacement pending, a saved entry's stored credential is
+// offered as before — a saved secondary connection has to be checkable
+// without re-entering its secret.
+describe('LLMProvidersPanel — a stored credential is offered when nothing is pending', () => {
+  it('reports it to the credentials phase', () => {
+    render(
+      <MantineProvider>
+        <LLMProvidersPanel
+          projectId="proj-1"
+          providers={[{ id: 'openai', name: 'OpenAI', description: '', config_fields: [], auth_methods: [] } as never]}
+          value={[{ id: 'default', label: '', provider: 'openai', authMethod: 'api_key', config: {}, apiKey: '', isNew: false }]}
+          onChange={jest.fn()}
+          secrets={[{ key: 'llm-credentials', masked: 'sk-***old', updated_at: '' }]}
+          layersByProviderId={{}}
+          savedIds={['default']}
+        />
+      </MantineProvider>,
+    );
+    expect(document.querySelector('[data-has-stored-credential="yes"]')).not.toBeNull();
   });
 });
