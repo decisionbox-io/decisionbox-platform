@@ -941,6 +941,31 @@ func (m *mockFeedbackRepo) ListByDiscovery(_ context.Context, discoveryID, userI
 	return out, nil
 }
 
+func (m *mockFeedbackRepo) ListRowsByDiscovery(_ context.Context, discoveryID string) ([]*models.Feedback, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*models.Feedback, 0)
+	for _, fb := range m.items {
+		if fb.DiscoveryID == discoveryID {
+			cp := *fb
+			out = append(out, &cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TargetType != out[j].TargetType {
+			return out[i].TargetType < out[j].TargetType
+		}
+		if out[i].TargetID != out[j].TargetID {
+			return out[i].TargetID < out[j].TargetID
+		}
+		return out[i].UserID < out[j].UserID
+	})
+	return out, nil
+}
+
 func (m *mockFeedbackRepo) DeleteMine(_ context.Context, discoveryID, userID, targetType, targetID string) (*models.TargetFeedback, error) {
 	if m.deleteErr != nil {
 		return nil, m.deleteErr

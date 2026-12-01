@@ -232,6 +232,27 @@ func (h *FeedbackHandler) Withdraw(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+// ListRecords returns every feedback ROW of a run, authors and comments
+// included — the admin read.
+//
+// It exists because Delete addresses a row by its id and the aggregate reads
+// deliberately carry nobody else's row, so without this an admin has no way
+// to learn the id of the rating they are entitled to remove. That is most
+// acute for the ratings written before ratings had authors: no reader's "mine"
+// will ever return one.
+// GET /api/v1/discoveries/{runId}/feedback/records
+func (h *FeedbackHandler) ListRecords(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("runId")
+
+	rows, err := h.repo.ListRowsByDiscovery(r.Context(), runID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list feedback records: "+err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, rows)
+}
+
 // Delete removes a feedback entry by id, whoever wrote it — the admin route.
 // A reader removing their own calls Withdraw.
 // DELETE /api/v1/feedback/{id}

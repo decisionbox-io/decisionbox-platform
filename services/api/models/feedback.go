@@ -1,6 +1,9 @@
 package models
 
-import "time"
+import (
+	"time"
+	"unicode/utf8"
+)
 
 // Ratings a reader can give a finding.
 const (
@@ -85,14 +88,18 @@ const (
 
 // IsValidFeedbackTargetID reports whether a target id is one a reader may
 // submit: present, and bounded.
+//
+// Counted in CHARACTERS, not bytes: len() would measure the UTF-8 encoding, so
+// a comment or id in a language that does not fit in one byte per character
+// would be refused well under the documented limit.
 func IsValidFeedbackTargetID(id string) bool {
-	return id != "" && len(id) <= MaxFeedbackTargetIDLen
+	return id != "" && utf8.RuneCountInString(id) <= MaxFeedbackTargetIDLen
 }
 
 // IsValidFeedbackComment reports whether a comment is within bounds. Empty is
-// valid — most ratings carry none.
+// valid — most ratings carry none. Counted in characters, as above.
 func IsValidFeedbackComment(c string) bool {
-	return len(c) <= MaxFeedbackCommentLen
+	return utf8.RuneCountInString(c) <= MaxFeedbackCommentLen
 }
 
 // IsValidFeedbackRating reports whether r is a rating a reader may submit.

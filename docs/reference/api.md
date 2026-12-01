@@ -1199,11 +1199,46 @@ Idempotent: withdrawing a rating you do not have returns `200` with the
 finding's current state, because that is the state you asked for. The response
 is the same shape as above, with the totals after the withdrawal.
 
+### GET /api/v1/discoveries/{runId}/feedback/records
+
+List every feedback **record** of a run — authors and comments included.
+Requires `admin`, because it names who rated what and carries their free text,
+which the aggregate listing above deliberately does not.
+
+```bash
+curl http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback/records
+```
+
+```json
+{
+  "data": [
+    {
+      "id": "507f1f77bcf86cd799439014",
+      "project_id": "507f1f77bcf86cd799439011",
+      "discovery_id": "507f1f77bcf86cd799439013",
+      "user_id": "auth0|abc123",
+      "target_type": "insight",
+      "target_id": "churn-1",
+      "rating": "dislike",
+      "comment": "This metric definition is wrong for our game",
+      "created_at": "2026-12-01T10:30:00Z"
+    }
+  ]
+}
+```
+
+Sorted by `(target_type, target_id, user_id)`. This is where the `id` the
+delete below takes comes from: the aggregate reads carry no other reader's
+record, so for anyone else's rating — and for a rating written before ratings
+had authors, which no reader's `mine` returns — this is the only way to learn
+it.
+
 ### DELETE /api/v1/feedback/{id}
 
 Delete one feedback record by its id, **whoever wrote it**. Requires `admin`.
 This is how another reader's rating is removed, and how a rating written before
-ratings had authors (see below) is removed.
+ratings had authors (see below) is removed. Get the `id` from the records
+listing above.
 
 ```bash
 curl -X DELETE http://localhost:8080/api/v1/feedback/507f1f77bcf86cd799439014

@@ -1,8 +1,10 @@
 package discovery
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/database"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
@@ -253,5 +255,54 @@ func TestRenderPreviousContext_MajorityDislikeIsAvoid(t *testing.T) {
 	}
 	if strings.Contains(out, "Liked Insights (MONITOR)") {
 		t.Errorf("the finding was rendered in both sections:\n%s", out)
+	}
+}
+
+func TestBuildFeedbackSummaries_BoundsOneFindingsReasons(t *testing.T) {
+	// A finding has one comment per reader, and the API lets each be long.
+	// This text is FIXED context in the previous-context frame — the budget's
+	// refit drops prior findings, not this — so a well-read project would
+	// otherwise push the prompt over on feedback alone.
+	entries := make([]database.FeedbackEntry, 0, 20)
+	for i := 0; i < 20; i++ {
+		entries = append(entries, database.FeedbackEntry{
+			DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a",
+			Rating:  "dislike",
+			Comment: fmt.Sprintf("reader %02d: %s", i, strings.Repeat("x", 300)),
+		})
+	}
+
+	got := buildFeedbackSummaries(feedbackTestDiscoveries(), entries)
+	if len(got) != 1 {
+		t.Fatalf("summaries = %d, want 1", len(got))
+	}
+	if n := utf8.RuneCountInString(got[0].Comment); n > maxFeedbackCommentChars+400 {
+		t.Errorf("one finding carried %d characters of reasons; the budget is %d per finding",
+			n, maxFeedbackCommentChars)
+	}
+	if got[0].Comment == "" {
+		t.Error("the budget dropped every reason; at least the first should survive")
+	}
+	// The votes are the signal and are never dropped.
+	if got[0].Dislikes != 20 {
+		t.Errorf("dislikes = %d, want 20 — bounding the text must not bound the count", got[0].Dislikes)
+	}
+	if got[0].Rating != "dislike" {
+		t.Errorf("rating = %q, want dislike", got[0].Rating)
+	}
+}
+
+func TestBuildFeedbackSummaries_ShortReasonsAllSurvive(t *testing.T) {
+	// The common case is a handful of brief reasons; none should be lost.
+	entries := []database.FeedbackEntry{
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "wrong metric"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "not our segment"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like", Comment: "useful anyway"},
+	}
+	got := buildFeedbackSummaries(feedbackTestDiscoveries(), entries)
+	for _, want := range []string{"wrong metric", "not our segment", "useful anyway"} {
+		if !strings.Contains(got[0].Comment, want) {
+			t.Errorf("reason %q was dropped from %q", want, got[0].Comment)
+		}
 	}
 }

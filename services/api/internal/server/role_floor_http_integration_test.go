@@ -164,6 +164,32 @@ func TestInteg_RoleFloors_DeleteByIDStaysAdminOnly(t *testing.T) {
 	}
 }
 
+// The admin delete addresses a row by id, and the aggregate reads carry
+// nobody else's row — so the lookup that supplies those ids has to exist, and
+// has to be admin-only, because it names every reader and carries their text.
+func TestInteg_RoleFloors_FeedbackRecordsAreAdminOnly(t *testing.T) {
+	const path = "/api/v1/discoveries/disc-floor/feedback/records"
+
+	for _, role := range []string{"viewer", "member"} {
+		t.Run(role, func(t *testing.T) {
+			srv := serverAs(t, role+"-1", role)
+			if got := do(t, srv, "GET", path, ""); got != http.StatusForbidden {
+				t.Errorf("GET %s = %d for a %s, want 403 — it exposes every reader's rating and comment", path, got, role)
+			}
+		})
+	}
+
+	srv := serverAs(t, "admin-1", "admin")
+	if got := do(t, srv, "GET", path, ""); got != http.StatusOK {
+		t.Errorf("GET %s = %d for an admin, want 200", path, got)
+	}
+
+	noPrincipal := serverAs(t, "")
+	if got := do(t, noPrincipal, "GET", path, ""); got != http.StatusUnauthorized {
+		t.Errorf("GET %s = %d with no principal, want 401", path, got)
+	}
+}
+
 // A request with no principal is unauthenticated, not forbidden — and the
 // per-reader routes must not write a row nobody owns.
 func TestInteg_RoleFloors_NoPrincipalIsUnauthorized(t *testing.T) {

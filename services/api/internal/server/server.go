@@ -331,6 +331,11 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	mux.HandleFunc("POST /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.Submit))
 	mux.HandleFunc("GET /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.List))
 	mux.HandleFunc("DELETE /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.Withdraw))
+	// The un-aggregated read, admin-only: it names every reader and carries
+	// their free text, and it is how an admin learns the id of the row the
+	// delete below addresses — including a rating written before ratings had
+	// authors, which no reader's "mine" returns.
+	mux.HandleFunc("GET /api/v1/discoveries/{runId}/feedback/records", withRole(admin, feedback.ListRecords))
 	mux.HandleFunc("DELETE /api/v1/feedback/{id}", withRole(admin, feedback.Delete))
 
 	// Search — viewer

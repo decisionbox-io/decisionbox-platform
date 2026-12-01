@@ -785,3 +785,62 @@ func TestInteg_Feedback_SubjectBeginningWithDollarIsData(t *testing.T) {
 		t.Errorf("likes = %d after one withdrawal, want 2 — the other readers' rows must survive", after.Likes)
 	}
 }
+
+func TestInteg_Feedback_ListRowsByDiscovery(t *testing.T) {
+	// The un-aggregated read: every reader's row, so an admin can learn the id
+	// of the rating they are entitled to delete.
+	ctx := context.Background()
+	repo := NewFeedbackRepository(testDB)
+	col := testDB.Collection("feedback")
+
+	const disc = "disc-rows"
+	t.Cleanup(func() { _, _ = col.DeleteMany(ctx, bson.M{"discovery_id": disc}) })
+
+	for _, fb := range []*models.Feedback{
+		fbRating(disc, "bob", "insight", "i-1", models.RatingDislike, "bob says"),
+		fbRating(disc, "alice", "insight", "i-1", models.RatingLike, "alice says"),
+	} {
+		if _, err := repo.Upsert(ctx, fb); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	// A rating from before ratings had authors — the case no reader's "mine"
+	// will ever return, and the reason this read exists.
+	if _, err := col.InsertOne(ctx, bson.M{
+		"discovery_id": disc, "target_type": "insight", "target_id": "i-2",
+		"user_id": goauth.AnonymousSubject, "rating": models.RatingLike,
+	}); err != nil {
+		t.Fatalf("seed legacy: %v", err)
+	}
+
+	rows, err := repo.ListRowsByDiscovery(ctx, disc)
+	if err != nil {
+		t.Fatalf("ListRowsByDiscovery: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want 3", len(rows))
+	}
+	for _, row := range rows {
+		if row.ID == "" {
+			t.Errorf("row for %q has no id — the admin delete addresses rows by id", row.UserID)
+		}
+		if row.UserID == "" {
+			t.Errorf("row has no author: %+v", row)
+		}
+	}
+	// Sorted by (target_type, target_id, user_id), so an admin reading it twice
+	// sees the same order.
+	if rows[0].UserID != "alice" || rows[1].UserID != "bob" || rows[2].TargetID != "i-2" {
+		t.Errorf("order = %q, %q, %q/%q", rows[0].UserID, rows[1].UserID, rows[2].UserID, rows[2].TargetID)
+	}
+
+	// And an admin can delete the unattributable one by the id it just learned.
+	if err := repo.Delete(ctx, rows[2].ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if rows, err = repo.ListRowsByDiscovery(ctx, disc); err != nil {
+		t.Fatalf("re-list: %v", err)
+	} else if len(rows) != 2 {
+		t.Errorf("rows = %d after the admin delete, want 2", len(rows))
+	}
+}

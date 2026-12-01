@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -4218,11 +4219,12 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 	// Group by the finding, preserving first-seen order so the prompt is
 	// stable across runs that read the same rows back in a different order.
 	type agg struct {
-		name     string
-		likes    int
-		dislikes int
-		comments []string
-		seen     map[string]bool
+		name         string
+		likes        int
+		dislikes     int
+		comments     []string
+		commentChars int
+		seen         map[string]bool
 	}
 	order := make([]string, 0, len(entries))
 	byTarget := make(map[string]*agg, len(entries))
@@ -4247,10 +4249,15 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 		// Every reader's comment is carried, whichever way they voted — a
 		// reservation attached to a "useful" is still the most actionable
 		// thing in the row. Two readers can write the same reason, so each
-		// reason is carried once.
-		if fb.Comment != "" && !a.seen[fb.Comment] {
+		// reason is carried once, and the per-finding total is bounded: a
+		// finding has as many comments as it has readers, and this text is
+		// FIXED context in the previous-context frame (the budget's refit
+		// drops prior findings, not this), so unbounded here means a prompt
+		// that overflows on a well-read project.
+		if fb.Comment != "" && !a.seen[fb.Comment] && a.commentChars < maxFeedbackCommentChars {
 			a.seen[fb.Comment] = true
 			a.comments = append(a.comments, fb.Comment)
+			a.commentChars += utf8.RuneCountInString(fb.Comment)
 		}
 	}
 
@@ -4293,6 +4300,16 @@ func renderFeedbackTally(f models.FeedbackSummary) string {
 	}
 	return fmt.Sprintf("marked useful by %d of %d readers", f.Likes, total)
 }
+
+// maxFeedbackCommentChars bounds the reasons carried for ONE finding.
+//
+// The vote counts are never dropped — they are the signal, and they cost a
+// dozen characters. It is the free text that has to be bounded, because a
+// finding now carries one comment per reader and the API lets each be long.
+// Once a finding's reasons reach this much text the rest are left out: the
+// prompt is being told why readers objected, and the first few distinct
+// reasons say that as well as ten do.
+const maxFeedbackCommentChars = 500
 
 // The two ratings a reader can give a finding, as the API stores them.
 // Duplicated as constants here rather than spelled inline: the agent reads the

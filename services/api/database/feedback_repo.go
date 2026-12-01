@@ -94,6 +94,35 @@ func (r *FeedbackRepository) ListByDiscovery(ctx context.Context, discoveryID, u
 	return r.aggregate(ctx, bson.M{"discovery_id": discoveryID}, userID)
 }
 
+// ListRowsByDiscovery returns every feedback ROW of a discovery run, authors
+// and comments included.
+//
+// This is the shape the list endpoint used to serve to everyone, and the
+// reason it no longer does is that a row names its author and carries their
+// free text. It is kept because the admin delete addresses a row by its id,
+// and after the aggregate reads stopped carrying other readers' rows there
+// was no way left to learn one — least of all for the ratings written before
+// ratings had authors, which no reader's "mine" will ever return. The route
+// that exposes it is gated at admin.
+func (r *FeedbackRepository) ListRowsByDiscovery(ctx context.Context, discoveryID string) ([]*models.Feedback, error) {
+	cursor, err := r.col.Find(ctx, bson.M{"discovery_id": discoveryID},
+		options.Find().SetSort(bson.D{
+			{Key: "target_type", Value: 1},
+			{Key: "target_id", Value: 1},
+			{Key: "user_id", Value: 1},
+		}))
+	if err != nil {
+		return nil, fmt.Errorf("list feedback rows: %w", err)
+	}
+	defer cursor.Close(ctx) //nolint:errcheck
+
+	results := make([]*models.Feedback, 0)
+	if err := cursor.All(ctx, &results); err != nil {
+		return nil, fmt.Errorf("decode feedback rows: %w", err)
+	}
+	return results, nil
+}
+
 // DeleteMine withdraws the caller's own rating of one target and returns the
 // target as it now stands.
 //

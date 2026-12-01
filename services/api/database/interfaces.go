@@ -145,6 +145,9 @@ type RunStepRepo interface {
 type FeedbackRepo interface {
 	Upsert(ctx context.Context, fb *models.Feedback) (*models.TargetFeedback, error)
 	ListByDiscovery(ctx context.Context, discoveryID, userID string) ([]*models.TargetFeedback, error)
+	// ListRowsByDiscovery is the un-aggregated read, authors and comments
+	// included. Only an admin-gated route may serve it — see the repository.
+	ListRowsByDiscovery(ctx context.Context, discoveryID string) ([]*models.Feedback, error)
 	DeleteMine(ctx context.Context, discoveryID, userID, targetType, targetID string) (*models.TargetFeedback, error)
 	Delete(ctx context.Context, id string) error
 }

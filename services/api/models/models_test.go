@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -840,5 +841,34 @@ func TestProject_OmitEmptyState(t *testing.T) {
 	}
 	if _, ok := raw["state"]; ok {
 		t.Error("empty state should be omitted from JSON")
+	}
+}
+
+func TestFeedbackBounds_CountCharactersNotBytes(t *testing.T) {
+	// A comment in a language that does not fit one byte per character must
+	// not be refused well under the documented limit.
+	han := strings.Repeat("字", MaxFeedbackCommentLen) // 3 bytes each
+	if !IsValidFeedbackComment(han) {
+		t.Errorf("a %d-character comment was refused (%d bytes) — the limit is in characters",
+			MaxFeedbackCommentLen, len(han))
+	}
+	if IsValidFeedbackComment(han + "字") {
+		t.Error("one character over the limit was accepted")
+	}
+
+	id := strings.Repeat("字", MaxFeedbackTargetIDLen)
+	if !IsValidFeedbackTargetID(id) {
+		t.Errorf("a %d-character target id was refused (%d bytes)", MaxFeedbackTargetIDLen, len(id))
+	}
+	if IsValidFeedbackTargetID(id + "字") {
+		t.Error("one character over the limit was accepted")
+	}
+
+	// And the plain cases still hold.
+	if IsValidFeedbackTargetID("") {
+		t.Error("an empty target id was accepted")
+	}
+	if !IsValidFeedbackComment("") {
+		t.Error("an empty comment was refused — most ratings carry none")
 	}
 }

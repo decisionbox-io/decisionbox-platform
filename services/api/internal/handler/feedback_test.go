@@ -613,3 +613,75 @@ func TestFeedbackHandler_Withdraw_RejectsAnOversizedTargetID(t *testing.T) {
 		t.Errorf("status = %d, want 400", w.Code)
 	}
 }
+
+// --- the admin read ---
+
+func TestFeedbackHandler_ListRecords_ReturnsEveryReadersRow(t *testing.T) {
+	// The aggregate reads deliberately carry nobody else's row, so without
+	// this an admin has no way to learn the id of the rating they are
+	// entitled to remove — least of all a rating written before ratings had
+	// authors, which no reader's "mine" returns.
+	repo := newMockFeedbackRepo()
+	h := newTestFeedbackHandler(repo)
+	ctx := context.Background()
+
+	for _, fb := range []*models.Feedback{
+		{DiscoveryID: "disc-1", UserID: "alice", TargetType: "insight", TargetID: "i-1", Rating: models.RatingLike, Comment: "alice says"},
+		{DiscoveryID: "disc-1", UserID: "bob", TargetType: "insight", TargetID: "i-1", Rating: models.RatingDislike, Comment: "bob says"},
+		{DiscoveryID: "disc-1", UserID: "anonymous", TargetType: "insight", TargetID: "i-2", Rating: models.RatingLike},
+		{DiscoveryID: "disc-2", UserID: "alice", TargetType: "insight", TargetID: "i-9", Rating: models.RatingLike},
+	} {
+		if _, err := repo.Upsert(ctx, fb); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	req, w := feedbackReq("GET", "", "admin-1")
+	h.ListRecords(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+
+	var resp struct {
+		Data []models.Feedback `json:"data"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Data) != 3 {
+		t.Fatalf("rows = %d, want 3 (this run only)", len(resp.Data))
+	}
+
+	byUser := map[string]models.Feedback{}
+	for _, row := range resp.Data {
+		if row.ID == "" {
+			t.Errorf("row for %q has no id — the delete addresses rows by id", row.UserID)
+		}
+		byUser[row.UserID] = row
+	}
+	for _, user := range []string{"alice", "bob", "anonymous"} {
+		if _, ok := byUser[user]; !ok {
+			t.Errorf("row for %q missing", user)
+		}
+	}
+	// The unattributable rating is reachable here, which is the point.
+	if byUser["anonymous"].TargetID != "i-2" {
+		t.Errorf("the pre-authors rating was not returned: %+v", byUser["anonymous"])
+	}
+	// And this read DOES carry the authors and their text — it is why the
+	// route is admin-only.
+	if byUser["bob"].Comment != "bob says" {
+		t.Errorf("bob's comment = %q", byUser["bob"].Comment)
+	}
+}
+
+func TestFeedbackHandler_ListRecords_RepoError(t *testing.T) {
+	repo := newMockFeedbackRepo()
+	repo.listErr = fmt.Errorf("mongo down")
+	h := newTestFeedbackHandler(repo)
+	req, w := feedbackReq("GET", "", "admin-1")
+	h.ListRecords(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
