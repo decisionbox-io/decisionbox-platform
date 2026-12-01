@@ -83,7 +83,8 @@ const llmConfig = {
   validationTab: null as 'providers' | 'models' | null,
   configRevision: 0,
   hasStoredDefaultModel: false,
-  connectionsEdited: false,
+  modelsTabBlocked: false,
+  providersTabDirty: false,
   liveModels: { marker: true },
   save: jest.fn().mockResolvedValue(true),
   saveModels: jest.fn().mockResolvedValue(true),
@@ -119,7 +120,8 @@ beforeEach(() => {
   llmConfig.validationError = null;
   llmConfig.validationTab = null;
   llmConfig.hasStoredDefaultModel = false;
-  llmConfig.connectionsEdited = false;
+  llmConfig.modelsTabBlocked = false;
+  llmConfig.providersTabDirty = false;
   llmConfig.save = jest.fn().mockResolvedValue(true);
   llmConfig.saveModels = jest.fn().mockResolvedValue(true);
   (api.getProject as jest.Mock).mockResolvedValue({
@@ -276,28 +278,45 @@ describe('settings — a server-only refusal leaves the save reachable', () => {
 describe('settings — an unsaved connection blocks the per-layer save, and says so', () => {
   it('disables the save and names the tab to fix it on', async () => {
     llmConfig.hasStoredDefaultModel = true;
-    llmConfig.connectionsEdited = true;
+    llmConfig.modelsTabBlocked = true;
+    llmConfig.providersTabDirty = true;
     await renderPage('Per-layer models');
 
     expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeDisabled();
-    expect(screen.getByText(/A connection has unsaved changes/)).toBeInTheDocument();
+    expect(screen.getByText(/unsaved changes to the connection or the default model/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Go to LLM Providers' })).toBeInTheDocument();
   });
 
   it('leaves it enabled when the connections match what is stored', async () => {
     llmConfig.hasStoredDefaultModel = true;
-    llmConfig.connectionsEdited = false;
+    llmConfig.modelsTabBlocked = false;
     await renderPage('Per-layer models');
 
     expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeEnabled();
-    expect(screen.queryByText(/A connection has unsaved changes/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/unsaved changes/)).not.toBeInTheDocument();
   });
 
   // The Providers tab is the way through, and it is not blocked by this.
   it('leaves the Providers save available', async () => {
     llmConfig.hasStoredDefaultModel = true;
-    llmConfig.connectionsEdited = true;
+    llmConfig.modelsTabBlocked = true;
+    llmConfig.providersTabDirty = true;
     await renderPage('LLM Providers');
     expect(screen.getByRole('button', { name: 'Save LLM configuration' })).toBeEnabled();
+  });
+});
+
+// A stored entry carrying a model-scoped setting is not "unsaved work", so it
+// gets its own reason: the fields show that setting as the row's, and only
+// the combined save can remove it from the entry.
+describe('settings — an entry-level model setting names its own way out', () => {
+  it('says which save can move it', async () => {
+    llmConfig.hasStoredDefaultModel = true;
+    llmConfig.modelsTabBlocked = true;
+    llmConfig.providersTabDirty = false;
+    await renderPage('Per-layer models');
+
+    expect(screen.getByText(/only the whole-configuration save can move onto the layers/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeDisabled();
   });
 });

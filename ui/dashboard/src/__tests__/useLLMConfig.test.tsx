@@ -629,7 +629,7 @@ describe('useLLMConfig.saveModels — rows are judged against the STORED connect
   // no connection is sent.
   it('refuses while a connection in the form is not the stored one', async () => {
     const hook = await withRepointedConnection();
-    expect(hook.result.current.connectionsEdited).toBe(true);
+    expect(hook.result.current.modelsTabBlocked).toBe(true);
     expect(hook.result.current.validationError).toBeNull();
 
     let ok: boolean | undefined;
@@ -640,7 +640,7 @@ describe('useLLMConfig.saveModels — rows are judged against the STORED connect
 
   it('allows it once the connections match what is stored', async () => {
     const hook = await loadedWith(CONFIGURED);
-    expect(hook.result.current.connectionsEdited).toBe(false);
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
     await act(async () => { await hook.result.current.saveModels(); });
     expect(api.updateProject).toHaveBeenCalled();
   });
@@ -666,9 +666,99 @@ describe('useLLMConfig.saveModels — rows are judged against the STORED connect
         { id: 'cheap', label: 'Cheap', provider: 'ollama', authMethod: '', config: {}, apiKey: '', isNew: true },
       ]);
     });
-    expect(hook.result.current.connectionsEdited).toBe(true);
+    expect(hook.result.current.modelsTabBlocked).toBe(true);
     let ok: boolean | undefined;
     await act(async () => { ok = await hook.result.current.saveModels(); });
     expect(ok).toBe(false);
+  });
+});
+
+// --- review round 2 ---------------------------------------------------
+
+describe('useLLMConfig.saveModels — the DEFAULT ROW is the other tab\'s too', () => {
+  // It is edited on the Providers tab, and this save sends the whole map. So
+  // an operator could change the default model and type a new key — without
+  // touching a connection field — then save an override on the other tab,
+  // putting the drafted default into service with the credential still
+  // unwritten.
+  it('refuses while the default row differs from the stored one', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
+
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        default: { provider_id: 'default', model: 'a-different-model' },
+      });
+    });
+    expect(hook.result.current.providersTabDirty).toBe(true);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+    expect(ok).toBe(false);
+    expect(api.updateProject).not.toHaveBeenCalled();
+  });
+
+  it('allows an override edit that leaves the default row alone', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        exploration: { provider_id: 'default', model: 'another-override' },
+      });
+    });
+    expect(hook.result.current.providersTabDirty).toBe(false);
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+    expect(ok).toBe(true);
+  });
+
+  // An absent config and an empty one are the same row, and key order is not
+  // a change — otherwise the tab would be blocked by a load.
+  it('does not call an untouched row dirty', async () => {
+    const hook = await loadedWith({
+      ...CONFIGURED,
+      layer_models: {
+        default: { provider_id: 'default', model: 'opus', config: { prompt_cache: 'true', reasoning_enabled: 'false' } },
+      },
+    });
+    expect(hook.result.current.providersTabDirty).toBe(false);
+  });
+
+  // The fields show an entry-level cap as the row's, but clearing one only
+  // deletes a row key — the entry would keep supplying it and the value
+  // would come back on reload. Only the combined save strips the entry.
+  it('refuses while a stored entry still carries a model-scoped setting', async () => {
+    const hook = await loadedWith({
+      seeded: false,
+      configured: true,
+      revision: 2,
+      providers: [{
+        id: 'default',
+        provider: 'bedrock',
+        config: { max_input_tokens: '8192' },
+      }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+    });
+    expect(hook.result.current.providersTabDirty).toBe(false);
+    expect(hook.result.current.modelsTabBlocked).toBe(true);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+    expect(ok).toBe(false);
+  });
+
+  // And the combined save clears that state, so the tab is usable afterwards
+  // without a reload.
+  it('is usable again once the combined save has stripped the entry', async () => {
+    const hook = await loadedWith({
+      seeded: false,
+      configured: true,
+      revision: 2,
+      providers: [{ id: 'default', provider: 'bedrock', config: { max_input_tokens: '8192' } }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
   });
 });

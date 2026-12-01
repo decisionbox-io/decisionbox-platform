@@ -497,7 +497,9 @@ That is the one dependency between the halves, and it runs one way. Rows need en
 
 Both tabs write the whole `layer_models` map, so a page loaded before another editor's change could replace it. Every write therefore carries `if_llm_config_revision`, the `llm_config_revision` the page loaded, and the API refuses a write made against a revision that has since moved with a `409` telling the user to reload. The expectation is carried into the database write itself, so two saves cannot both pass the check and have the second silently replace the first. The revision is server-owned and moves only when the configuration a client is shown actually changes, so saving an unchanged form does not refuse anyone else's pending save.
 
-The per-layer tab additionally waits on the connections. It writes `layer_models` alone, so a row it stores is judged against the connections **as stored** — and a row saved while the Providers tab holds an unsaved repoint could name a model the stored connection does not serve. While a connection differs from the stored one, that tab says so and points at the Providers tab, whose save writes both halves together.
+The per-layer tab additionally waits on the Providers tab. It writes `layer_models` alone, so what it stores is judged against the connections **as stored** — and it sends the whole row map, the default pair included. So while a connection *or* the default pair differs from what is stored, that tab says so and points at the Providers tab, whose save writes everything together. Without that, a row saved there could name a model the stored connection does not serve, or put a drafted default model into service with its credential still unwritten.
+
+It also waits where a stored **entry** still carries a model-scoped setting — a token cap or a wire override written through the API. The per-layer fields show such a setting as the row's, but clearing one only deletes a row key, and the entry would go on supplying it: only the whole-configuration save strips the entry. One save there moves them onto the layers for good.
 
 ### A connection can be stored before any model is chosen
 

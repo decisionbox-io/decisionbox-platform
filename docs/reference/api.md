@@ -233,8 +233,12 @@ rows still pre-filled from the legacy fields for review. `seeded` stays true
 while either half is derived.
 
 A derived row is withheld unless the connection it names still matches the one
-its model was chosen for — same provider, same effective endpoint — and unless
-that connection is one the project actually has. One provider's model id is
+its model was chosen for — the same provider and the same connection
+configuration, not merely the same provider slug, because two Ollama hosts
+serve whatever each has installed — and unless that connection is one the
+project actually has. Where the connection does match, model-scoped settings
+the legacy config still carries (a token cap, a wire override) are carried
+into the pre-fill rather than dropped. One provider's model id is
 not a sensible suggestion against another's endpoint, a publisher model cannot
 be sent to a dedicated endpoint that serves its own, and a row naming an entry
 the project does not have would be refused on save with a message about an id
@@ -545,8 +549,16 @@ replace the first.
 
 The revision moves when the configuration a client is **shown** changes, which
 for a project with no stored rows includes the legacy `llm` / `blurb_llm`
-fields the settings pre-fill is derived from. A save that changes nothing
-moves nothing.
+fields and the `prompt_cache_enabled` / `reasoning_enabled` toggles the
+settings pre-fill is derived from. A save that changes nothing moves nothing.
+
+It is also **raised, never set**. This endpoint writes the whole project
+document, so a write made from a stale read carries a stale copy of every
+field — and setting the revision from one would move it backwards, after
+which a pin that should have been stale would be accepted. Keeping it
+monotonic means the pin stays trustworthy whatever order concurrent writers
+land in. The stale copy of the *other* fields is the pre-existing property of
+a whole-document read-modify-write and is not addressed by this precondition.
 
 ```bash
 curl -X PUT http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011 \

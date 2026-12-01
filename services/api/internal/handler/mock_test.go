@@ -159,7 +159,15 @@ func (m *mockProjectRepo) Update(_ context.Context, id string, p *models.Project
 	}
 	p.UpdatedAt = time.Now()
 	stored := *p
+	// The revision is RAISED, never set — the real repository applies it with
+	// $max. Storing whatever it is handed would let a stale writer rewind it
+	// here while production kept it monotonic, which is the opposite of what
+	// a mock is for.
+	if prev := m.projects[id]; prev != nil && prev.LLMConfigRevision > stored.LLMConfigRevision {
+		stored.LLMConfigRevision = prev.LLMConfigRevision
+	}
 	m.projects[id] = &stored
+	p.LLMConfigRevision = stored.LLMConfigRevision
 	return nil
 }
 

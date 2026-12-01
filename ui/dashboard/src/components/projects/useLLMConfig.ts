@@ -37,8 +37,8 @@ import {
   LiveModel, SecretEntryResponse, api, isValidLLMProviderId,
 } from '@/lib/api';
 import {
-  ProviderEntryForm, connectionKeyFor, entriesFrom, entryFormsFrom,
-  materialiseEntrySettings, pendingCredentialWrites,
+  MODEL_SCOPED_KEYS, ProviderEntryForm, connectionKeyFor, entriesFrom,
+  entryFormsFrom, materialiseEntrySettings, pendingCredentialWrites,
 } from './LLMProvidersPanel';
 import { DEFAULT_LAYER } from './LayerModelsPanel';
 import { UseLiveLayerModels, useLiveLayerModels } from './useLiveLayerModels';
@@ -57,6 +57,21 @@ export type LLMConfigTab = 'providers' | 'models';
  * the answer that is wrong in only one direction, and that direction is a
  * genuine conflict the server will report.
  */
+/**
+ * A layer row reduced to what a comparison should care about: an absent
+ * config and an empty one are the same row, and key order is not a change.
+ */
+function normaliseRow(row: LayerModel | undefined): unknown {
+  if (!row) return null;
+  const config = row.config ?? {};
+  const keys = Object.keys(config).sort();
+  return {
+    provider_id: row.provider_id || DEFAULT_LLM_PROVIDER_ID,
+    model: row.model || '',
+    config: keys.map((k) => [k, config[k]]),
+  };
+}
+
 function nextRevision(saved: Project, current: number): number {
   return typeof saved.llm_config_revision === 'number' ? saved.llm_config_revision : current;
 }
@@ -139,11 +154,14 @@ export interface UseLLMConfig {
   /** True once the project has a stored default pair to override. */
   hasStoredDefaultModel: boolean;
   /**
-   * True while a connection on the Providers tab differs from the stored
-   * one, so the per-layer tab cannot write rows that would be judged
-   * against a connection the server does not have. See the hook's own note.
+   * True while the per-layer tab cannot honestly write what it shows —
+   * because the Providers tab has unsaved work the rows would be judged
+   * against, or because a stored entry still supplies a model-scoped setting
+   * only the combined save can remove. See the hook's own notes.
    */
-  connectionsEdited: boolean;
+  modelsTabBlocked: boolean;
+  /** True while the Providers tab specifically has unsaved work. */
+  providersTabDirty: boolean;
   /** The shared live-model instance both tabs render from. */
   liveModels: UseLiveLayerModels;
   /** Writes layer_models alone — the per-layer tab's save. */
@@ -182,6 +200,10 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   const [savingModels, setSavingModels] = useState(false);
   const [configRevision, setConfigRevision] = useState(0);
   const [hasStoredDefaultModel, setHasStoredDefaultModel] = useState(false);
+  // The rows and entries AS STORED, so the per-layer tab can tell what the
+  // Providers tab has only drafted.
+  const [savedLayerModels, setSavedLayerModels] = useState<Record<string, LayerModel>>({});
+  const [entrySettingsStored, setEntrySettingsStored] = useState(false);
   const [discoveredModels, setDiscoveredModels] = useState<Record<string, LiveModel[]>>({});
   const reportDiscoveredModels = useCallback((connectionKey: string, models: LiveModel[]) => {
     setDiscoveredModels((prev) => ({ ...prev, [connectionKey]: models }));
@@ -201,6 +223,22 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         // not been reviewed, and an override written against it would be an
         // override of something nobody chose.
         setHasStoredDefaultModel(Boolean(!cfg.seeded_layer_models && cfg.layer_models?.[DEFAULT_LAYER]));
+        // Through the SAME transform the in-flight rows take, so the two are
+        // comparable — the lesson savedEntries already learned. Raw, a
+        // project whose entry carries a model-scoped setting looked edited
+        // the moment it loaded, because materialiseEntrySettings had put that
+        // setting on the form's row and not on this copy.
+        setSavedLayerModels(
+          cfg.seeded_layer_models
+            ? {}
+            : materialiseEntrySettings(cfg.providers, cfg.layer_models || {}),
+        );
+        // Whether any stored ENTRY carries model-scoped settings. Only the
+        // combined save can remove one — it is what strips the entry — so a
+        // rows-only save cannot honour clearing the field that shows it.
+        setEntrySettingsStored(
+          (cfg.providers || []).some((e) => Object.keys(e.config || {}).some((k) => MODEL_SCOPED_KEYS.includes(k))),
+        );
         // The registry metadata goes in: a single-method provider's entry
         // needs its sole auth method pre-selected, or its credential input
         // never renders.
@@ -310,11 +348,29 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
    * keeps its id when its provider or endpoint change — that is what an id
    * is for.
    */
-  const connectionsEdited = useMemo(() => {
+  const providersTabDirty = useMemo(() => {
     if (entries.length !== savedEntries.length) return true;
     const stored = new Map(savedEntries.map((e) => [e.id, connectionKeyFor(e)]));
-    return entries.some((e) => stored.get(e.id) !== connectionKeyFor(e));
-  }, [entries, savedEntries]);
+    if (entries.some((e) => stored.get(e.id) !== connectionKeyFor(e))) return true;
+    // The DEFAULT ROW is edited on that tab too, and the per-layer save sends
+    // the whole map. Without this, changing the default model and typing a
+    // new key, then saving an override on the other tab, put the drafted
+    // default into service with the credential still unwritten.
+    const draft = layerModels[DEFAULT_LAYER];
+    const saved = savedLayerModels[DEFAULT_LAYER];
+    return JSON.stringify(normaliseRow(draft)) !== JSON.stringify(normaliseRow(saved));
+  }, [entries, savedEntries, layerModels, savedLayerModels]);
+
+  /**
+   * True while the per-layer tab cannot honestly write what it shows.
+   *
+   * Either the Providers tab has unsaved work the rows would be judged
+   * against, or a stored ENTRY still carries a model-scoped setting: the
+   * fields show it as the row's, and clearing one only deletes a row key, so
+   * the entry would keep supplying it and the value would come back on
+   * reload. Only the combined save strips the entry.
+   */
+  const modelsTabBlocked = providersTabDirty || entrySettingsStored;
 
   // ONE instance, shared by both tabs. Two would each fetch their own lists,
   // neither would notice the other's save, and the token caps the default row
@@ -431,6 +487,10 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // credential away.
       setConfigRevision(nextRevision(saved, configRevision));
       setHasStoredDefaultModel(Boolean(layerModels[DEFAULT_LAYER]));
+      setSavedLayerModels(layerModels);
+      // The combined save is what strips the entries, so after it no entry
+      // carries a model-scoped setting.
+      setEntrySettingsStored(false);
       await Promise.all(
         pendingCredentialWrites(entryForms).map(({ key, value }) => api.setSecret(projectId, key, value)),
       );
@@ -476,9 +536,10 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
    */
   const saveModels = useCallback(async (): Promise<boolean> => {
     if (!projectId || validationError || !hasStoredDefaultModel) return false;
-    // A row must never reach the server describing a connection the server
-    // does not have yet. See connectionsEdited.
-    if (connectionsEdited) return false;
+    // A row must never reach the server describing something the server does
+    // not have, or carrying a value only the other save can remove. See
+    // modelsTabBlocked.
+    if (modelsTabBlocked) return false;
     setSavingModels(true);
     try {
       const saved = await api.updateProject(projectId, {
@@ -487,6 +548,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       });
       setSavedGeneration((n) => n + 1);
       setConfigRevision(nextRevision(saved, configRevision));
+      setSavedLayerModels(layerModels);
       notifications.show({ title: 'Saved', message: 'Per-layer models updated', color: 'green' });
       onSaved?.(saved);
       return true;
@@ -496,7 +558,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     } finally {
       setSavingModels(false);
     }
-  }, [projectId, layerModels, validationError, hasStoredDefaultModel, connectionsEdited, configRevision, onSaved]);
+  }, [projectId, layerModels, validationError, hasStoredDefaultModel, modelsTabBlocked, configRevision, onSaved]);
 
   return {
     loading, error, saving, seeded, configured, providers,
@@ -504,7 +566,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     secrets, savedIds, savedEntries, savedGeneration,
     discoveredModels, reportDiscoveredModels,
     layersByProviderId, validationError, validationTab, save, entries,
-    configRevision, hasStoredDefaultModel, connectionsEdited,
+    configRevision, hasStoredDefaultModel, modelsTabBlocked, providersTabDirty,
     liveModels, saveModels, savingModels,
   };
 }

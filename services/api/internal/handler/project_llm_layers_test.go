@@ -2631,3 +2631,175 @@ func TestGetProject_ReportsAZeroRevisionExplicitly(t *testing.T) {
 		t.Errorf("the response omits the revision: %s", w.Body.String())
 	}
 }
+
+// --- review round 2 ---------------------------------------------------
+
+// An UNPINNED write made from a stale read carries a stale copy of every
+// field, the revision included. Setting it would move the revision backwards,
+// and a pin that should have been stale would then be accepted — so the
+// revision is raised, never set.
+func TestUpdate_TheRevisionNeverGoesBackwards(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+	if w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`); w.Code != http.StatusOK {
+		t.Fatalf("configure: %s", w.Body.String())
+	}
+	at := getLLMConfig(t, h, p.ID).Revision
+	if at == 0 {
+		t.Fatal("the fixture should have a revision to rewind")
+	}
+
+	// A writer holding a stale snapshot, with the OLD revision on it.
+	stale, _ := repo.GetByID(context.Background(), p.ID)
+	stale.LLMConfigRevision = at - 1
+	stale.Name = "renamed by a stale writer"
+	if err := repo.Update(context.Background(), p.ID, stale); err != nil {
+		t.Fatalf("stale write: %v", err)
+	}
+
+	if got := getLLMConfig(t, h, p.ID).Revision; got < at {
+		t.Errorf("revision = %d after a stale write, want it never below %d — a rewind makes a stale pin acceptable", got, at)
+	}
+}
+
+// A malformed precondition is a client error whatever the deployment does
+// with the configuration afterwards. The managed-mode early return used to
+// skip the check entirely.
+func TestUpdate_AMalformedPinIsRefusedEvenInManagedMode(t *testing.T) {
+	t.Setenv(managedai.EnvGatewayURL, "http://gateway.internal")
+	t.Setenv(managedai.EnvAnalysisModel, "decisionbox-analysis-model")
+	managedai.Load()
+	t.Cleanup(func() {
+		t.Setenv(managedai.EnvGatewayURL, "")
+		managedai.Load()
+	})
+
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	w := putProject(t, h, p.ID, `{"if_llm_config_revision": "one", "name": "x"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+}
+
+// A project with stored ROWS but no entries of its own resolves them through
+// project.llm — which the update handler has already overwritten by the time
+// the guard runs. Reading them there compared the request against itself and
+// waved through a repoint that strands every row.
+func TestUpdate_RepointGuardUsesTheEntriesFromBeforeTheLegacyMerge(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	// Rows stored, entries synthesised.
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	p.LLMConfigVersion = llmlayer.ConfigVersion
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// The legacy block and a matching entry, no rows: without the pre-merge
+	// capture, `before` reads the request's own provider and nothing looks
+	// repointed.
+	w := putProject(t, h, p.ID, `{
+	  "llm": {"provider": "ollama", "model": "opus"},
+	  "llm_providers": [{"id": "default", "provider": "ollama"}]
+	}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "opus" {
+		t.Errorf("default model = %q, want the write refused", got)
+	}
+}
+
+// SeedFromLegacy carries the two project toggles onto the derived default
+// row, so a legacy write that turns caching off changes the pre-filled value
+// of a control on screen.
+func TestUpdate_ALegacyToggleWriteMovesTheRevisionOnAnUnconfiguredProject(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	before := getLLMConfig(t, h, p.ID)
+
+	if w := putProject(t, h, p.ID, `{"prompt_cache_enabled": false}`); w.Code != http.StatusOK {
+		t.Fatalf("toggle write: %s", w.Body.String())
+	}
+	after := getLLMConfig(t, h, p.ID)
+
+	if got := after.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; got != "false" {
+		t.Fatalf("pre-filled prompt_cache = %q, want the toggle write reflected", got)
+	}
+	if after.Revision == before.Revision {
+		t.Errorf("revision stayed at %d while the pre-filled toggle changed", before.Revision)
+	}
+}
+
+// Two Ollama hosts serve whatever each has installed, so they are not
+// interchangeable however alike their entries look. The seed is a suggestion,
+// so withholding one costs a blank field; a wrong one costs a model id saved
+// against a deployment that cannot serve it.
+func TestGetProjectLLMConfig_WithholdsASeedWhenTheHostMoved(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "ollama", Model: "llama3.1:8b", Config: map[string]string{"host": "http://a:11434"}}
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "ollama", Config: map[string]string{"host": "http://b:11434"}},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if cfg.SeededLayerModels {
+		t.Errorf("a model from the old host must not be pre-filled against the new one: %+v", cfg.LayerModels)
+	}
+}
+
+// SeedFromLegacy takes a row's model-scoped half from the entries it
+// resolves, which are the STORED ones when there are any — so a
+// providers-only write that kept the connection but stored only connection
+// fields made the pre-fill drop a token cap project.llm still carries.
+func TestGetProjectLLMConfig_CarriesLegacyModelSettingsIntoTheSeededRow(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{
+		Provider: "bedrock",
+		Model:    "opus",
+		Config:   map[string]string{"region": "us-east-1", "max_input_tokens": "8192", "wire_override": "openai-compat"},
+	}
+	// The same connection, stored with its connection fields only.
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{"region": "us-east-1"}},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if !cfg.SeededLayerModels {
+		t.Fatalf("the connection is unchanged, so the model should still be pre-filled: %+v", cfg)
+	}
+	row := cfg.LayerModels[llmlayer.DefaultLayer]
+	if row.Config["max_input_tokens"] != "8192" {
+		t.Errorf("max_input_tokens = %q, want the legacy cap carried into the pre-fill", row.Config["max_input_tokens"])
+	}
+	if row.Config["wire_override"] != "openai-compat" {
+		t.Errorf("wire_override = %q, want it carried — without it a custom deployment is not dispatchable", row.Config["wire_override"])
+	}
+}

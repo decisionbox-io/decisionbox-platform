@@ -514,11 +514,11 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The configuration as STORED, before any merge below touches it. The
-	// revision has to move when the configuration a client is shown changes,
-	// and for a project with no stored rows that includes the legacy fields
-	// the settings page is seeded from — which the merge is about to rewrite.
-	llmFingerprintBefore := llmConfigFingerprint(existing)
+	// The configuration as STORED, before any merge below touches it. Both
+	// the revision bump and the repoint guard read through the legacy fields
+	// for a project with no entries of its own, and the merge is about to
+	// rewrite them.
+	llmBefore := captureLLMPreMergeState(existing)
 
 	bodyBytes, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
@@ -719,7 +719,7 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// the dual-write it performs rewrites existing.LLM / existing.BlurbLLM
 	// from the resolved default and table-description layers — so it has to
 	// run after the legacy merge above rather than be overwritten by it.
-	ok, removedProviders := h.applyLLMLayerUpdate(w, r, existing, &incoming, sentFields, llmFingerprintBefore)
+	ok, removedProviders := h.applyLLMLayerUpdate(w, r, existing, &incoming, sentFields, llmBefore)
 	if !ok {
 		return
 	}

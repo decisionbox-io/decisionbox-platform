@@ -240,7 +240,25 @@ func (r *ProjectRepository) update(ctx context.Context, id string, p *models.Pro
 	// → 405 (regression bite on 2026-04-28 in a wizard blurb step).
 	p.ID = ""
 	p.UpdatedAt = time.Now()
+
+	// The revision is raised, never set.
+	//
+	// This handler reads the project, merges a request onto it and writes the
+	// whole document back, so an UNPINNED write made from a stale read — a
+	// rename, say — carries a stale copy of every field, the revision
+	// included. Setting it would move the revision BACKWARDS, and a pin that
+	// should have been stale would then be accepted. $max keeps it monotonic
+	// whatever order concurrent writers land in, so the pin stays
+	// trustworthy even where the stale field copy is not.
+	//
+	// The stale copy of the other fields is the pre-existing property of a
+	// whole-document read-modify-write and is not addressed here.
+	revision := p.LLMConfigRevision
+	p.LLMConfigRevision = 0 // omitempty keeps it out of $set
 	update := bson.M{"$set": p}
+	if revision > 0 {
+		update["$max"] = bson.M{"llm_config_revision": revision}
+	}
 	if unset := clearedProjectFields(p); len(unset) > 0 {
 		update["$unset"] = unset
 	}
@@ -252,6 +270,7 @@ func (r *ProjectRepository) update(ctx context.Context, id string, p *models.Pro
 
 	result, err := r.col.UpdateOne(ctx, filter, update)
 	p.ID = id
+	p.LLMConfigRevision = revision
 	if err != nil {
 		return fmt.Errorf("update project: %w", err)
 	}

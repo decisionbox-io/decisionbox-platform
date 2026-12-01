@@ -554,9 +554,11 @@ export default function ProjectSettingsPage() {
               */}
             {!llmConfig.validationError
               && llmConfig.hasStoredDefaultModel
-              && llmConfig.connectionsEdited && (
+              && llmConfig.modelsTabBlocked && (
               <LLMSaveBlockedAlert
-                message={'A connection has unsaved changes. Save the configuration first, so a layer here cannot name a model its connection does not serve.'}
+                message={llmConfig.providersTabDirty
+                  ? 'There are unsaved changes to the connection or the default model. Save the configuration first, so a layer here cannot be stored against something the server does not have yet.'
+                  : 'A connection carries settings — a token cap or a wire override — that only the whole-configuration save can move onto the layers. Save it once there, then edit them here.'}
                 owner="providers"
                 current="models"
                 onGo={(tab) => setActiveTab(tab === 'models' ? 'models' : 'ai')}
@@ -573,7 +575,7 @@ export default function ProjectSettingsPage() {
                 <Button
                   onClick={() => { void llmConfig.saveModels().then((ok) => { if (ok) refreshProject(); }); }}
                   loading={llmConfig.savingModels}
-                  disabled={!!llmConfig.validationError || llmConfig.connectionsEdited}
+                  disabled={!!llmConfig.validationError || llmConfig.modelsTabBlocked}
                 >
                   Save per-layer models
                 </Button>
