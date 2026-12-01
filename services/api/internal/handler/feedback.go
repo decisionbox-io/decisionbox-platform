@@ -25,17 +25,25 @@ func NewFeedbackHandler(repo database.FeedbackRepo, discoveries database.Discove
 	return &FeedbackHandler{repo: repo, discoveries: discoveries, projects: projects}
 }
 
-// mayRateRunsFindings authorises a write against the project the run belongs
-// to, and reports whether to go on. It has written the refusal when it says
-// no.
+// mayReachRunsFeedback authorises a request against the project the run
+// belongs to, and reports whether to go on. It has written the refusal when it
+// says no.
 //
 // These routes are keyed by RUN id, so they sit outside
 // ProjectACLMiddleware — the same hole ResumeRun, PauseRun and DiscardRun
-// each close by hand (see discoveries.go). It matters more now that rating is
-// open to viewer: the role floor used to keep a viewer the project excludes
-// out of the write path incidentally, and a rating is not inert — it steers
-// what the next discovery run investigates and avoids, so an excluded reader
-// could otherwise shape a restricted project's analysis.
+// each close by hand (see discoveries.go). Every route that this guards needs
+// it for its own reason:
+//
+//   - the writes, because rating is open to viewer and the role floor used to
+//     keep an excluded viewer out of the write path incidentally. A rating is
+//     not inert: it steers what the next discovery run investigates and
+//     avoids, so an excluded reader could otherwise shape a restricted
+//     project's analysis.
+//   - the records read, because it is the one feedback response that names
+//     every reader and carries their free text. The admin floor is not a
+//     substitute: CanAccessProject checks ORG ISOLATION BEFORE it admits an
+//     admin, so an admin of another org passes RequireRole and must still be
+//     refused here.
 //
 // The project comes from the stored discovery, never from the request: the
 // body's project_id is the caller's claim about where the rating belongs, and
@@ -45,11 +53,11 @@ func NewFeedbackHandler(repo database.FeedbackRepo, discoveries database.Discove
 // A run with no stored discovery is allowed through. There is no project to
 // authorise against, and nothing to reach either: the agent resolves feedback
 // only for discoveries it loads, so a row keyed to a run that has none is
-// never read back into a prompt.
+// never read back into a prompt, and the read returns an empty list.
 //
-// Safe where auth is disabled: NoAuthProvider injects an admin principal and
-// CanAccessProject admits admin outright.
-func (h *FeedbackHandler) mayRateRunsFindings(w http.ResponseWriter, r *http.Request, runID string) bool {
+// Safe where auth is disabled: NoAuthProvider injects an admin principal whose
+// org matches, and CanAccessProject admits admin outright.
+func (h *FeedbackHandler) mayReachRunsFeedback(w http.ResponseWriter, r *http.Request, runID string) bool {
 	if h.discoveries == nil || h.projects == nil {
 		return true
 	}
@@ -145,7 +153,7 @@ func (h *FeedbackHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "comment is too long")
 		return
 	}
-	if !h.mayRateRunsFindings(w, r, runID) {
+	if !h.mayReachRunsFeedback(w, r, runID) {
 		return
 	}
 
@@ -219,7 +227,7 @@ func (h *FeedbackHandler) Withdraw(w http.ResponseWriter, r *http.Request) {
 	if !body.valid(w) {
 		return
 	}
-	if !h.mayRateRunsFindings(w, r, runID) {
+	if !h.mayReachRunsFeedback(w, r, runID) {
 		return
 	}
 
@@ -243,6 +251,9 @@ func (h *FeedbackHandler) Withdraw(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/discoveries/{runId}/feedback/records
 func (h *FeedbackHandler) ListRecords(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runId")
+	if !h.mayReachRunsFeedback(w, r, runID) {
+		return
+	}
 
 	rows, err := h.repo.ListRowsByDiscovery(r.Context(), runID)
 	if err != nil {

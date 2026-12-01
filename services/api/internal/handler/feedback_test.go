@@ -474,8 +474,14 @@ func TestFeedbackHandler_Delete_RepoError(t *testing.T) {
 // the given allowed_roles, so the project-access path is exercised for real.
 func aclHandler(t *testing.T, allowedRoles []string) *FeedbackHandler {
 	t.Helper()
+	return aclHandlerForOrg(t, allowedRoles, "")
+}
+
+// aclHandlerForOrg is the same, with the project owned by a named org.
+func aclHandlerForOrg(t *testing.T, allowedRoles []string, orgID string) *FeedbackHandler {
+	t.Helper()
 	projects := newMockProjectRepo()
-	proj := &models.Project{Name: "restricted", AllowedRoles: allowedRoles}
+	proj := &models.Project{Name: "restricted", AllowedRoles: allowedRoles, OrgID: orgID}
 	if err := projects.Create(context.Background(), proj); err != nil {
 		t.Fatalf("seed project: %v", err)
 	}
@@ -486,9 +492,14 @@ func aclHandler(t *testing.T, allowedRoles []string) *FeedbackHandler {
 
 // asRole attaches a principal carrying exactly the given roles.
 func asRole(r *http.Request, sub string, roles ...string) *http.Request {
+	return asRoleInOrg(r, sub, "default", roles...)
+}
+
+// asRoleInOrg attaches a principal belonging to a named org.
+func asRoleInOrg(r *http.Request, sub, orgID string, roles ...string) *http.Request {
 	return r.WithContext(auth.WithUser(r.Context(), &auth.UserPrincipal{
 		Sub:   sub,
-		OrgID: "default",
+		OrgID: orgID,
 		Roles: roles,
 	}))
 }
@@ -683,5 +694,71 @@ func TestFeedbackHandler_ListRecords_RepoError(t *testing.T) {
 	h.ListRecords(w, req)
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want 500", w.Code)
+	}
+}
+
+func TestFeedbackHandler_EveryRouteRefusesAnotherOrgsAdmin(t *testing.T) {
+	// CanAccessProject checks ORG ISOLATION BEFORE it admits an admin, so an
+	// admin of another org clears RequireRole and must still be refused. That
+	// matters most for the records read, which is the one feedback response
+	// that names every reader and carries their free text.
+	cases := []struct {
+		name string
+		call func(*FeedbackHandler) func(http.ResponseWriter, *http.Request)
+		body string
+	}{
+		{"Submit", func(h *FeedbackHandler) func(http.ResponseWriter, *http.Request) { return h.Submit },
+			`{"target_type":"insight","target_id":"i-1","rating":"like"}`},
+		{"Withdraw", func(h *FeedbackHandler) func(http.ResponseWriter, *http.Request) { return h.Withdraw },
+			`{"target_type":"insight","target_id":"i-1"}`},
+		{"ListRecords", func(h *FeedbackHandler) func(http.ResponseWriter, *http.Request) { return h.ListRecords }, ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/another org's admin is refused", func(t *testing.T) {
+			h := aclHandlerForOrg(t, nil, "org-a")
+			req, w := feedbackReq("POST", tc.body, "")
+			req = asRoleInOrg(req, "admin-b", "org-b", "admin")
+			tc.call(h)(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want 403 — an admin of another org must not reach this project", w.Code)
+			}
+			if tc.name == "ListRecords" && w.Code == http.StatusOK {
+				t.Error("another org's reader identities and comments were served")
+			}
+		})
+		t.Run(tc.name+"/the project's own admin goes through", func(t *testing.T) {
+			h := aclHandlerForOrg(t, nil, "org-a")
+			req, w := feedbackReq("POST", tc.body, "")
+			req = asRoleInOrg(req, "admin-a", "org-a", "admin")
+			tc.call(h)(w, req)
+			if w.Code != http.StatusOK {
+				t.Errorf("status = %d, want 200", w.Code)
+			}
+		})
+	}
+
+	// A project with no org, or a principal with no org, is not isolated —
+	// that is the legacy single-org shape and it has to keep working.
+	t.Run("a project with no org admits anyone the roles allow", func(t *testing.T) {
+		h := aclHandlerForOrg(t, nil, "")
+		req, w := feedbackReq("GET", "", "")
+		req = asRoleInOrg(req, "admin-b", "org-b", "admin")
+		h.ListRecords(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("status = %d, want 200 — org scoping applies only when both sides carry one", w.Code)
+		}
+	})
+}
+
+func TestFeedbackHandler_ListRecords_RefusedForAProjectTheAdminCannotOpen(t *testing.T) {
+	// allowed_roles as well as org: an admin always clears an ACL within its
+	// own org, so this asserts the gate is reached at all.
+	h := aclHandler(t, []string{"member"})
+	req, w := feedbackReq("GET", "", "")
+	req = asRole(req, "viewer-1", "viewer")
+	h.ListRecords(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403", w.Code)
 	}
 }

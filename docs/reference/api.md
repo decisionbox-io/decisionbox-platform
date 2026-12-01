@@ -1205,7 +1205,9 @@ is the same shape as above, with the totals after the withdrawal.
 
 List every feedback **record** of a run — authors and comments included.
 Requires `admin`, because it names who rated what and carries their free text,
-which the aggregate listing above deliberately does not.
+which the aggregate listing above deliberately does not. Like the writes, it is
+authorised against the project the run belongs to, so an admin of another
+organisation gets a `403` rather than another org's readers and their comments.
 
 ```bash
 curl http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback/records
