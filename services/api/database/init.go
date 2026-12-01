@@ -2,9 +2,11 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	goauth "github.com/decisionbox-io/decisionbox/libs/go-common/auth"
 	apilog "github.com/decisionbox-io/decisionbox/services/api/internal/log"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -22,6 +24,18 @@ import (
 var schema = []struct {
 	Name    string
 	Indexes []mongo.IndexModel
+
+	// DropIndexKeys names index KEY PATTERNS that an earlier release created
+	// and this one must remove before creating its own. InitDatabase only
+	// ever CREATES indexes, so without this there is no way to retire one —
+	// and a stale UNIQUE index does not just sit there, it keeps rejecting
+	// writes the new key is supposed to allow.
+	//
+	// Matched on the key pattern rather than the name: an index created
+	// without SetName carries Mongo's auto-generated name, and matching the
+	// key also catches a hand-created equivalent. Dropping an index loses no
+	// data — it was a constraint, not a store.
+	DropIndexKeys []bson.D
 }{
 	{
 		Name: "projects",
@@ -214,13 +228,33 @@ var schema = []struct {
 		Indexes: []mongo.IndexModel{},
 	},
 	{
+		// Feedback — one row per (run, target, READER). The unique index is
+		// what makes a second reader's rating its own row instead of an
+		// overwrite of the first's, and what makes the per-reader upsert
+		// race-safe.
+		//
+		// The earlier index omitted user_id and was unique, so it rejected
+		// the second reader outright: it has to be dropped, or the new key
+		// is unreachable on every existing deployment. The owner backfill
+		// that pairs with it is migrateFeedbackOwners below.
+		//
+		// The plain discovery_id index stays: it serves both the per-run
+		// aggregation and the cascade that deletes a project's feedback.
 		Name: "feedback",
 		Indexes: []mongo.IndexModel{
 			{Keys: bson.D{{Key: "discovery_id", Value: 1}}},
 			{
-				Keys:    bson.D{{Key: "discovery_id", Value: 1}, {Key: "target_type", Value: 1}, {Key: "target_id", Value: 1}},
-				Options: options.Index().SetUnique(true),
+				Keys: bson.D{
+					{Key: "discovery_id", Value: 1},
+					{Key: "target_type", Value: 1},
+					{Key: "target_id", Value: 1},
+					{Key: "user_id", Value: 1},
+				},
+				Options: options.Index().SetUnique(true).SetName("uq_feedback_target_user"),
 			},
+		},
+		DropIndexKeys: []bson.D{
+			{{Key: "discovery_id", Value: 1}, {Key: "target_type", Value: 1}, {Key: "target_id", Value: 1}},
 		},
 	},
 	{
@@ -473,13 +507,23 @@ var schema = []struct {
 	},
 }
 
-// InitDatabase creates all collections and indexes on startup.
+// InitDatabase creates all collections and indexes on startup, and runs the
+// data migrations that have to land before the indexes they belong with.
 // Idempotent — safe to call on every startup.
 func InitDatabase(ctx context.Context, db *DB) error {
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	// Before the index pass: a feedback row has to have an author before a
+	// unique index that includes the author means anything.
+	if err := migrateFeedbackOwners(initCtx, db); err != nil {
+		return err
+	}
+
 	for _, col := range schema {
+		if err := dropLegacyIndexes(initCtx, db.Collection(col.Name), col.DropIndexKeys); err != nil {
+			return fmt.Errorf("init %s indexes: %w", col.Name, err)
+		}
 		if len(col.Indexes) > 0 {
 			if _, err := db.Collection(col.Name).Indexes().CreateMany(initCtx, col.Indexes); err != nil {
 				return fmt.Errorf("init %s indexes: %w", col.Name, err)
@@ -492,4 +536,117 @@ func InitDatabase(ctx context.Context, db *DB) error {
 	}
 
 	return nil
+}
+
+// migrateFeedbackOwners stamps the no-auth subject onto feedback rows written
+// before a rating had an author.
+//
+// With authentication off every caller IS that one subject (see
+// auth.AnonymousSubject, which documents itself as a real owner id rather than
+// a placeholder for nobody), so on the deployment that wrote those rows they
+// are the one reader's and stay theirs: their thumbs keep reading as theirs
+// across the upgrade, and a re-vote updates the row instead of adding a
+// second. With authentication on, no real principal has that subject, so the
+// same rows are nobody's — readable, counted in the totals, removable by an
+// admin. One rule, both worlds, and afterwards every lookup is plain equality
+// on user_id with no "absent author" case to interpret.
+//
+// Idempotent: once stamped, the filter matches nothing. It cannot create a
+// duplicate under the new unique index either, because the index it replaces
+// already forbade two rows for one target.
+func migrateFeedbackOwners(ctx context.Context, db *DB) error {
+	res, err := db.Collection("feedback").UpdateMany(ctx,
+		bson.M{"user_id": bson.M{"$exists": false}},
+		bson.M{"$set": bson.M{"user_id": goauth.AnonymousSubject}},
+	)
+	if err != nil {
+		return fmt.Errorf("backfill feedback owners: %w", err)
+	}
+	if res.ModifiedCount > 0 {
+		apilog.WithFields(apilog.Fields{
+			"rows":    res.ModifiedCount,
+			"user_id": goauth.AnonymousSubject,
+		}).Info("Backfilled owner onto feedback rows written before ratings had authors")
+	}
+	return nil
+}
+
+// dropLegacyIndexes removes every index on col whose key pattern is one of
+// keys. Name-independent on purpose — see schema.DropIndexKeys.
+//
+// A missing index and a collection that does not exist yet are both the normal
+// state of a fresh deployment and are not errors. Anything else is returned:
+// silently leaving a stale unique index in place is how a new key becomes
+// unreachable.
+func dropLegacyIndexes(ctx context.Context, col *mongo.Collection, keys []bson.D) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	specs, err := col.Indexes().ListSpecifications(ctx)
+	if err != nil {
+		if isNamespaceNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("list indexes on %s: %w", col.Name(), err)
+	}
+	for _, spec := range specs {
+		for _, key := range keys {
+			if !indexKeyEquals(spec.KeysDocument, key) {
+				continue
+			}
+			if _, err := col.Indexes().DropOne(ctx, spec.Name); err != nil {
+				if isIndexNotFound(err) {
+					continue
+				}
+				return fmt.Errorf("drop legacy index %s on %s: %w", spec.Name, col.Name(), err)
+			}
+			apilog.WithFields(apilog.Fields{
+				"collection": col.Name(),
+				"index":      spec.Name,
+			}).Info("Dropped legacy index superseded by this release")
+		}
+	}
+	return nil
+}
+
+// indexKeyEquals compares an index's stored key document with a wanted key
+// pattern: same fields, same order, same directions.
+func indexKeyEquals(stored bson.Raw, want bson.D) bool {
+	elems, err := stored.Elements()
+	if err != nil || len(elems) != len(want) {
+		return false
+	}
+	for i, elem := range elems {
+		if elem.Key() != want[i].Key {
+			return false
+		}
+		got, ok := elem.Value().AsInt64OK()
+		if !ok {
+			return false
+		}
+		wantDir, ok := want[i].Value.(int)
+		if !ok || got != int64(wantDir) {
+			return false
+		}
+	}
+	return true
+}
+
+// Mongo error codes that mean "there was nothing to drop", which on a fresh
+// deployment is the expected answer rather than a failure.
+const (
+	mongoErrIndexNotFound     = 27
+	mongoErrNamespaceNotFound = 26
+)
+
+func isIndexNotFound(err error) bool { return hasMongoCode(err, mongoErrIndexNotFound) }
+
+func isNamespaceNotFound(err error) bool { return hasMongoCode(err, mongoErrNamespaceNotFound) }
+
+func hasMongoCode(err error, code int32) bool {
+	var ce mongo.CommandError
+	if errors.As(err, &ce) {
+		return ce.Code == code
+	}
+	return false
 }

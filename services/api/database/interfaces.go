@@ -132,9 +132,20 @@ type RunStepRepo interface {
 }
 
 // FeedbackRepo abstracts feedback operations for handler unit testing.
+//
+// Every per-reader method takes the caller's id, because a rating belongs to
+// its author and the author is part of the lookup key. The signatures took the
+// author as a new ARGUMENT rather than an option precisely so the compiler
+// enumerates every call site: a feedback read or write that forgot to say who
+// is asking used to be the bug, not a compile error.
+//
+// The reads return models.TargetFeedback — the caller's own rating plus the
+// totals — never the rows, so no caller can accidentally serve one reader's
+// comment to another.
 type FeedbackRepo interface {
-	Upsert(ctx context.Context, fb *models.Feedback) (*models.Feedback, error)
-	ListByDiscovery(ctx context.Context, discoveryID string) ([]*models.Feedback, error)
+	Upsert(ctx context.Context, fb *models.Feedback) (*models.TargetFeedback, error)
+	ListByDiscovery(ctx context.Context, discoveryID, userID string) ([]*models.TargetFeedback, error)
+	DeleteMine(ctx context.Context, discoveryID, userID, targetType, targetID string) (*models.TargetFeedback, error)
 	Delete(ctx context.Context, id string) error
 }
 

@@ -857,6 +857,11 @@ func (m *mockRunRepo) addRun(run *models.DiscoveryRun) {
 }
 
 // mockFeedbackRepo implements database.FeedbackRepo using an in-memory slice.
+//
+// It applies the same (discovery, target, AUTHOR) key the real repository
+// does, and computes the same aggregates, so a handler test that passes here
+// would pass against Mongo. A mock that kept the old author-less key would
+// make the handler tests agree with the bug.
 type mockFeedbackRepo struct {
 	mu     sync.Mutex
 	items  []*models.Feedback
@@ -871,46 +876,87 @@ func newMockFeedbackRepo() *mockFeedbackRepo {
 	return &mockFeedbackRepo{}
 }
 
-func (m *mockFeedbackRepo) Upsert(_ context.Context, fb *models.Feedback) (*models.Feedback, error) {
+func (m *mockFeedbackRepo) Upsert(_ context.Context, fb *models.Feedback) (*models.TargetFeedback, error) {
 	if m.upsertErr != nil {
 		return nil, m.upsertErr
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Check for existing feedback on same target (upsert behavior)
+	// Replace this reader's own earlier rating of this target, if any —
+	// another reader's rating of the same target is a different row.
+	replaced := false
 	for i, existing := range m.items {
 		if existing.DiscoveryID == fb.DiscoveryID &&
 			existing.TargetType == fb.TargetType &&
-			existing.TargetID == fb.TargetID {
+			existing.TargetID == fb.TargetID &&
+			existing.UserID == fb.UserID {
 			fb.ID = existing.ID
 			stored := *fb
 			m.items[i] = &stored
-			return &stored, nil
+			replaced = true
+			break
 		}
 	}
+	if !replaced {
+		m.nextID++
+		fb.ID = fmt.Sprintf("fb-%d", m.nextID)
+		stored := *fb
+		m.items = append(m.items, &stored)
+	}
+	m.mu.Unlock()
 
-	m.nextID++
-	fb.ID = fmt.Sprintf("fb-%d", m.nextID)
-	stored := *fb
-	m.items = append(m.items, &stored)
-	return &stored, nil
+	return m.target(fb.DiscoveryID, fb.UserID, fb.TargetType, fb.TargetID), nil
 }
 
-func (m *mockFeedbackRepo) ListByDiscovery(_ context.Context, discoveryID string) ([]*models.Feedback, error) {
+func (m *mockFeedbackRepo) ListByDiscovery(_ context.Context, discoveryID, userID string) ([]*models.TargetFeedback, error) {
 	if m.listErr != nil {
 		return nil, m.listErr
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var result []*models.Feedback
+
+	// One entry per rated target, in a stable order, like the pipeline's $sort.
+	seen := map[string]bool{}
+	keys := make([][2]string, 0)
 	for _, fb := range m.items {
-		if fb.DiscoveryID == discoveryID {
-			cp := *fb
-			result = append(result, &cp)
+		if fb.DiscoveryID != discoveryID {
+			continue
+		}
+		k := fb.TargetType + "\x00" + fb.TargetID
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, [2]string{fb.TargetType, fb.TargetID})
 		}
 	}
-	return result, nil
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i][0] != keys[j][0] {
+			return keys[i][0] < keys[j][0]
+		}
+		return keys[i][1] < keys[j][1]
+	})
+
+	out := make([]*models.TargetFeedback, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, m.aggregateLocked(discoveryID, userID, k[0], k[1]))
+	}
+	return out, nil
+}
+
+func (m *mockFeedbackRepo) DeleteMine(_ context.Context, discoveryID, userID, targetType, targetID string) (*models.TargetFeedback, error) {
+	if m.deleteErr != nil {
+		return nil, m.deleteErr
+	}
+	m.mu.Lock()
+	for i, fb := range m.items {
+		if fb.DiscoveryID == discoveryID && fb.UserID == userID &&
+			fb.TargetType == targetType && fb.TargetID == targetID {
+			m.items = append(m.items[:i], m.items[i+1:]...)
+			break
+		}
+	}
+	m.mu.Unlock()
+
+	// Idempotent: no row to remove is the state the caller asked for.
+	return m.target(discoveryID, userID, targetType, targetID), nil
 }
 
 func (m *mockFeedbackRepo) Delete(_ context.Context, id string) error {
@@ -926,6 +972,36 @@ func (m *mockFeedbackRepo) Delete(_ context.Context, id string) error {
 		}
 	}
 	return fmt.Errorf("feedback not found: %s", id)
+}
+
+func (m *mockFeedbackRepo) target(discoveryID, userID, targetType, targetID string) *models.TargetFeedback {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.aggregateLocked(discoveryID, userID, targetType, targetID)
+}
+
+func (m *mockFeedbackRepo) aggregateLocked(discoveryID, userID, targetType, targetID string) *models.TargetFeedback {
+	out := &models.TargetFeedback{
+		DiscoveryID: discoveryID,
+		TargetType:  targetType,
+		TargetID:    targetID,
+	}
+	for _, fb := range m.items {
+		if fb.DiscoveryID != discoveryID || fb.TargetType != targetType || fb.TargetID != targetID {
+			continue
+		}
+		switch fb.Rating {
+		case models.RatingLike:
+			out.Likes++
+		case models.RatingDislike:
+			out.Dislikes++
+		}
+		if fb.UserID == userID {
+			cp := *fb
+			out.Mine = &cp
+		}
+	}
+	return out
 }
 
 // mockDomainPackRepo implements database.DomainPackRepo using an in-memory map.

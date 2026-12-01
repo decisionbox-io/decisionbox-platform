@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/database"
@@ -66,5 +67,191 @@ func TestBuildFeedbackSummaries_UnknownTarget(t *testing.T) {
 	got := buildFeedbackSummaries(feedbackTestDiscoveries(), entries)
 	if len(got) != 1 || got[0].InsightName != "recommendation #missing" {
 		t.Errorf("got %+v, want fallback name %q", got, "recommendation #missing")
+	}
+}
+
+// --- per-reader feedback: several rows per finding fold into one summary ---
+
+// fiveReaders rates one insight five ways.
+func fiveReaders() []database.FeedbackEntry {
+	return []database.FeedbackEntry{
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "sample too small"},
+	}
+}
+
+func TestBuildFeedbackSummaries_OneEntryPerFindingNotPerReader(t *testing.T) {
+	got := buildFeedbackSummaries(feedbackTestDiscoveries(), fiveReaders())
+
+	if len(got) != 1 {
+		t.Fatalf("summaries = %d, want 1 — five readers rated ONE finding: %+v", len(got), got)
+	}
+	if got[0].InsightName != "Insight A" {
+		t.Errorf("name = %q, want \"Insight A\"", got[0].InsightName)
+	}
+	if got[0].Likes != 4 || got[0].Dislikes != 1 {
+		t.Errorf("split = %d like / %d dislike, want 4/1", got[0].Likes, got[0].Dislikes)
+	}
+	if got[0].Rating != "like" {
+		t.Errorf("rating = %q, want like — 4 of 5 found it useful", got[0].Rating)
+	}
+	if got[0].Comment != "sample too small" {
+		t.Errorf("comment = %q, want the dissenting reader's reason", got[0].Comment)
+	}
+}
+
+func TestBuildFeedbackSummaries_AggregateVerdict(t *testing.T) {
+	entry := func(rating string) database.FeedbackEntry {
+		return database.FeedbackEntry{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: rating}
+	}
+	cases := []struct {
+		name            string
+		likes, dislikes int
+		want            string
+	}{
+		// Dislike only when it actually outnumbers like. A tie stays MONITOR:
+		// AVOID suppresses a line of enquiry, which is the lossy direction.
+		{"unanimous dislike", 0, 3, "dislike"},
+		{"mostly dislike", 1, 3, "dislike"},
+		{"even split", 1, 1, "like"},
+		{"even split, larger", 4, 4, "like"},
+		{"mostly like", 8, 1, "like"},
+		{"single dislike", 0, 1, "dislike"},
+		{"single like", 1, 0, "like"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := make([]database.FeedbackEntry, 0, tc.likes+tc.dislikes)
+			for i := 0; i < tc.likes; i++ {
+				entries = append(entries, entry("like"))
+			}
+			for i := 0; i < tc.dislikes; i++ {
+				entries = append(entries, entry("dislike"))
+			}
+			got := buildFeedbackSummaries(feedbackTestDiscoveries(), entries)
+			if len(got) != 1 {
+				t.Fatalf("summaries = %d, want 1", len(got))
+			}
+			if got[0].Rating != tc.want {
+				t.Errorf("rating = %q, want %q (%d like / %d dislike)", got[0].Rating, tc.want, tc.likes, tc.dislikes)
+			}
+			if got[0].Likes != tc.likes || got[0].Dislikes != tc.dislikes {
+				t.Errorf("split = %d/%d, want %d/%d", got[0].Likes, got[0].Dislikes, tc.likes, tc.dislikes)
+			}
+		})
+	}
+}
+
+func TestBuildFeedbackSummaries_DeduplicatesIdenticalReasons(t *testing.T) {
+	entries := []database.FeedbackEntry{
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "wrong metric"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "wrong metric"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "not our segment"},
+	}
+	got := buildFeedbackSummaries(feedbackTestDiscoveries(), entries)
+	if len(got) != 1 {
+		t.Fatalf("summaries = %d, want 1", len(got))
+	}
+	if got[0].Comment != "wrong metric; not our segment" {
+		t.Errorf("comment = %q, want each distinct reason once", got[0].Comment)
+	}
+	if got[0].Dislikes != 3 {
+		t.Errorf("dislikes = %d, want 3 — deduping reasons must not dedupe READERS", got[0].Dislikes)
+	}
+}
+
+func TestBuildFeedbackSummaries_DistinctFindingsStaySeparate(t *testing.T) {
+	entries := []database.FeedbackEntry{
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "recommendation", TargetID: "rec-high", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "recommendation", TargetID: "rec-high", Rating: "dislike"},
+	}
+	got := buildFeedbackSummaries(feedbackTestDiscoveries(), entries)
+	if len(got) != 2 {
+		t.Fatalf("summaries = %d, want 2 (one insight, one recommendation): %+v", len(got), got)
+	}
+	// First-seen order, so the prompt is stable run to run.
+	if got[0].InsightName != "Insight A" || got[1].InsightName != "Fix delivery delays" {
+		t.Errorf("order = %q, %q — want first-seen order", got[0].InsightName, got[1].InsightName)
+	}
+}
+
+// --- the rendered prompt ---
+
+// renderFeedbackFor renders the previous-context block for the given feedback
+// so the two prompt sections can be asserted on as the next run would read
+// them.
+func renderFeedbackFor(t *testing.T, feedback []models.FeedbackSummary) string {
+	t.Helper()
+	o := &Orchestrator{}
+	pctx := models.NewProjectContext("test")
+	pctx.TotalDiscoveries = 5
+	return o.buildPreviousContext(pctx, nil, nil, feedback, nil, nil)
+}
+
+func TestRenderPreviousContext_DisagreedFindingAppearsInExactlyOneSection(t *testing.T) {
+	// One finding, readers split 1–1. It must not be told to the next run as
+	// both "AVOID" and "MONITOR" at once.
+	out := renderFeedbackFor(t, buildFeedbackSummaries(feedbackTestDiscoveries(), []database.FeedbackEntry{
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "not our segment"},
+	}))
+
+	if strings.Count(out, "Insight A") != 1 {
+		t.Errorf("finding named %d times, want exactly 1:\n%s", strings.Count(out, "Insight A"), out)
+	}
+	if strings.Contains(out, "Disliked Insights (AVOID)") {
+		t.Errorf("an even split was rendered as AVOID:\n%s", out)
+	}
+	if !strings.Contains(out, "Liked Insights (MONITOR)") {
+		t.Errorf("an even split should render as MONITOR:\n%s", out)
+	}
+}
+
+func TestRenderPreviousContext_CarriesTheSplit(t *testing.T) {
+	out := renderFeedbackFor(t, buildFeedbackSummaries(feedbackTestDiscoveries(), fiveReaders()))
+
+	if !strings.Contains(out, "marked useful by 4 of 5 readers") {
+		t.Errorf("the prompt does not say how strong the signal is:\n%s", out)
+	}
+	if !strings.Contains(out, "sample too small") {
+		t.Errorf("the dissenting reason was dropped:\n%s", out)
+	}
+}
+
+func TestRenderPreviousContext_SingleReaderReadsPlainly(t *testing.T) {
+	// One reader is the ordinary case on a small team; "1 of 1 readers" would
+	// be noise.
+	out := renderFeedbackFor(t, buildFeedbackSummaries(feedbackTestDiscoveries(), []database.FeedbackEntry{
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "wrong metric"},
+	}))
+
+	if !strings.Contains(out, "marked not useful") {
+		t.Errorf("missing the plain verdict:\n%s", out)
+	}
+	if strings.Contains(out, "of 1 readers") {
+		t.Errorf("a lone rating should not be rendered as a tally:\n%s", out)
+	}
+}
+
+func TestRenderPreviousContext_MajorityDislikeIsAvoid(t *testing.T) {
+	out := renderFeedbackFor(t, buildFeedbackSummaries(feedbackTestDiscoveries(), []database.FeedbackEntry{
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike", Comment: "wrong metric"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike"},
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "dislike"},
+	}))
+
+	if !strings.Contains(out, "Disliked Insights (AVOID)") {
+		t.Errorf("3-of-4 dislike should render as AVOID:\n%s", out)
+	}
+	if !strings.Contains(out, "marked not useful by 3 of 4 readers") {
+		t.Errorf("missing the tally:\n%s", out)
+	}
+	if strings.Contains(out, "Liked Insights (MONITOR)") {
+		t.Errorf("the finding was rendered in both sections:\n%s", out)
 	}
 }

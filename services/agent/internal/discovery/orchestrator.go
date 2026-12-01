@@ -3930,11 +3930,13 @@ func (o *Orchestrator) previousContextFrame(
 	head := sb.String()
 	sb.Reset()
 
-	// User feedback
+	// User feedback. One entry per finding — buildFeedbackSummaries has
+	// already folded each finding's readers together — so a finding appears in
+	// exactly one of the two sections, never in both.
 	disliked := make([]models.FeedbackSummary, 0)
 	liked := make([]models.FeedbackSummary, 0)
 	for _, f := range feedback {
-		if f.Rating == "dislike" {
+		if f.Rating == feedbackRatingDislike {
 			disliked = append(disliked, f)
 		} else {
 			liked = append(liked, f)
@@ -3943,22 +3945,26 @@ func (o *Orchestrator) previousContextFrame(
 
 	if len(disliked) > 0 {
 		sb.WriteString("### User Feedback — Disliked Insights (AVOID)\n")
-		sb.WriteString("The user marked these insights as NOT useful. Avoid similar conclusions or address the feedback.\n\n")
+		sb.WriteString("Readers marked these insights as NOT useful. Avoid similar conclusions or address the feedback.\n\n")
 		for _, f := range disliked {
+			fmt.Fprintf(&sb, "- **%s** — %s", f.InsightName, renderFeedbackTally(f))
 			if f.Comment != "" {
-				fmt.Fprintf(&sb, "- **%s** — user comment: \"%s\"\n", f.InsightName, f.Comment)
-			} else {
-				fmt.Fprintf(&sb, "- **%s** — marked not useful\n", f.InsightName)
+				fmt.Fprintf(&sb, " — reader comments: \"%s\"", f.Comment)
 			}
+			sb.WriteString("\n")
 		}
 		sb.WriteString("\n")
 	}
 
 	if len(liked) > 0 {
 		sb.WriteString("### User Feedback — Liked Insights (MONITOR)\n")
-		sb.WriteString("The user found these valuable. Check if they have changed or evolved.\n\n")
+		sb.WriteString("Readers found these valuable. Check if they have changed or evolved.\n\n")
 		for _, f := range liked {
-			fmt.Fprintf(&sb, "- **%s**\n", f.InsightName)
+			fmt.Fprintf(&sb, "- **%s** — %s", f.InsightName, renderFeedbackTally(f))
+			if f.Comment != "" {
+				fmt.Fprintf(&sb, " — reader comments: \"%s\"", f.Comment)
+			}
+			sb.WriteString("\n")
 		}
 		sb.WriteString("\n")
 	}
@@ -4172,10 +4178,26 @@ func (o *Orchestrator) loadPreviousDiscoveryContext(ctx context.Context) (
 	return insightSummaries, recSummaries, feedbackSummaries
 }
 
-// buildFeedbackSummaries resolves each feedback entry to the name of the
-// insight or recommendation it targets. The dashboard saves an item's id as
-// target_id; older rows used the item's index in the stored list, so both
-// keys are mapped.
+// buildFeedbackSummaries folds the feedback rows of recent discoveries into
+// ONE summary per rated finding, resolved to that finding's name.
+//
+// Feedback is stored per reader, so a finding can have as many rows as there
+// are readers. Emitting one summary per row — which is what this did while a
+// finding had a single shared rating — would repeat a finding in the prompt
+// once per reader, list a finding its readers disagree about under BOTH
+// "disliked (AVOID)" and "liked (MONITOR)" at the same time, and grow the
+// prompt with the size of the team. Grouping restores the one-entry-per-finding
+// shape the prompt was written for.
+//
+// The aggregate verdict is "dislike" only when dislikes OUTNUMBER likes. A tie
+// reads as "like"/MONITOR on purpose: AVOID tells the next run to suppress a
+// line of enquiry, which is the lossy direction, and an even split is not a
+// mandate to drop anything. The counts travel with it so the prompt can say
+// how strong the signal is.
+//
+// Name resolution is unchanged: the dashboard saves an item's id as target_id;
+// older rows used the item's index in the stored list, so both keys are
+// mapped.
 func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []database.FeedbackEntry) []models.FeedbackSummary {
 	nameByKey := make(map[string]string)
 	for _, disc := range discoveries {
@@ -4193,20 +4215,92 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 		}
 	}
 
-	summaries := make([]models.FeedbackSummary, 0, len(entries))
+	// Group by the finding, preserving first-seen order so the prompt is
+	// stable across runs that read the same rows back in a different order.
+	type agg struct {
+		name     string
+		likes    int
+		dislikes int
+		comments []string
+		seen     map[string]bool
+	}
+	order := make([]string, 0, len(entries))
+	byTarget := make(map[string]*agg, len(entries))
+
 	for _, fb := range entries {
-		name := nameByKey[fb.DiscoveryID+":"+fb.TargetType+":"+fb.TargetID]
-		if name == "" {
-			name = fb.TargetType + " #" + fb.TargetID
+		key := fb.DiscoveryID + ":" + fb.TargetType + ":" + fb.TargetID
+		a := byTarget[key]
+		if a == nil {
+			name := nameByKey[key]
+			if name == "" {
+				name = fb.TargetType + " #" + fb.TargetID
+			}
+			a = &agg{name: name, seen: map[string]bool{}}
+			byTarget[key] = a
+			order = append(order, key)
+		}
+		if fb.Rating == feedbackRatingDislike {
+			a.dislikes++
+		} else {
+			a.likes++
+		}
+		// Every reader's comment is carried, whichever way they voted — a
+		// reservation attached to a "useful" is still the most actionable
+		// thing in the row. Two readers can write the same reason, so each
+		// reason is carried once.
+		if fb.Comment != "" && !a.seen[fb.Comment] {
+			a.seen[fb.Comment] = true
+			a.comments = append(a.comments, fb.Comment)
+		}
+	}
+
+	summaries := make([]models.FeedbackSummary, 0, len(order))
+	for _, key := range order {
+		a := byTarget[key]
+		rating := feedbackRatingLike
+		if a.dislikes > a.likes {
+			rating = feedbackRatingDislike
 		}
 		summaries = append(summaries, models.FeedbackSummary{
-			InsightName: name,
-			Rating:      fb.Rating,
-			Comment:     fb.Comment,
+			InsightName: a.name,
+			Rating:      rating,
+			Comment:     strings.Join(a.comments, "; "),
+			Likes:       a.likes,
+			Dislikes:    a.dislikes,
 		})
 	}
 	return summaries
 }
+
+// renderFeedbackTally says how strong a finding's feedback signal is, in words
+// rather than as a bare verdict.
+//
+// A single reader's thumb and a unanimous nine read very differently, and so
+// do "3 of 4 found this not useful" and "1 of 9". Before feedback was per
+// reader there was only ever one rating, so the prompt could only ever say
+// "marked not useful" — and that line now has to carry the split or the next
+// run treats a lone objection as a mandate.
+func renderFeedbackTally(f models.FeedbackSummary) string {
+	total := f.Likes + f.Dislikes
+	if f.Rating == feedbackRatingDislike {
+		if total <= 1 {
+			return "marked not useful"
+		}
+		return fmt.Sprintf("marked not useful by %d of %d readers", f.Dislikes, total)
+	}
+	if total <= 1 {
+		return "marked useful"
+	}
+	return fmt.Sprintf("marked useful by %d of %d readers", f.Likes, total)
+}
+
+// The two ratings a reader can give a finding, as the API stores them.
+// Duplicated as constants here rather than spelled inline: the agent reads the
+// feedback collection directly and must not drift from the writer.
+const (
+	feedbackRatingLike    = "like"
+	feedbackRatingDislike = "dislike"
+)
 
 // discoverSchemas loads the schemas map from the project's schema cache
 // and returns it as-is. The cache is the single source of truth — there
