@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   The message that blocked the save was also wrong about what to do. It is the reserved card's **provider** that is missing, not a default among several, and there is no control that marks an entry as the default — it is a slot, not a pointer. It now says *"Choose a provider for the default connection"*, naming the card on screen. The original wording remains for the case it describes, where no reserved slot is present at all.
 
+
+- **The connections and the per-layer models now save separately ([#581](https://github.com/decisionbox-io/decisionbox-platform/issues/581)).** **Settings → LLM Providers** and **Settings → Models** are two tabs with a save button each, and the Providers one could not write its own tab: both buttons wrote the whole configuration, so a connection was unsaveable until a model had been chosen somewhere else. What that cost was the credential. It is typed on the Providers tab, it had nowhere to go, and every route off the page — a reload, another tab, a stray click — discarded it. That is the shape #581 ends on, and removing the dead end it reports only narrowed it.
+
+  The Providers tab now has **Save connections**, gated on the connections alone: pick a provider, enter the key, save, and the key is in the secret store. The Models tab keeps **Save LLM configuration** and keeps writing both halves in one request, which is what stops a layer row ever naming an entry the server has not got — the ordering the API enforces with `layer_models[x]: no provider entry with id "y"`.
+
+  No API change was needed: `PUT /api/v1/projects/{id}` already applied `llm_providers` and `layer_models` independently, leaving a field it was not given exactly as stored. What makes the half-written state safe is also already there — `llm_config_version` is stamped back to `0` while a project has no layer rows, so a project with connections and no models reads as **unconfigured**, stays behind the settings gate, and cannot start a run.
+
+  One case needs the two halves together anyway: a project configured before per-layer models opens with its entries *and* its model seeded from `project.llm`, and the API re-seeds only while both halves are empty. Saving the connections alone would therefore stand that seed down and leave the next load asking for a model the user never chose. So **Save connections** carries the layer rows along whenever the form already holds a complete set, which on a seeded project it always does — the one-pass migration is unchanged.
+
 ## [0.43.0] - 2026-11-30
 
 ### Added

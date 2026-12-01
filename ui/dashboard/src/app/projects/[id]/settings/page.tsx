@@ -476,18 +476,34 @@ export default function ProjectSettingsPage() {
                 savedEntries={llmConfig.savedEntries}
                 onModelsDiscovered={llmConfig.reportDiscoveredModels}
               />
-              {llmConfig.validationError && (
+              {/*
+                * This tab's own half, and only that. These are two tabs with
+                * two save buttons, not a wizard, so a button that cannot
+                * write the tab it sits on is a broken affordance — and what
+                * it cost was the credential: a key typed here had nowhere
+                * to go until a model was chosen on another tab, so leaving
+                * the page lost it. The connections write on their own; the
+                * project stays unconfigured until a model joins them, which
+                * the server decides, not this button.
+                */}
+              {llmConfig.providerError && (
                 <Alert color="yellow" icon={<IconAlertCircle size={16} />} mt="sm">
-                  {llmConfig.validationError}
+                  {llmConfig.providerError}
+                </Alert>
+              )}
+              {!llmConfig.providerError && llmConfig.modelError && (
+                <Alert color="blue" icon={<IconAlertCircle size={16} />} mt="sm">
+                  {llmConfig.modelError} You can save these connections now and
+                  choose models under <b>Models</b>.
                 </Alert>
               )}
               <Group justify="flex-end" mt="sm">
                 <Button
-                  onClick={() => { void llmConfig.save().then((ok) => { if (ok) refreshProject(); }); }}
+                  onClick={() => { void llmConfig.saveProviders().then((ok) => { if (ok) refreshProject(); }); }}
                   loading={llmConfig.saving}
-                  disabled={!!llmConfig.validationError}
+                  disabled={!!llmConfig.providerError}
                 >
-                  Save LLM configuration
+                  Save connections
                 </Button>
               </Group>
               </>}

@@ -84,7 +84,22 @@ export interface UseLLMConfig {
   reportDiscoveredModels: (connectionKey: string, models: LiveModel[]) => void;
   /** Layer keys per entry id, for the in-use removal guard. */
   layersByProviderId: Record<string, string[]>;
-  /** A user-facing reason the configuration cannot be saved yet, or null. */
+  /**
+   * A user-facing reason the CONNECTIONS cannot be saved yet, or null.
+   *
+   * Only ever about the entries themselves, because the Providers tab can
+   * write them on their own: the API takes `llm_providers` and
+   * `layer_models` independently, and a project with entries but no rows
+   * keeps `llm_config_version` at 0 — it is still unconfigured, still
+   * gated, and no run can start on it.
+   */
+  providerError: string | null;
+  /** A user-facing reason the per-layer MODELS cannot be saved yet. */
+  modelError: string | null;
+  /**
+   * Both of the above, for a caller that saves the whole configuration in
+   * one step — the creation wizard, where it genuinely is one step.
+   */
   validationError: string | null;
   /**
    * Persists the configuration. Resolves TRUE when it was written and FALSE
@@ -97,6 +112,23 @@ export interface UseLLMConfig {
    * moved the user past a step whose values were never stored.
    */
   save: () => Promise<boolean>;
+  /**
+   * Persists the CONNECTIONS and the credentials typed beside them, without
+   * waiting for a model to be chosen.
+   *
+   * The two halves are two tabs, each with its own save button, so a button
+   * that cannot write its own tab's contents is a broken affordance — and
+   * the cost of that was the credential. A key typed on the Providers tab
+   * had nowhere to go until a model was picked on another tab, so leaving
+   * the page lost it, which is the complaint #581 ends on.
+   *
+   * It carries the layer rows along when the form holds a COMPLETE set,
+   * which is the legacy-migration case: those rows are seeded from
+   * project.llm and the user never typed them, and the API re-seeds only
+   * while both halves are empty — so writing the entries alone would strand
+   * the pre-filled model and make them pick one they never chose.
+   */
+  saveProviders: () => Promise<boolean>;
   entries: LLMProviderEntry[];
 }
 
@@ -233,7 +265,22 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     return out;
   }, [layerModels]);
 
-  const validationError = useMemo(() => {
+  /**
+   * Why the CONNECTIONS cannot be written yet — nothing about models.
+   *
+   * Split from the model half because the two are two tabs with two save
+   * buttons, and the API takes the two fields independently: a PUT carrying
+   * only `llm_providers` leaves the stored rows alone, and leaves
+   * `llm_config_version` at 0 while there are none, so the project stays
+   * unconfigured and stays gated. Nothing about a half-written
+   * configuration can start a run, which is what makes writing one half
+   * safe.
+   *
+   * What that buys is the credential. It is typed on the Providers tab and
+   * had nowhere to go until a model was chosen on another one, so every
+   * route off the page lost it — the complaint #581 ends on.
+   */
+  const providerError = useMemo(() => {
     const ids = entries.map((e) => e.id);
     if (!ids.includes(DEFAULT_LLM_PROVIDER_ID)) {
       // Which of the two things is missing, because they need different
@@ -259,22 +306,56 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     if (unnamed) return 'Give every connection a name — it needs at least one letter or digit.';
     const noProvider = entryForms.find((f) => !f.provider);
     if (noProvider) return `Choose a provider for "${noProvider.label.trim() || noProvider.id}".`;
+    return null;
+  }, [entries, entryForms]);
 
+  /**
+   * Why the per-layer MODELS cannot be written yet.
+   *
+   * Nothing here checks that an entry is STORED, deliberately: the save
+   * that writes the rows writes the entries alongside them, so a row can
+   * never reach the server naming an entry the server has not got. That is
+   * why only the providers half gained a save of its own and the models
+   * half did not — writing rows alone would have to answer for the
+   * ordering the API enforces (`layer_models[x]: no provider entry with id
+   * "y"`), and there is nothing to gain by it.
+   */
+  const modelError = useMemo(() => {
     const defaultRow = layerModels[DEFAULT_LAYER];
     if (!defaultRow) return 'Pick a default model — it is what every layer without its own uses.';
     for (const [layer, row] of Object.entries(layerModels)) {
       const id = row.provider_id || DEFAULT_LLM_PROVIDER_ID;
-      if (!ids.includes(id)) return `"${layer}" names provider "${id}", which this project does not have.`;
+      if (!entries.some((e) => e.id === id)) {
+        return `"${layer}" names provider "${id}", which this project does not have.`;
+      }
       const entry = entries.find((e) => e.id === id);
       const endpoint = (row.config?.['endpoint_id'] || entry?.config?.['endpoint_id'] || '').trim();
       // An endpoint serves its own model, so it may legitimately carry none.
       if (!row.model && !endpoint) return `Pick a model for "${layer === DEFAULT_LAYER ? 'the default' : layer}".`;
     }
     return null;
-  }, [entries, entryForms, layerModels]);
+  }, [entries, layerModels]);
 
-  const save = useCallback(async (): Promise<boolean> => {
-    if (!projectId || validationError) return false;
+  const validationError = providerError ?? modelError;
+
+  /**
+   * writeConfig is the one save path; `includeModels` says whether the
+   * per-layer rows go out with the entries.
+   *
+   * The API takes `llm_providers` and `layer_models` independently — a PUT
+   * naming one leaves the other exactly as stored — so the halves really
+   * can be written separately. What makes the half-written state safe is
+   * the server, not this: `llm_config_version` is stamped back to 0 while
+   * there are no rows, so a project with connections and no models is
+   * still unconfigured, still gated, and still cannot start a run.
+   *
+   * The rows are never written WITHOUT the entries, which is the ordering
+   * the API enforces (`layer_models[x]: no provider entry with id "y"`).
+   * Keeping that direction in the one place it is decided is cheaper than
+   * teaching the Models tab to detect it.
+   */
+  const writeConfig = useCallback(async (includeModels: boolean): Promise<boolean> => {
+    if (!projectId) return false;
     setSaving(true);
     try {
       // The CONFIGURATION is written first, and only then the credentials.
@@ -292,10 +373,9 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // the window this opens is one request long and fails closed — the new
       // endpoint with the old key is an authentication error, not a
       // disclosure.
-      const saved = await api.updateProject(projectId, {
-        llm_providers: entries,
-        layer_models: layerModels,
-      });
+      const saved = await api.updateProject(projectId, includeModels
+        ? { llm_providers: entries, layer_models: layerModels }
+        : { llm_providers: entries });
       await Promise.all(
         pendingCredentialWrites(entryForms).map(({ key, value }) => api.setSecret(projectId, key, value)),
       );
@@ -304,7 +384,10 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setSavedEntries(entries);
       setSavedGeneration((n) => n + 1);
       setSeeded(false);
-      setConfigured(true);
+      // Only the rows make a project configured, and only ever upwards: a
+      // project that was already configured is not un-configured by a save
+      // that left its rows alone.
+      if (includeModels) setConfigured(true);
       // Best-effort, and deliberately NOT part of whether the save
       // succeeded: listing secrets needs admin, while editing the
       // configuration does not. A member's valid save would otherwise be
@@ -315,7 +398,11 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       } catch {
         /* the "credentials saved" badge stays as it was */
       }
-      notifications.show({ title: 'Saved', message: 'LLM configuration updated', color: 'green' });
+      notifications.show({
+        title: 'Saved',
+        message: includeModels ? 'LLM configuration updated' : 'LLM connections updated',
+        color: 'green',
+      });
       onSaved?.(saved);
       return true;
     } catch (e: unknown) {
@@ -324,13 +411,37 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     } finally {
       setSaving(false);
     }
-  }, [projectId, entries, entryForms, layerModels, validationError, onSaved]);
+  }, [projectId, entries, entryForms, layerModels, onSaved]);
+
+  const save = useCallback(async (): Promise<boolean> => {
+    if (validationError) return false;
+    return writeConfig(true);
+  }, [validationError, writeConfig]);
+
+  /**
+   * The connections on their own, so a credential has somewhere to go the
+   * moment it has been typed.
+   *
+   * It carries the rows when the form holds a COMPLETE set, because of the
+   * legacy migration: those rows are seeded from project.llm, the user
+   * never typed them, and the API re-seeds only while BOTH halves are
+   * empty. Writing the entries alone would therefore stand the seed down
+   * and leave the next load with no model — measured on a real legacy
+   * project, the pre-filled `anthropic.claude-haiku-4-5…` simply stopped
+   * being offered. Sending rows that are already valid costs nothing and
+   * keeps that one-pass review intact.
+   */
+  const saveProviders = useCallback(async (): Promise<boolean> => {
+    if (providerError) return false;
+    return writeConfig(modelError === null);
+  }, [providerError, modelError, writeConfig]);
 
   return {
     loading, error, saving, seeded, configured, providers,
     entryForms, setEntryForms: editEntries, layerModels, setLayerModels,
     secrets, savedIds, savedEntries, savedGeneration,
     discoveredModels, reportDiscoveredModels,
-    layersByProviderId, validationError, save, entries,
+    layersByProviderId, providerError, modelError, validationError,
+    save, saveProviders, entries,
   };
 }

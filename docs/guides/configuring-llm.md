@@ -434,6 +434,11 @@ Every project has the reserved `default` connection, and it is a slot rather tha
 To change what every layer inherits, point that card at another provider.
 Connections you add beside it are named by you, and each can be removed while no layer uses it.
 
+Each tab saves its own half.
+**Save connections** on the Providers tab writes the connections and their credentials on their own, so a key is stored as soon as it is entered rather than waiting on a model choice.
+**Save LLM configuration** on the Models tab writes both halves together, which is what keeps a layer row from naming a connection the project has not stored yet.
+A project with connections but no models is **not** configured: it stays behind the settings gate and cannot start a run until the default layer has a model.
+
 ### The layers
 
 `GET /api/v1/llm/layers` is the authoritative list; the dashboard reads it rather than holding a copy. There are seventeen, grouped by whether the model choice changes what people see.

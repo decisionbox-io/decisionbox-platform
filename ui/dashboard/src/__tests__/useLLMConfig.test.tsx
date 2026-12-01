@@ -416,3 +416,136 @@ describe('useLLMConfig — a project with no provider entries', () => {
     expect(api.setSecret).toHaveBeenCalledWith('p1', 'llm-credentials', 'sk-typed');
   });
 });
+
+// The two halves are two tabs with two save buttons, and the Providers tab's
+// button could not write its own tab: a credential typed there had nowhere
+// to go until a model was chosen elsewhere, so every route off the page lost
+// it. That is the complaint #581 ends on.
+//
+// The API already took the two fields independently — a PUT naming only
+// `llm_providers` leaves the stored rows alone, and leaves
+// `llm_config_version` at 0 while there are none, so the half-written
+// project is still unconfigured and still gated.
+describe('useLLMConfig.saveProviders', () => {
+  const UNCONFIGURED = { seeded: true, configured: false, providers: [], layer_models: {} };
+
+  async function withProviderOnly() {
+    (api.getProjectLLMConfig as jest.Mock).mockResolvedValue(UNCONFIGURED);
+    const hook = renderHook(() => useLLMConfig('p1'));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, provider: 'bedrock', apiKey: 'sk-typed' })),
+      );
+    });
+    return hook;
+  }
+
+  it('writes the connections and the credential with no model chosen', async () => {
+    const hook = await withProviderOnly();
+    // The model half is what is missing, and it does not block this save.
+    expect(hook.result.current.providerError).toBeNull();
+    expect(hook.result.current.modelError).toMatch(/Pick a default model/i);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveProviders(); });
+
+    expect(ok).toBe(true);
+    // layer_models is ABSENT, not empty: an empty object would clear the
+    // stored rows, while an absent field leaves them exactly as they are.
+    expect(api.updateProject).toHaveBeenCalledWith('p1', {
+      llm_providers: [{ id: 'default', label: undefined, provider: 'bedrock', config: {} }],
+    });
+    expect(api.setSecret).toHaveBeenCalledWith('p1', 'llm-credentials', 'sk-typed');
+  });
+
+  // Only the rows make a project configured. Reporting otherwise would take
+  // the settings gate off a project that still cannot run.
+  it('leaves the project unconfigured until a model joins the connections', async () => {
+    const hook = await withProviderOnly();
+    await act(async () => { await hook.result.current.saveProviders(); });
+    expect(hook.result.current.configured).toBe(false);
+  });
+
+  it('clears the typed credential from the form, and marks the entries saved', async () => {
+    const hook = await withProviderOnly();
+    await act(async () => { await hook.result.current.saveProviders(); });
+    expect(hook.result.current.entryForms.map((f) => f.apiKey)).toEqual(['']);
+    expect(hook.result.current.entryForms.every((f) => !f.isNew)).toBe(true);
+    expect(hook.result.current.savedIds).toEqual(['default']);
+  });
+
+  it('refuses when the connections themselves are not valid yet', async () => {
+    (api.getProjectLLMConfig as jest.Mock).mockResolvedValue(UNCONFIGURED);
+    const hook = renderHook(() => useLLMConfig('p1'));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    // The reserved slot with no provider chosen — nothing to write.
+    expect(hook.result.current.providerError).toMatch(/Choose a provider for the default connection/i);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveProviders(); });
+
+    expect(ok).toBe(false);
+    expect(api.updateProject).not.toHaveBeenCalled();
+  });
+
+  // The legacy migration. A project configured before per-layer models opens
+  // with its entries AND its model seeded from project.llm, and the API
+  // re-seeds only while BOTH halves are empty — so writing the entries alone
+  // would stand the seed down and leave the next load with no model to show,
+  // making the user pick one they never chose.
+  it('carries the seeded rows along rather than stranding the pre-filled model', async () => {
+    (api.getProjectLLMConfig as jest.Mock).mockResolvedValue({
+      seeded: true,
+      configured: false,
+      providers: [{ id: 'default', provider: 'bedrock', config: { region: 'us-east-1' } }],
+      layer_models: { default: { provider_id: 'default', model: 'claude-haiku-4-5' } },
+    });
+    const hook = renderHook(() => useLLMConfig('p1'));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    expect(hook.result.current.modelError).toBeNull();
+
+    await act(async () => { await hook.result.current.saveProviders(); });
+
+    expect(api.updateProject).toHaveBeenCalledWith('p1', {
+      llm_providers: [{ id: 'default', label: undefined, provider: 'bedrock', config: { region: 'us-east-1' } }],
+      layer_models: { default: { provider_id: 'default', model: 'claude-haiku-4-5' } },
+    });
+    // And that IS the whole configuration, so the project is configured.
+    expect(hook.result.current.configured).toBe(true);
+  });
+});
+
+// The Models tab still writes both halves in one PUT, which is what keeps a
+// row from ever naming an entry the server has not got — the ordering the
+// API enforces with `layer_models[x]: no provider entry with id "y"`.
+describe('useLLMConfig.save — still both halves', () => {
+  it('sends the entries alongside the rows', async () => {
+    const hook = renderHook(() => useLLMConfig('p1'));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    await act(async () => { await hook.result.current.save(); });
+    const body = (api.updateProject as jest.Mock).mock.calls.at(-1)![1];
+    expect(Object.keys(body).sort()).toEqual(['layer_models', 'llm_providers']);
+  });
+
+  it('is still blocked by either half', async () => {
+    (api.getProjectLLMConfig as jest.Mock).mockResolvedValue(
+      { seeded: true, configured: false, providers: [], layer_models: {} },
+    );
+    const hook = renderHook(() => useLLMConfig('p1'));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, provider: 'bedrock' })),
+      );
+    });
+    // Providers are fine; the model is not — and the combined save respects it.
+    expect(hook.result.current.providerError).toBeNull();
+    expect(hook.result.current.validationError).toBe(hook.result.current.modelError);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+    expect(ok).toBe(false);
+    expect(api.updateProject).not.toHaveBeenCalled();
+  });
+});

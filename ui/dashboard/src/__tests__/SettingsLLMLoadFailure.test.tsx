@@ -47,8 +47,9 @@ const llmConfig = {
   layerModels: {}, setLayerModels: jest.fn(), secrets: [], savedIds: [],
   savedEntries: [], savedGeneration: 0, discoveredModels: {},
   reportDiscoveredModels: jest.fn(),
-  layersByProviderId: {}, validationError: null,
-  save: jest.fn(), entries: [],
+  layersByProviderId: {}, providerError: null as string | null,
+  modelError: null as string | null, validationError: null,
+  save: jest.fn(), saveProviders: jest.fn(), entries: [],
 };
 jest.mock('@/components/projects/useLLMConfig', () => ({
   useLLMConfig: () => llmConfig,
@@ -102,7 +103,9 @@ describe('settings — the LLM configuration could not be loaded', () => {
     expect(screen.getAllByText(/network error/).length).toBeGreaterThan(0);
     // And offers no way to type a replacement over the stored one.
     expect(screen.queryByText('LLMProvidersPanelMarker')).not.toBeInTheDocument();
+    // Neither tab's save — the two halves have one button each now.
     expect(screen.queryByRole('button', { name: 'Save LLM configuration' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save connections' })).not.toBeInTheDocument();
   });
 
   it('withholds the editors while it is still loading', async () => {
