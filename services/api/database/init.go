@@ -17,6 +17,7 @@ import (
 // The API creates them on startup (idempotent — safe to run every time).
 //
 // Collection names must match between API and Agent:
+//
 //   projects             — project config (API writes, Agent reads)
 //   discoveries          — discovery results (Agent writes, API reads)
 //   project_context      — learning context (Agent reads/writes)
@@ -240,22 +241,9 @@ var schema = []struct {
 		//
 		// The plain discovery_id index stays: it serves both the per-run
 		// aggregation and the cascade that deletes a project's feedback.
-		Name: "feedback",
-		Indexes: []mongo.IndexModel{
-			{Keys: bson.D{{Key: "discovery_id", Value: 1}}},
-			{
-				Keys: bson.D{
-					{Key: "discovery_id", Value: 1},
-					{Key: "target_type", Value: 1},
-					{Key: "target_id", Value: 1},
-					{Key: "user_id", Value: 1},
-				},
-				Options: options.Index().SetUnique(true).SetName("uq_feedback_target_user"),
-			},
-		},
-		DropIndexKeys: []bson.D{
-			{{Key: "discovery_id", Value: 1}, {Key: "target_type", Value: 1}, {Key: "target_id", Value: 1}},
-		},
+		Name:          "feedback",
+		Indexes:       feedbackIndexes(),
+		DropIndexKeys: []bson.D{legacyFeedbackTargetKey},
 	},
 	{
 		Name: "insights",
@@ -505,6 +493,40 @@ var schema = []struct {
 			},
 		},
 	},
+}
+
+// feedbackIndexes is the feedback collection's index set, named so the
+// migration test can assert against the real thing rather than a copy of it
+// that can drift.
+func feedbackIndexes() []mongo.IndexModel {
+	return []mongo.IndexModel{
+		// Serves both the per-run aggregation and the cascade that removes a
+		// project's feedback.
+		{Keys: bson.D{{Key: "discovery_id", Value: 1}}},
+		// One row per (run, target, READER). This is what makes a second
+		// reader's rating its own row instead of an overwrite of the first's,
+		// and what makes the per-reader upsert race-safe.
+		{
+			Keys: bson.D{
+				{Key: "discovery_id", Value: 1},
+				{Key: "target_type", Value: 1},
+				{Key: "target_id", Value: 1},
+				{Key: "user_id", Value: 1},
+			},
+			Options: options.Index().SetUnique(true).SetName("uq_feedback_target_user"),
+		},
+	}
+}
+
+// legacyFeedbackTargetKey is the key of the unique index that enforced ONE
+// rating per finding for the whole project. It omits the author, so left in
+// place it rejects the second reader with a duplicate-key error even once the
+// four-field index exists — the new key would be unreachable on every
+// deployment that already has data. Dropped by InitDatabase.
+var legacyFeedbackTargetKey = bson.D{
+	{Key: "discovery_id", Value: 1},
+	{Key: "target_type", Value: 1},
+	{Key: "target_id", Value: 1},
 }
 
 // InitDatabase creates all collections and indexes on startup, and runs the

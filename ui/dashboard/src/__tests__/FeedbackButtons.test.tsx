@@ -1,0 +1,172 @@
+/**
+ * @jest-environment jsdom
+ */
+import '@testing-library/jest-dom';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MantineProvider } from '@mantine/core';
+import FeedbackButtons from '@/components/common/FeedbackButtons';
+import { api, TargetFeedback } from '@/lib/api';
+
+jest.mock('@/lib/api', () => ({
+  api: {
+    submitFeedback: jest.fn(),
+    withdrawFeedback: jest.fn(),
+  },
+}));
+
+const mockedApi = api as jest.Mocked<typeof api>;
+
+function target(over: Partial<TargetFeedback> = {}): TargetFeedback {
+  return {
+    discovery_id: 'd1',
+    target_type: 'insight',
+    target_id: 'i1',
+    mine: null,
+    likes: 0,
+    dislikes: 0,
+    ...over,
+  };
+}
+
+function mine(rating: 'like' | 'dislike', comment = '') {
+  return { id: 'fb-1', project_id: 'p1', discovery_id: 'd1', user_id: 'alice', target_type: 'insight' as const, target_id: 'i1', rating, comment, created_at: '2026-12-01T00:00:00Z' };
+}
+
+function mount(feedback: TargetFeedback | null, onUpdate?: (fb: TargetFeedback | null) => void) {
+  return render(
+    <MantineProvider>
+      <FeedbackButtons
+        projectId="p1"
+        discoveryId="d1"
+        targetType="insight"
+        targetId="i1"
+        feedback={feedback}
+        onUpdate={onUpdate}
+      />
+    </MantineProvider>
+  );
+}
+
+// "Useful" and "Not useful" both contain "useful", so anchor the match.
+const upThumb = () => screen.getByRole('button', { name: /^Useful/ });
+
+beforeEach(() => jest.clearAllMocks());
+
+describe('FeedbackButtons', () => {
+  it('fills NEITHER thumb when only other readers have rated the finding', () => {
+    // The bug #606 is about, from the UI side: eight colleagues liking a
+    // finding is not the same fact as you liking it, and the old component
+    // could not tell the difference because the API reported one shared
+    // rating per finding.
+    mount(target({ mine: null, likes: 8, dislikes: 1 }));
+
+    expect(screen.getByRole('button', { name: 'Useful (8)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Not useful (1)' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /You marked this/ })).not.toBeInTheDocument();
+  });
+
+  it('shows the totals alongside the thumbs', () => {
+    mount(target({ mine: null, likes: 8, dislikes: 1 }));
+    expect(screen.getByLabelText('8 found this useful')).toHaveTextContent('8');
+    expect(screen.getByLabelText('1 found this not useful')).toHaveTextContent('1');
+  });
+
+  it('hides a count that is zero', () => {
+    mount(target({ mine: mine('like'), likes: 1, dislikes: 0 }));
+    expect(screen.queryByLabelText(/found this not useful/)).not.toBeInTheDocument();
+  });
+
+  it('says the rating is YOURS when it is', () => {
+    mount(target({ mine: mine('like'), likes: 3, dislikes: 0 }));
+    expect(screen.getByRole('button', { name: 'You marked this useful — click to undo' })).toBeInTheDocument();
+  });
+
+  it('withdraws your own rating when you click the thumb you chose', async () => {
+    const user = userEvent.setup();
+    const onUpdate = jest.fn();
+    // Three readers liked it; one of them is you. After withdrawing, two.
+    mockedApi.withdrawFeedback.mockResolvedValue(target({ mine: null, likes: 2, dislikes: 0 }));
+    mount(target({ mine: mine('like'), likes: 3, dislikes: 0 }), onUpdate);
+
+    await user.click(screen.getByRole('button', { name: /You marked this useful/ }));
+
+    await waitFor(() => expect(mockedApi.withdrawFeedback).toHaveBeenCalledWith('d1', {
+      target_type: 'insight',
+      target_id: 'i1',
+    }));
+    expect(mockedApi.submitFeedback).not.toHaveBeenCalled();
+    // The totals re-render from the response — no refetch.
+    await waitFor(() => expect(screen.getByLabelText('2 found this useful')).toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Useful (2)' })).toBeInTheDocument();
+    expect(onUpdate).toHaveBeenCalledWith(expect.objectContaining({ mine: null, likes: 2 }));
+  });
+
+  it('replaces your rating, rather than withdrawing it, when you click the other thumb', async () => {
+    const user = userEvent.setup();
+    mockedApi.submitFeedback.mockResolvedValue(target({ mine: mine('dislike'), likes: 0, dislikes: 1 }));
+    mount(target({ mine: mine('like'), likes: 1, dislikes: 0 }));
+
+    // Dislike asks for a reason first.
+    await user.click(screen.getByRole('button', { name: /Not useful/ }));
+    await user.type(screen.getByPlaceholderText(/What was wrong/), 'wrong metric');
+    await user.click(screen.getByText('Submit'));
+
+    await waitFor(() => expect(mockedApi.submitFeedback).toHaveBeenCalledWith('d1', {
+      project_id: 'p1',
+      target_type: 'insight',
+      target_id: 'i1',
+      rating: 'dislike',
+      comment: 'wrong metric',
+    }));
+    expect(mockedApi.withdrawFeedback).not.toHaveBeenCalled();
+  });
+
+  it('submits a like without asking for a comment', async () => {
+    const user = userEvent.setup();
+    mockedApi.submitFeedback.mockResolvedValue(target({ mine: mine('like'), likes: 1, dislikes: 0 }));
+    mount(target());
+
+    await user.click(upThumb());
+
+    await waitFor(() => expect(mockedApi.submitFeedback).toHaveBeenCalledWith('d1', {
+      project_id: 'p1',
+      target_type: 'insight',
+      target_id: 'i1',
+      rating: 'like',
+      comment: undefined,
+    }));
+    expect(screen.queryByPlaceholderText(/What was wrong/)).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: /You marked this useful/ })).toBeInTheDocument());
+  });
+
+  it('renders the thumbs once feedback arrives after the first paint', async () => {
+    // List pages fetch feedback after rendering the rows, so the prop lands
+    // late. The thumbs have to follow it.
+    const { rerender } = mount(null);
+    expect(screen.queryByRole('button', { name: /You marked this/ })).not.toBeInTheDocument();
+
+    rerender(
+      <MantineProvider>
+        <FeedbackButtons projectId="p1" discoveryId="d1" targetType="insight" targetId="i1"
+          feedback={target({ mine: mine('like'), likes: 4, dislikes: 0 })} />
+      </MantineProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /You marked this useful/ })).toBeInTheDocument());
+    expect(screen.getByLabelText('4 found this useful')).toBeInTheDocument();
+  });
+
+  it('keeps the UI unchanged when the write fails', async () => {
+    const user = userEvent.setup();
+    mockedApi.submitFeedback.mockRejectedValue(new Error('offline'));
+    mount(target({ mine: null, likes: 2, dislikes: 0 }));
+
+    await user.click(upThumb());
+
+    await waitFor(() => expect(mockedApi.submitFeedback).toHaveBeenCalled());
+    // No optimistic fill: the rating did not land, so it is not shown as ours.
+    expect(screen.queryByRole('button', { name: /You marked this/ })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('2 found this useful')).toBeInTheDocument();
+  });
+});

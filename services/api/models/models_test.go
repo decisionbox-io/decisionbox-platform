@@ -534,6 +534,7 @@ func TestFeedback_JSONRoundTrip(t *testing.T) {
 		ID:          "fb-1",
 		ProjectID:   "proj-1",
 		DiscoveryID: "disc-1",
+		UserID:      "alice",
 		TargetType:  "insight",
 		TargetID:    "ins-1",
 		Rating:      "like",
@@ -571,6 +572,93 @@ func TestFeedback_JSONRoundTrip(t *testing.T) {
 	}
 	if decoded.Comment != "Very useful insight" {
 		t.Errorf("Comment = %q", decoded.Comment)
+	}
+	if decoded.UserID != "alice" {
+		t.Errorf("UserID = %q — a rating that loses its author is the bug", decoded.UserID)
+	}
+}
+
+func TestTargetFeedback_MineIsAnExplicitNullWhenTheCallerHasNotRated(t *testing.T) {
+	// A client has to tell "no rating of mine" from "a field I do not know
+	// about": the difference decides whether a thumb renders filled. omitempty
+	// on Mine would erase it.
+	data, err := json.Marshal(TargetFeedback{
+		DiscoveryID: "disc-1", TargetType: "insight", TargetID: "i-1",
+		Likes: 8, Dislikes: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	mine, present := raw["mine"]
+	if !present {
+		t.Fatalf("mine was omitted; body = %s", data)
+	}
+	if mine != nil {
+		t.Errorf("mine = %v, want null", mine)
+	}
+	// The totals are everyone's, so they are present even at zero.
+	for _, field := range []string{"likes", "dislikes"} {
+		if _, ok := raw[field]; !ok {
+			t.Errorf("%s was omitted; body = %s", field, data)
+		}
+	}
+}
+
+func TestTargetFeedback_CarriesTheCallersOwnRating(t *testing.T) {
+	data, err := json.Marshal(TargetFeedback{
+		DiscoveryID: "disc-1", TargetType: "insight", TargetID: "i-1",
+		Mine:  &Feedback{ID: "fb-1", UserID: "alice", Rating: RatingLike, Comment: "useful"},
+		Likes: 8, Dislikes: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var decoded TargetFeedback
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Mine == nil {
+		t.Fatalf("mine lost in the round trip; body = %s", data)
+	}
+	if decoded.Mine.ID != "fb-1" || decoded.Mine.Rating != RatingLike || decoded.Mine.Comment != "useful" {
+		t.Errorf("mine = %+v", decoded.Mine)
+	}
+	if decoded.Likes != 8 || decoded.Dislikes != 1 {
+		t.Errorf("totals = %d/%d, want 8/1", decoded.Likes, decoded.Dislikes)
+	}
+}
+
+func TestIsValidFeedbackRating(t *testing.T) {
+	cases := map[string]bool{
+		"like": true, "dislike": true,
+		"": false, "LIKE": false, "meh": false, "5": false,
+	}
+	for in, want := range cases {
+		if got := IsValidFeedbackRating(in); got != want {
+			t.Errorf("IsValidFeedbackRating(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestIsValidFeedbackTargetType(t *testing.T) {
+	cases := map[string]bool{
+		"insight": true, "recommendation": true, "exploration_step": true,
+		"": false, "INSIGHT": false, "sql_query": false, "step": false,
+	}
+	for in, want := range cases {
+		if got := IsValidFeedbackTargetType(in); got != want {
+			t.Errorf("IsValidFeedbackTargetType(%q) = %v, want %v", in, got, want)
+		}
+	}
+	// Bookmarks and read marks must NOT inherit the exploration step.
+	if IsValidTargetType(TargetTypeExplorationStep) {
+		t.Error("IsValidTargetType accepts exploration_step — bookmarks and read marks have none")
 	}
 }
 

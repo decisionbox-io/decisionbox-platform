@@ -18,7 +18,7 @@ import { markRead } from '@/lib/readState';
 import {
   Pill, normalizeConfidence,
 } from '@/components/common/UIComponents';
-import { api, DiscoveryResult, Feedback, Insight, Project, Recommendation, SearchResultItem } from '@/lib/api';
+import { api, DiscoveryResult, Insight, Project, Recommendation, SearchResultItem, TargetFeedback } from '@/lib/api';
 
 const severityColor: Record<string, string> = {
   critical: 'red', high: 'orange', medium: 'yellow', low: 'gray',
@@ -44,7 +44,7 @@ export default function RecommendationDetailPage() {
   const [recommendation, setRecommendation] = useState<Recommendation | null>(null);
   const [discovery, setDiscovery] = useState<DiscoveryResult | null>(null);
   const [project, setProject] = useState<Project | null>(null);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [feedback, setFeedback] = useState<TargetFeedback | null>(null);
   const [loading, setLoading] = useState(true);
   const [similarRecs, setSimilarRecs] = useState<SearchResultItem[]>([]);
 

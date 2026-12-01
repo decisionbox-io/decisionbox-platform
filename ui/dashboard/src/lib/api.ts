@@ -1386,15 +1386,36 @@ export interface DebugLogEntry {
   error_message?: string;
 }
 
+export type FeedbackTargetType = 'insight' | 'recommendation' | 'exploration_step';
+
+/** One reader's rating of one finding. A rating belongs to its author. */
 export interface Feedback {
   id: string;
   project_id: string;
   discovery_id: string;
-  target_type: 'insight' | 'recommendation' | 'exploration_step';
+  user_id: string;
+  target_type: FeedbackTargetType;
   target_id: string;
   rating: 'like' | 'dislike';
   comment?: string;
   created_at: string;
+}
+
+/**
+ * What the API reports for one rated finding: the caller's own rating, and the
+ * totals across every reader.
+ *
+ * `mine` is `null` — not absent — when the caller has not rated the finding.
+ * That difference is what decides whether a thumb renders filled: a finding
+ * eight colleagues liked is not one *you* liked.
+ */
+export interface TargetFeedback {
+  discovery_id: string;
+  target_type: FeedbackTargetType;
+  target_id: string;
+  mine: Feedback | null;
+  likes: number;
+  dislikes: number;
 }
 
 // Discovery clarifying questions — the agent's post-run questions to the analyst.
@@ -2370,13 +2391,18 @@ export const api = {
   getProjectStatus: (projectId: string) =>
     request<ProjectStatus>(`/api/v1/projects/${projectId}/status`),
 
-  // Feedback
+  // Feedback. Every call answers with the finding's TargetFeedback — the
+  // caller's own rating plus the totals — so a card can update both from the
+  // response of the click that changed them, with no refetch.
   submitFeedback: (discoveryId: string, data: { project_id?: string; target_type: string; target_id: string; rating: string; comment?: string }) =>
-    request<Feedback>(`/api/v1/discoveries/${discoveryId}/feedback`, { method: 'POST', body: JSON.stringify(data) }),
+    request<TargetFeedback>(`/api/v1/discoveries/${discoveryId}/feedback`, { method: 'POST', body: JSON.stringify(data) }),
   listFeedback: (discoveryId: string) =>
-    request<Feedback[]>(`/api/v1/discoveries/${discoveryId}/feedback`),
-  deleteFeedback: (feedbackId: string) =>
-    request<{ status: string }>(`/api/v1/feedback/${feedbackId}`, { method: 'DELETE' }),
+    request<TargetFeedback[]>(`/api/v1/discoveries/${discoveryId}/feedback`),
+  // Withdraw the caller's OWN rating, addressed by target rather than by row
+  // id: the server keys the delete on the caller, so this can only ever reach
+  // your own.
+  withdrawFeedback: (discoveryId: string, data: { target_type: string; target_id: string }) =>
+    request<TargetFeedback>(`/api/v1/discoveries/${discoveryId}/feedback`, { method: 'DELETE', body: JSON.stringify(data) }),
 
   // Discovery clarifying questions (enterprise-backed; empty on community builds
   // where the routes 404 — callers .catch(() => []) so the panel just hides).
