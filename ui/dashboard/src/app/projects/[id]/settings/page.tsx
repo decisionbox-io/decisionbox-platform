@@ -476,54 +476,19 @@ export default function ProjectSettingsPage() {
                 savedEntries={llmConfig.savedEntries}
                 onModelsDiscovered={llmConfig.reportDiscoveredModels}
               />
-              {/*
-                * These are two tabs with two save buttons, not a wizard, so
-                * a button that cannot write the tab it sits on is a broken
-                * affordance — and what it cost was the credential: a key
-                * typed here had nowhere to go until a model was chosen on
-                * another tab, so leaving the page lost it.
-                *
-                * While the connections can go on their own, this says what
-                * THIS tab will write and leaves the model half to the tab
-                * that owns it; otherwise the ordinary blocking reason
-                * stands, whichever half it comes from.
-                */}
-              {llmConfig.canSaveConnectionsAlone && (
-                <Alert color="blue" icon={<IconAlertCircle size={16} />} mt="sm">
-                  Saving here stores these connections and their credentials.
-                  The project is configured once every layer has a model, under <b>Models</b>.
-                </Alert>
-              )}
-              {!llmConfig.canSaveConnectionsAlone && llmConfig.validationError && (
+              {llmConfig.validationError && (
                 <Alert color="yellow" icon={<IconAlertCircle size={16} />} mt="sm">
                   {llmConfig.validationError}
                 </Alert>
               )}
               <Group justify="flex-end" mt="sm">
-                {/*
-                  * One button, named for what it will actually write. The
-                  * connections go on their own only while that cannot
-                  * contradict what is stored — repointing a connection
-                  * leaves the layers on it holding a model the new endpoint
-                  * may not serve, so that case saves both halves together,
-                  * which is also what the Models tab does.
-                  */}
-                {llmConfig.canSaveConnectionsAlone ? (
-                  <Button
-                    onClick={() => { void llmConfig.saveProviders().then((ok) => { if (ok) refreshProject(); }); }}
-                    loading={llmConfig.saving}
-                  >
-                    Save connections
-                  </Button>
-                ) : (
-                  <Button
-                    onClick={() => { void llmConfig.save().then((ok) => { if (ok) refreshProject(); }); }}
-                    loading={llmConfig.saving}
-                    disabled={!!llmConfig.validationError}
-                  >
-                    Save LLM configuration
-                  </Button>
-                )}
+                <Button
+                  onClick={() => { void llmConfig.save().then((ok) => { if (ok) refreshProject(); }); }}
+                  loading={llmConfig.saving}
+                  disabled={!!llmConfig.validationError}
+                >
+                  Save LLM configuration
+                </Button>
               </Group>
               </>}
             </SettingsSection>
