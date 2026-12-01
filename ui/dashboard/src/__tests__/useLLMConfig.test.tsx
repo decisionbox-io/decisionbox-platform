@@ -489,30 +489,141 @@ describe('useLLMConfig.saveProviders', () => {
     expect(api.updateProject).not.toHaveBeenCalled();
   });
 
-  // The legacy migration. A project configured before per-layer models opens
-  // with its entries AND its model seeded from project.llm, and the API
-  // re-seeds only while BOTH halves are empty — so writing the entries alone
-  // would stand the seed down and leave the next load with no model to show,
-  // making the user pick one they never chose.
-  it('carries the seeded rows along rather than stranding the pre-filled model', async () => {
-    (api.getProjectLLMConfig as jest.Mock).mockResolvedValue({
-      seeded: true,
-      configured: false,
-      providers: [{ id: 'default', provider: 'bedrock', config: { region: 'us-east-1' } }],
-      layer_models: { default: { provider_id: 'default', model: 'claude-haiku-4-5' } },
-    });
-    const hook = renderHook(() => useLLMConfig('p1'));
-    await waitFor(() => expect(hook.result.current.loading).toBe(false));
-    expect(hook.result.current.modelError).toBeNull();
+  // Three ways a connections-only write can contradict what the server
+  // already holds. Each one leaves the second button off rather than
+  // producing a project that is wrong but runnable.
+  describe('and when it must not go out alone', () => {
+    const CONFIGURED = {
+      seeded: false,
+      configured: true,
+      providers: [{ id: 'default', provider: 'openai', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'gpt-4o' } },
+    };
 
-    await act(async () => { await hook.result.current.saveProviders(); });
+    // A stored row keeps its model when only llm_providers is sent, so this
+    // would leave every layer on the entry asking the NEW endpoint for the
+    // OLD one's model — on a project that stays runnable. Reproduced
+    // against a live server: a configured Bedrock project repointed to
+    // Ollama kept configured: true and the row anthropic.claude-haiku-4-5.
+    it('refuses a repointed connection on a configured project', async () => {
+      (api.getProjectLLMConfig as jest.Mock).mockResolvedValue(CONFIGURED);
+      const hook = renderHook(() => useLLMConfig('p1'));
+      await waitFor(() => expect(hook.result.current.loading).toBe(false));
+      act(() => {
+        hook.result.current.setEntryForms(
+          hook.result.current.entryForms.map((f) => ({ ...f, provider: 'ollama' })),
+        );
+      });
+      // The repoint cleared the model, so the combined save is blocked too —
+      // which is the point: the two have to move together.
+      expect(hook.result.current.modelError).toMatch(/Pick a model/i);
+      expect(hook.result.current.canSaveConnectionsAlone).toBe(false);
 
-    expect(api.updateProject).toHaveBeenCalledWith('p1', {
-      llm_providers: [{ id: 'default', label: undefined, provider: 'bedrock', config: { region: 'us-east-1' } }],
-      layer_models: { default: { provider_id: 'default', model: 'claude-haiku-4-5' } },
+      let ok: boolean | undefined;
+      await act(async () => { ok = await hook.result.current.saveProviders(); });
+      expect(ok).toBe(false);
+      expect(api.updateProject).not.toHaveBeenCalled();
     });
-    // And that IS the whole configuration, so the project is configured.
-    expect(hook.result.current.configured).toBe(true);
+
+    // With no stored rows dualWriteLegacyLLM returns early, so project.llm
+    // keeps the OLD endpoint while llm-credentials takes the key typed for
+    // the new one — and an agent image older than the API reads exactly
+    // that pair.
+    it('refuses a repointed connection while the project is still on the legacy mirror', async () => {
+      (api.getProjectLLMConfig as jest.Mock).mockResolvedValue({
+        seeded: true,
+        configured: false,
+        providers: [{ id: 'default', provider: 'openai', config: {} }],
+        layer_models: { default: { provider_id: 'default', model: 'gpt-4o' } },
+      });
+      const hook = renderHook(() => useLLMConfig('p1'));
+      await waitFor(() => expect(hook.result.current.loading).toBe(false));
+      act(() => {
+        hook.result.current.setEntryForms(
+          hook.result.current.entryForms.map((f) => ({ ...f, provider: 'ollama', apiKey: 'sk-for-the-new-one' })),
+        );
+      });
+      expect(hook.result.current.canSaveConnectionsAlone).toBe(false);
+
+      let ok: boolean | undefined;
+      await act(async () => { ok = await hook.result.current.saveProviders(); });
+      expect(ok).toBe(false);
+      // The credential above all: it is the one thing that cannot be undone.
+      expect(api.setSecret).not.toHaveBeenCalled();
+    });
+
+    // Nothing to gain, and something to lose: the seeded rows are what the
+    // API re-seeds only while BOTH halves are empty, so writing the entries
+    // alone would strand the pre-filled model.
+    it('is not offered while the whole configuration is already valid', async () => {
+      (api.getProjectLLMConfig as jest.Mock).mockResolvedValue({
+        seeded: true,
+        configured: false,
+        providers: [{ id: 'default', provider: 'bedrock', config: { region: 'us-east-1' } }],
+        layer_models: { default: { provider_id: 'default', model: 'claude-haiku-4-5' } },
+      });
+      const hook = renderHook(() => useLLMConfig('p1'));
+      await waitFor(() => expect(hook.result.current.loading).toBe(false));
+      expect(hook.result.current.validationError).toBeNull();
+      expect(hook.result.current.canSaveConnectionsAlone).toBe(false);
+      // The combined save is what writes it, rows and all.
+      await act(async () => { await hook.result.current.save(); });
+      expect(api.updateProject).toHaveBeenCalledWith('p1', {
+        llm_providers: [{ id: 'default', label: undefined, provider: 'bedrock', config: { region: 'us-east-1' } }],
+        layer_models: { default: { provider_id: 'default', model: 'claude-haiku-4-5' } },
+      });
+    });
+
+    // A credential is not part of a connection's identity, which is what
+    // lets a key be rotated without the models moving — and equally what
+    // makes rotating one on an UNCHANGED connection safe to send alone.
+    it('still goes out alone when only the credential moved', async () => {
+      (api.getProjectLLMConfig as jest.Mock).mockResolvedValue({
+        seeded: false, configured: true,
+        providers: [{ id: 'default', provider: 'openai', config: {} }],
+        // No model: the combined save is blocked, so the second button is
+        // the only way to store the new key.
+        layer_models: {},
+      });
+      const hook = renderHook(() => useLLMConfig('p1'));
+      await waitFor(() => expect(hook.result.current.loading).toBe(false));
+      act(() => {
+        hook.result.current.setEntryForms(
+          hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'sk-rotated' })),
+        );
+      });
+      expect(hook.result.current.canSaveConnectionsAlone).toBe(true);
+
+      await act(async () => { await hook.result.current.saveProviders(); });
+      expect(api.setSecret).toHaveBeenCalledWith('p1', 'llm-credentials', 'sk-rotated');
+    });
+
+    // The button rotates a key; it must not also publish whatever the other
+    // tab happens to be holding, nor overwrite rows saved elsewhere since
+    // this page loaded.
+    it('never publishes a model drafted on the other tab', async () => {
+      (api.getProjectLLMConfig as jest.Mock).mockResolvedValue({
+        seeded: false, configured: false,
+        providers: [], layer_models: {},
+      });
+      const hook = renderHook(() => useLLMConfig('p1'));
+      await waitFor(() => expect(hook.result.current.loading).toBe(false));
+      act(() => {
+        hook.result.current.setEntryForms(
+          hook.result.current.entryForms.map((f) => ({ ...f, provider: 'openai', apiKey: 'sk-typed' })),
+        );
+      });
+      act(() => {
+        hook.result.current.setLayerModels({ default: { provider_id: 'default', model: 'a-draft' } });
+      });
+      // The configuration is complete now, so the combined save is the
+      // right button — and the connections-only one withdraws.
+      expect(hook.result.current.canSaveConnectionsAlone).toBe(false);
+      let ok: boolean | undefined;
+      await act(async () => { ok = await hook.result.current.saveProviders(); });
+      expect(ok).toBe(false);
+      expect(api.updateProject).not.toHaveBeenCalled();
+    });
   });
 });
 

@@ -23,8 +23,8 @@ import {
   LiveModel, SecretEntryResponse, api, isValidLLMProviderId,
 } from '@/lib/api';
 import {
-  ProviderEntryForm, entriesFrom, entryFormsFrom, materialiseEntrySettings,
-  pendingCredentialWrites,
+  ProviderEntryForm, connectionKeyFor, entriesFrom, entryFormsFrom,
+  materialiseEntrySettings, pendingCredentialWrites,
 } from './LLMProvidersPanel';
 import { DEFAULT_LAYER } from './LayerModelsPanel';
 
@@ -113,8 +113,17 @@ export interface UseLLMConfig {
    */
   save: () => Promise<boolean>;
   /**
+   * Whether the connections can be written WITHOUT the layer rows, which is
+   * the only situation that needs a second save button.
+   *
+   * False whenever the combined save would do (there is nothing to gain)
+   * and whenever writing the entries alone could contradict something the
+   * server already has — see the memo for the two ways it can.
+   */
+  canSaveConnectionsAlone: boolean;
+  /**
    * Persists the CONNECTIONS and the credentials typed beside them, without
-   * waiting for a model to be chosen.
+   * waiting for a model to be chosen. Writes `llm_providers` only.
    *
    * The two halves are two tabs, each with its own save button, so a button
    * that cannot write its own tab's contents is a broken affordance — and
@@ -122,11 +131,7 @@ export interface UseLLMConfig {
    * had nowhere to go until a model was picked on another tab, so leaving
    * the page lost it, which is the complaint #581 ends on.
    *
-   * It carries the layer rows along when the form holds a COMPLETE set,
-   * which is the legacy-migration case: those rows are seeded from
-   * project.llm and the user never typed them, and the API re-seeds only
-   * while both halves are empty — so writing the entries alone would strand
-   * the pre-filled model and make them pick one they never chose.
+   * Refuses unless `canSaveConnectionsAlone`.
    */
   saveProviders: () => Promise<boolean>;
   entries: LLMProviderEntry[];
@@ -339,6 +344,53 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   const validationError = providerError ?? modelError;
 
   /**
+   * Whether the entries can go out on their own.
+   *
+   * Two things make a connections-only write unsafe, and both are about
+   * what the SERVER already holds rather than what the form shows.
+   *
+   * A stored layer ROW keeps its model when only `llm_providers` is sent —
+   * the API leaves a field it was not given exactly as it was — so
+   * repointing a connection this way leaves every layer on it asking the
+   * new endpoint for the old endpoint's model, on a project that stays
+   * runnable. Verified against a live server: a configured Bedrock project
+   * repointed to Ollama kept `configured: true` and the row
+   * `anthropic.claude-haiku-4-5…`.
+   *
+   * And where there are NO stored rows, `dualWriteLegacyLLM` returns early,
+   * so the legacy mirror is not rewritten. On a project still being
+   * migrated that mirror is live: `project.llm` would keep the old
+   * endpoint while `llm-credentials` takes the key typed for the new one,
+   * and an agent image older than the API reads exactly that pair. The
+   * combined save has always avoided this by writing the two together.
+   *
+   * Neither applies to a project the server has described no connection
+   * for — there is nothing yet to contradict — which is the case the
+   * second button exists for. Otherwise the connection itself must be
+   * unchanged, so that only a credential or a label is moving; a
+   * credential is deliberately not part of a connection's identity, which
+   * is what lets a key be rotated on its own.
+   */
+  const canSaveConnectionsAlone = useMemo(() => {
+    // Nothing to gain: the whole configuration is valid, so the combined
+    // save writes it in one request — and on a legacy project that is also
+    // what keeps the seeded rows, which the API re-seeds only while BOTH
+    // halves are empty.
+    if (providerError !== null || modelError === null) return false;
+    const hasStoredRows = configured;
+    // Seeded entries are synthesised from project.llm, so a mirror exists
+    // to go stale. `seeded` alone does not say that: the API reports it
+    // whenever both halves are empty, including for a project with no
+    // legacy LLM at all, which is why the entries are counted too.
+    const hasLegacyMirror = seeded && savedEntries.length > 0;
+    if (!hasStoredRows && !hasLegacyMirror) return true;
+    return savedEntries.every((stored) => {
+      const now = entries.find((e) => e.id === stored.id);
+      return now !== undefined && connectionKeyFor(now) === connectionKeyFor(stored);
+    });
+  }, [providerError, modelError, configured, seeded, savedEntries, entries]);
+
+  /**
    * writeConfig is the one save path; `includeModels` says whether the
    * per-layer rows go out with the entries.
    *
@@ -420,21 +472,14 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
 
   /**
    * The connections on their own, so a credential has somewhere to go the
-   * moment it has been typed.
-   *
-   * It carries the rows when the form holds a COMPLETE set, because of the
-   * legacy migration: those rows are seeded from project.llm, the user
-   * never typed them, and the API re-seeds only while BOTH halves are
-   * empty. Writing the entries alone would therefore stand the seed down
-   * and leave the next load with no model — measured on a real legacy
-   * project, the pre-filled `anthropic.claude-haiku-4-5…` simply stopped
-   * being offered. Sending rows that are already valid costs nothing and
-   * keeps that one-pass review intact.
+   * moment it has been typed. Writes `llm_providers` and nothing else: the
+   * layer rows are never published by this button, so a model drafted on
+   * the other tab is not swept into a key rotation.
    */
   const saveProviders = useCallback(async (): Promise<boolean> => {
-    if (providerError) return false;
-    return writeConfig(modelError === null);
-  }, [providerError, modelError, writeConfig]);
+    if (!canSaveConnectionsAlone) return false;
+    return writeConfig(false);
+  }, [canSaveConnectionsAlone, writeConfig]);
 
   return {
     loading, error, saving, seeded, configured, providers,
@@ -442,6 +487,6 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     secrets, savedIds, savedEntries, savedGeneration,
     discoveredModels, reportDiscoveredModels,
     layersByProviderId, providerError, modelError, validationError,
-    save, saveProviders, entries,
+    canSaveConnectionsAlone, save, saveProviders, entries,
   };
 }

@@ -49,6 +49,7 @@ const llmConfig = {
   reportDiscoveredModels: jest.fn(),
   layersByProviderId: {}, providerError: null as string | null,
   modelError: null as string | null, validationError: null,
+  canSaveConnectionsAlone: false,
   save: jest.fn(), saveProviders: jest.fn(), entries: [],
 };
 jest.mock('@/components/projects/useLLMConfig', () => ({

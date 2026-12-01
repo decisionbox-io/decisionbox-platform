@@ -434,10 +434,13 @@ Every project has the reserved `default` connection, and it is a slot rather tha
 To change what every layer inherits, point that card at another provider.
 Connections you add beside it are named by you, and each can be removed while no layer uses it.
 
-Each tab saves its own half.
-**Save connections** on the Providers tab writes the connections and their credentials on their own, so a key is stored as soon as it is entered rather than waiting on a model choice.
-**Save LLM configuration** on the Models tab writes both halves together, which is what keeps a layer row from naming a connection the project has not stored yet.
+**Save LLM configuration** writes the connections and the per-layer models together, and it is the only button on the Models tab.
+The Providers tab offers **Save connections** instead while the models are not ready, so a credential is stored as soon as it is entered rather than waiting on a model choice.
 A project with connections but no models is **not** configured: it stays behind the settings gate and cannot start a run until the default layer has a model.
+
+**Save connections** writes the connections alone, so it appears only where that cannot contradict what is already stored.
+Changing a connection on a project that has saved models saves both halves together, because the layers using it would otherwise keep a model the new endpoint may not serve.
+Rotating a credential on a connection that has not otherwise changed is always separately saveable.
 
 ### The layers
 
