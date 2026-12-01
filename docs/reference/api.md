@@ -217,12 +217,26 @@ curl http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/llm/config
     "configured": false,
     "version": 0,
     "required_version": 1,
+    "revision": 0,
     "seeded": true,
+    "seeded_providers": true,
+    "seeded_layer_models": true,
     "providers": [{"id": "default", "provider": "bedrock", "config": {"region": "us-east-1"}}],
     "layer_models": {"default": {"provider_id": "default", "model": "us.anthropic.claude-opus-4-8-v1", "config": {"prompt_cache": "true"}}}
   }
 }
 ```
+
+Each half is seeded **independently**, so `seeded_providers` and
+`seeded_layer_models` can differ: storing `llm_providers` alone leaves the
+rows still pre-filled from the legacy fields for review. `seeded` stays true
+while either half is derived. The rows half is withheld where the stored
+connections name a provider `llm` does not describe, since one provider's
+model id is not a sensible suggestion against another's endpoint.
+
+`revision` is the project's `llm_config_revision`. Send it back as
+`if_llm_config_revision` on `PUT /api/v1/projects/{id}` to make the write
+conditional on the configuration not having moved since.
 
 ### GET /api/v1/providers/llm
 
@@ -488,6 +502,47 @@ curl -X PUT http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011 \
     "name": "Puzzle Quest (Updated)"
   }'
 ```
+
+#### The per-layer LLM configuration
+
+`llm_providers` and `layer_models` are applied independently: a body naming
+one leaves the other exactly as stored. Two guards apply to a body that names
+only `llm_providers`.
+
+A write that **repoints** a connection — a different `provider`, or a
+different `endpoint_id` — is refused with a `400` while stored `layer_models`
+rows still name that entry, naming the layers to re-choose. Those rows' models
+were chosen for the endpoint being replaced, and the project would otherwise
+stay runnable asking the new one for them. Send `layer_models` in the same
+request with those models re-chosen. A write that only adds an entry, or
+changes a region, a base URL or a TLS setting, is unaffected.
+
+A write that stores connections on a project with **no** rows is accepted and
+leaves `llm_config_version` at `0`: discovery is still refused and the
+dashboard still sends the user to settings.
+
+#### Conditional writes
+
+`if_llm_config_revision` makes a write conditional on the project still being
+at that `llm_config_revision`, and is checked only when the body also carries
+`llm_providers`, `layer_models`, `llm`, `blurb_llm`, `prompt_cache_enabled` or
+`reasoning_enabled`. A stale value is refused with a `409` telling the user to
+reload; a value that is not a number is a `400`. Omit it and the write
+proceeds as it always has, so no existing client is affected.
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "if_llm_config_revision": 7,
+    "llm_providers": [{"id": "default", "provider": "bedrock", "config": {"region": "us-east-1"}}],
+    "layer_models": {"default": {"provider_id": "default", "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0"}}
+  }'
+```
+
+`llm_config_revision` itself is server-owned: a value in a request body is
+ignored, so a client that round-trips `GET /api/v1/projects/{id}` into a `PUT`
+cannot assert its own revision.
 
 ### DELETE /api/v1/projects/{id}
 

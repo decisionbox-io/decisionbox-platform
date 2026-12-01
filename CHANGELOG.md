@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A connection and its credentials can be saved without first choosing a model on another tab.** Project settings presented the LLM configuration as two tabs whose buttons both read *Save LLM configuration*, both called the same combined save, and were both disabled by the same message — which on a project with nothing stored was *"Pick a default model"*, a fact about the other tab. So neither button could write the tab it sat on, nothing on screen said why, and the credential typed beside the connection was discarded by every route off the page: a reload, a tab switch, a stray navigation. All after the user had already proved the connection worked and seen the models the endpoint serves.
+
+  The **default model now sits on the reserved connection's card**, beside the connection it is chosen from. It belongs there: `layer_models.default` must name the reserved `default` entry and the API refuses any other id, so that pair is not merely related to the connection — it is its model. It is also the boundary the Data Warehouse tab already draws, holding a connection together with the datasets selected within it. The **LLM Providers** tab therefore saves a complete, runnable configuration — the connections, the layer rows and any typed credential, in one request — and the credential has somewhere to go. The **Models** tab, now **Per-layer models**, saves `layer_models` alone and offers no save until a default pair is stored, because an override of a pair nobody has saved is an override of nothing. Where a save is still blocked by the other tab, the message names that tab and offers the way across. [Details](docs/guides/configuring-llm.md#where-each-half-is-edited-and-what-each-save-writes).
+
+- **Repointing a connection can no longer strand the layer rows on it.** A `PUT` naming only `llm_providers` left every layer on a repointed entry asking the new endpoint for the old endpoint's model, on a project that stayed runnable — the rows were still present, so the version stamp survived. Such a write is now refused with a `400` naming the layers to re-choose, the sibling of the refusal that already guards removing an entry a layer still uses. A write carrying `layer_models` as well has said what the rows are and is judged as before, which is what the settings page sends.
+
+- **Storing one half of the LLM configuration no longer stands down the other half's settings pre-fill.** The seed fired only while both `llm_providers` and `layer_models` were empty, so a project whose connections had been written on their own lost the pre-filled model the seed exists to let someone review, and had to pick one nobody had chosen. Each half now seeds independently, and `GET /api/v1/projects/{id}/llm/config` reports which (`seeded_providers`, `seeded_layer_models`). The model is withheld only where the stored connections name a provider `project.llm` does not describe, since one provider's model id is not a sensible suggestion against another's endpoint.
+
+### Added
+
+- **`llm_config_revision`, a conditional write for the per-layer LLM configuration.** Both settings tabs write the whole `layer_models` map, so a page loaded before another editor's change could replace it — and a client-side guard cannot close that, because it is computed from the state that is stale. Projects gain a server-owned monotonic `llm_config_revision`, bumped only by a write that actually changes `llm_providers` or `layer_models`; `GET /api/v1/projects/{id}/llm/config` returns it, and `PUT /api/v1/projects/{id}` accepts it back as `if_llm_config_revision` and refuses a write made against a revision that has since moved with a `409` telling the user to reload. Saving an unchanged form bumps nothing, so it cannot refuse someone else's pending save over a change nobody made. Omit the field and the write proceeds exactly as before, so no existing client is affected. [Details](docs/reference/api.md#conditional-writes).
+
 ## [0.43.0] - 2026-11-30
 
 ### Added

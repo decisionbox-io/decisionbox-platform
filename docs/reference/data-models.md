@@ -420,6 +420,7 @@ Project configuration. Stored in `projects` collection.
 | `llm_providers` | LLMProviderEntry[] | The project's named LLM connections. Absent on a project that has never been configured for per-layer models — the accessors then synthesise a `default` entry from `llm` (and a `blurb` entry from `blurb_llm`) at read time, so no backfill is needed to READ an old document. |
 | `layer_models` | map[string]LayerModel | Which connection and model each layer uses, keyed by layer, plus the reserved `default` row every layer without one inherits. Non-empty means **authoritative**: `blurb_llm` is not consulted, so resetting a table-description override cannot rediscover the stale mirror. |
 | `llm_config_version` | int | The per-layer-configuration generation this project has been configured for. 0 (or absent) means never: discovery is refused and the dashboard sends the user to settings. |
+| `llm_config_revision` | int | Monotonic counter bumped by every accepted write that CHANGES `llm_providers` or `layer_models`. Server-owned: a value in a request body is ignored. A client sends the revision it read back as `if_llm_config_revision` so a save made against a configuration that has since moved is refused with a `409` instead of replacing it. Distinct from `llm_config_version`, which is a vocabulary generation and cannot tell two configurations apart. |
 | `profile` | map | Domain-specific profile (from JSON Schema form) |
 | `prompts` | ProjectPrompts | Per-project prompt overrides |
 | `status` | string | Project status |

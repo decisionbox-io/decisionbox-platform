@@ -483,6 +483,28 @@ env:
 
 The reserved entries keep their fixed, unprefixed `LLM_API_KEY` and `BLURB_LLM_API_KEY`, which no project document chooses.
 
+### Where each half is edited, and what each save writes
+
+The configuration is spread across two settings tabs, and each one saves what it holds.
+
+**LLM Providers** holds the connections, and the reserved `default` connection's card also holds the **default model** — the pair every layer uses unless it has one of its own, with its token caps, reasoning and prompt caching. The model is there because it belongs to that connection: `layer_models.default` must name the reserved `default` entry (see below), so the default model is that entry's model. It is the same boundary the Data Warehouse tab draws, holding a connection and the datasets selected within it. Saving writes the connections, the layer rows and any credential typed on the page, in one request — a complete, runnable configuration.
+
+**Per-layer models** holds the overrides: a different model for any layer that wants one. Saving writes `layer_models` alone and never touches a connection. It offers no save at all until the project has a stored default pair, because an override of a pair nobody has saved is an override of nothing — and a row naming an entry the server does not have is a write the API refuses.
+
+That is the one dependency between the halves, and it runs one way. Rows need entries; entries do not need rows. `llm_config_version` goes back to `0` whenever there are no rows, so a project with connections and no models is a stored, gated, unrunnable state — which is what lets a credential be saved beside its connection before any model has been chosen.
+
+### Saving while someone else is editing
+
+Both tabs write the whole `layer_models` map, so a page loaded before another editor's change could replace it. Every write therefore carries `if_llm_config_revision`, the `llm_config_revision` the page loaded, and the API refuses a write made against a revision that has since moved with a `409` telling the user to reload. The revision is server-owned and bumped only by a write that actually changes `llm_providers` or `layer_models`, so saving an unchanged form does not refuse anyone else's pending save.
+
+### A connection can be stored before any model is chosen
+
+`PUT /api/v1/projects/{id}` applies `llm_providers` and `layer_models` independently: a body naming one leaves the other as stored. Two things follow for a client that writes only one half.
+
+A write that **repoints** a connection — a different provider, or a different `endpoint_id` — is refused while stored layer rows still name it, because those rows' models were chosen for the endpoint being replaced and the project would stay runnable asking the new one for them. Send `layer_models` in the same request with those layers' models re-chosen. The dashboard always does, which is why it never meets this refusal.
+
+A write that stores connections while a project has **no** rows is accepted and leaves the project unconfigured. The settings page then still pre-fills the model from the project's legacy fields for review: each half of the seed is independent, so storing one does not stand the other down. The model is withheld only where the stored connections have moved to a provider `project.llm` does not describe, since one provider's model id is not a sensible suggestion against another's endpoint.
+
 ### The default row uses the default entry
 
 `layer_models.default` must name the reserved `default` provider entry. To change what every layer inherits, edit that entry; to put some layers on another connection, give those layers their own rows. The restriction is what keeps the legacy mirror honest: it copies the default row's endpoint into `project.llm`, while the credential an older agent image reads for `project.llm` is fixed at `llm-credentials` — the reserved entry's key. A default row pointing elsewhere would send one entry's credential to another entry's endpoint.
