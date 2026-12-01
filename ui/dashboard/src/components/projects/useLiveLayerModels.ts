@@ -1,0 +1,363 @@
+'use client';
+
+/**
+ * The live model list behind every layer-model picker, and the token-cap
+ * prefill that goes with choosing one.
+ *
+ * Extracted from <LayerModelsPanel> because the DEFAULT pair is edited on the
+ * Providers tab, beside the connection it is chosen from, while the per-layer
+ * overrides are edited on their own tab. Two panels, one list: the cache, its
+ * key, the save-generation guard and the "nothing honest to show for an
+ * edited connection" rule are the parts of this screen with the longest
+ * history of getting it wrong, and a second copy of them would drift.
+ *
+ * Models for an entry are loaded lazily and shared by every layer on it — the
+ * same reason the agent builds one provider per entry rather than one per
+ * layer.
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import {
+  DEFAULT_LLM_PROVIDER_ID as DEFAULT_PROVIDER_ID,
+  LLMProviderEntry, LayerModel, LiveModel, api,
+} from '@/lib/api';
+import { connectionKeyFor } from './LLMProvidersPanel';
+
+/** The reserved row every layer without one of its own inherits. */
+export const DEFAULT_LAYER = 'default';
+
+/**
+ * The one layer whose CREDENTIAL chain differs from its entry's: it tries
+ * the blurb secret first. Its model list therefore has to be fetched for
+ * the layer, not the entry. The key matches the server's vocabulary.
+ */
+export const LAYER_TABLE_DESCRIPTIONS = 'table_descriptions';
+
+export interface UseLiveLayerModelsOptions {
+  projectId: string;
+  /** The project's provider entries, as currently edited. */
+  entries: LLMProviderEntry[];
+  /**
+   * The entries AS STORED. The live-model endpoint answers about the
+   * persisted connection, so this is what a fetched list describes — and
+   * what its cache key has to be. Defaults to `entries` for a caller with
+   * nothing unsaved.
+   */
+  savedEntries?: LLMProviderEntry[];
+  /**
+   * Incremented by the host on every successful save. Any cached model list
+   * is dropped when it moves, because a credential-only save changes
+   * nothing else visible from here.
+   */
+  savedGeneration?: number;
+  /** Discovered model lists, keyed by connection — see connectionKeyFor. */
+  discoveredModels?: Record<string, LiveModel[]>;
+}
+
+export interface UseLiveLayerModels {
+  /** The models known for a layer's connection, or null when none are. */
+  modelsFor: (entryId: string, layer?: string) => LiveModel[] | null;
+  /** Whether offering a reload is worth it for this connection. */
+  needsReload: (entryId: string, layer?: string) => boolean;
+  /** Fetches a layer's connection's list unless it has been asked for. */
+  loadModelsFor: (entryId: string, layer?: string) => Promise<void>;
+  /** Drops what was loaded for a layer's connection and fetches it again. */
+  reloadModelsFor: (entryId: string, layer?: string) => Promise<void>;
+  /** True when the form has moved away from what the server has. */
+  connectionUnsaved: (entryId: string) => boolean;
+  /**
+   * The identity of the connection an entry is STORED as, which is what a
+   * fetched list describes. A panel keys its "reload when the connection
+   * changes" effect on this rather than on the entry id, so editing a
+   * connection re-loads its models instead of leaving the previous
+   * provider's list on screen.
+   */
+  connectionKeyOf: (entryId: string) => string;
+  /**
+   * Sets a layer's model and prefills the token limits from what the
+   * upstream endpoint actually REPORTED for it.
+   */
+  selectModel: (
+    layerKey: string,
+    row: LayerModel,
+    model: string,
+    live: LiveModel[] | null,
+    apply: (next: LayerModel) => void,
+  ) => void;
+  /**
+   * Treats what one layer auto-filled as another's own.
+   *
+   * A row created by copying the default row arrives carrying the caps this
+   * hook filled in for the default's model. Without the handoff they look
+   * operator-typed on the new row, so picking a different model for it left
+   * the previous model's window behind as this one's override — a budget
+   * nobody chose, on the layer whose whole point was to differ.
+   */
+  inheritAutofill: (layerKey: string, fromLayerKey: string) => void;
+  /** Forgets what a layer auto-filled, for a row being removed. */
+  forgetAutofill: (layerKey: string) => void;
+  /**
+   * Loads the lists for the entries a set of rows names, on mount and
+   * whenever those connections change. Call it from the panel that owns the
+   * rows: `connections` is the identity it should re-run on.
+   */
+  useAutoLoad: (entryIds: string[], connections: string, tableDescriptionsEntryId?: string) => void;
+}
+
+export function useLiveLayerModels({
+  projectId, entries, savedEntries, savedGeneration = 0, discoveredModels,
+}: UseLiveLayerModelsOptions): UseLiveLayerModels {
+  const stored = savedEntries ?? entries;
+  const [liveByEntry, setLiveByEntry] = useState<Record<string, LiveModel[] | null>>({});
+  // Entries whose model list has been requested. A ref, not the state map:
+  // several rows can ask for the same entry in one render pass, and reading
+  // the state would see the value from before the batch.
+  const requestedRef = useRef<Set<string>>(new Set());
+  // Declared here, beside the request cache it guards, because
+  // loadModelsFor reads it to drop a response a save has overtaken.
+  const savedGenerationRef = useRef(savedGeneration);
+  // The live_error the API returns with a 200 and catalogue-only rows when
+  // upstream discovery failed. Kept so the picker can say so and offer a
+  // retry rather than looking deliberately empty.
+  const [liveErrors, setLiveErrors] = useState<Record<string, string | null>>({});
+  // What this hook auto-filled, per layer, so switching models refreshes a
+  // value it put there and never one the operator typed.
+  const autofilledRef = useRef<Record<string, { max_input_tokens?: string; max_output_tokens?: string }>>({});
+
+  // connectionKey identifies the CONNECTION an entry currently describes, not
+  // just its id. An entry keeps its id when its provider, endpoint or
+  // credentials change — that is what an id is for — so caching the model
+  // list against the id alone meant switching the default connection from
+  // OpenAI to Claude kept offering OpenAI's models, even after saving.
+  const connectionKey = (entryId: string) => {
+    const e = stored.find((x) => x.id === entryId);
+    return e ? connectionKeyFor(e) : entryId;
+  };
+
+  // The identity of what the FORM now describes, which is what a discovered
+  // list is filed under. Not the same thing as connectionKey above: that one
+  // identifies the stored connection, which is what the server answers about.
+  const editedConnectionKey = (entryId: string) => {
+    const e = entries.find((x) => x.id === entryId);
+    return e ? connectionKeyFor(e) : entryId;
+  };
+
+  // True when the form has moved away from what the server has. A list
+  // fetched now would describe the STORED connection, so there is nothing
+  // honest to show for an edited one until it is saved.
+  const connectionUnsaved = (entryId: string) => {
+    const edited = entries.find((x) => x.id === entryId);
+    const persisted = stored.find((x) => x.id === entryId);
+    if (!edited) return false;
+    if (!persisted) return true;
+    return connectionKeyFor(edited) !== connectionKeyFor(persisted);
+  };
+
+  /**
+   * Table descriptions resolve a different CREDENTIAL from every other
+   * layer on the same entry: blurb-llm-credentials (and BLURB_LLM_API_KEY)
+   * before the entry's own. So the models reachable for that layer are not
+   * necessarily the entry's, and listing by entry alone could offer models
+   * indexing cannot reach, or hide ones it can. The endpoint takes a layer
+   * for exactly this; every other layer still shares one entry-wide list.
+   */
+  const listsByLayer = (layer: string) => layer === LAYER_TABLE_DESCRIPTIONS;
+
+  const cacheKeyFor = (entryId: string, layer: string) =>
+    (listsByLayer(layer) ? `${layer}\u0002` : '') + connectionKey(entryId);
+
+  const loadModelsFor = async (entryId: string, layer = DEFAULT_LAYER) => {
+    // An empty projectId is the instance a panel creates only because hook
+    // order has to stay stable while the HOST owns the real one. There is
+    // nothing to load for it, and asking would be a request against no
+    // project at all.
+    if (!projectId) return;
+    // The server can only answer about a connection it has. Asking about an
+    // edited one returns the stored entry's models, which would then be
+    // shown against the new provider.
+    if (connectionUnsaved(entryId)) return;
+    const key = cacheKeyFor(entryId, layer);
+    if (requestedRef.current.has(key)) return;
+    requestedRef.current.add(key);
+    // The generation this request belongs to. A save does not change the
+    // cache key — the credential is not part of the connection's identity —
+    // so the refresh a save triggers races the request already in flight
+    // against the OLD credential, and that one landing last overwrote the
+    // refreshed list, or its error, with the answer the save replaced.
+    const generation = savedGenerationRef.current;
+    try {
+      // Both, for the table-description layer: provider_id names the entry
+      // the row points at NOW (the server would otherwise resolve the
+      // persisted assignment and answer about the previous one), while
+      // layer keeps the blurb-first credential chain that makes this
+      // listing different from the entry's.
+      const body = listsByLayer(layer) ? { layer, provider_id: entryId } : { provider_id: entryId };
+      const resp = await api.listLiveLLMModelsForProvider(projectId, body);
+      if (savedGenerationRef.current !== generation) return;
+      setLiveByEntry((prev) => ({ ...prev, [key]: resp.models }));
+      setLiveErrors((prev) => ({ ...prev, [key]: resp.live_error ?? null }));
+    } catch {
+      // A failure is not a verdict for the session. An entry the user has
+      // just added is not on the server yet, so this 404s — and leaving it
+      // marked as requested meant the picker stayed empty even after the
+      // connection was saved and working. Forgetting it lets the next
+      // attempt (a save, a re-pick, or Reload) try again.
+      //
+      // Emptying the list is skipped for a request a save has overtaken:
+      // the old credential's failure is not this connection's answer.
+      requestedRef.current.delete(key);
+      if (savedGenerationRef.current !== generation) return;
+      setLiveByEntry((prev) => ({ ...prev, [key]: [] }));
+    }
+  };
+
+  /** Drops what was loaded for a layer's connection and fetches it again. */
+  const reloadModelsFor = async (entryId: string, layer = DEFAULT_LAYER) => {
+    requestedRef.current.delete(cacheKeyFor(entryId, layer));
+    await loadModelsFor(entryId, layer);
+  };
+
+  /**
+   * The models known for a layer's connection.
+   *
+   * For an EDITED connection the server has nothing to say — it would
+   * answer about the stored one — so the only honest source is what the
+   * Providers tab discovered with the credential in its own form. Without
+   * that, changing a provider cleared the model (it belongs to the old
+   * one), left no list to pick from, and blocked the save that needs a
+   * model: a dead end reachable from a two-click edit.
+   *
+   * Looked up by the connection the form now describes, so an entry edited
+   * AGAIN since the check misses rather than being offered the previous
+   * connection's models.
+   */
+  const modelsFor = (entryId: string, layer = DEFAULT_LAYER) => {
+    if (connectionUnsaved(entryId)) return discoveredModels?.[editedConnectionKey(entryId)] ?? null;
+    return liveByEntry[cacheKeyFor(entryId, layer)] ?? null;
+  };
+
+  /**
+   * Whether a reload is worth offering: an empty picker, OR a list the
+   * server could only fill from the catalogue because live discovery
+   * failed. The combobox filters catalogue-only rows out, so without this
+   * a transient upstream failure left an empty picker that looked
+   * deliberately empty.
+   */
+  const needsReload = (entryId: string, layer = DEFAULT_LAYER) =>
+    (modelsFor(entryId, layer)?.length ?? 0) === 0
+    || Boolean(liveErrors[cacheKeyFor(entryId, layer)]);
+
+  /**
+   * selectModel sets a layer's model and prefills the token limits from what
+   * the upstream endpoint actually REPORTED for it (never a catalogue
+   * estimate).
+   *
+   * Without it an uncatalogued gateway model's real window is recorded
+   * nowhere: the row carries no override, and everything downstream budgets
+   * against the global fallback — so a model advertising 8K is handed
+   * prompts sized for a much larger one. The single-model editor has always
+   * done this; the per-layer rows have to as well.
+   */
+  const selectModel = (
+    layerKey: string,
+    row: LayerModel,
+    model: string,
+    live: LiveModel[] | null,
+    apply: (next: LayerModel) => void,
+  ) => {
+    const config: Record<string, string> = { ...(row.config || {}) };
+    const chosen = (live ?? []).find((m) => m.id === model);
+    const filled = autofilledRef.current[layerKey] ?? {};
+    const next: { max_input_tokens?: string; max_output_tokens?: string } = {};
+
+    const reported = (m: LiveModel | undefined, key: 'max_input_tokens' | 'max_output_tokens') => {
+      const v = key === 'max_input_tokens' ? m?.live_max_input_tokens : m?.live_max_output_tokens;
+      return (v ?? 0) > 0 ? String(v) : undefined;
+    };
+
+    (['max_input_tokens', 'max_output_tokens'] as const).forEach((key) => {
+      const current = (config[key] ?? '').trim();
+      // Only what this hook RECORDED filling counts as ours. Treating "it
+      // equals what the current model reports" as ours too looked like a
+      // way to recognise our own value across a reload, but it cannot tell
+      // that apart from an operator who pinned the limit to the number the
+      // model reports — which is the obvious thing to type. They then
+      // switched model and watched their 8192 become 200000, or vanish.
+      // A stale limit left behind is visible in the field and editable; a
+      // budget silently rewritten is not.
+      const ours = current !== '' && current === filled[key];
+      if (current !== '' && !ours) return; // typed by the operator — left alone
+      const detected = reported(chosen, key);
+      if (detected !== undefined) {
+        config[key] = detected;
+        next[key] = detected;
+      } else if (ours) {
+        // The new model reports nothing: clear OUR stale value rather than
+        // leave the previous model's window as this one's override.
+        delete config[key];
+      }
+    });
+
+    autofilledRef.current[layerKey] = next;
+    apply({ ...row, model, config: Object.keys(config).length > 0 ? config : undefined });
+  };
+
+  const inheritAutofill = (layerKey: string, fromLayerKey: string) => {
+    autofilledRef.current[layerKey] = { ...(autofilledRef.current[fromLayerKey] ?? {}) };
+  };
+
+  const forgetAutofill = (layerKey: string) => {
+    delete autofilledRef.current[layerKey];
+  };
+
+  // A save is the one event that can change what the server would answer
+  // without changing the connection key: a credential-only save leaves the
+  // provider and config untouched, so a list discovered with the old key —
+  // or the live_error from a bad one — would survive the fix with no way
+  // back but a page reload.
+  //
+  // The host tells us a save happened. Sniffing the saved entries for a
+  // change cannot: equal content is exactly what a credential-only save
+  // produces, and a new array identity is what any parent re-render
+  // produces.
+  if (savedGenerationRef.current !== savedGeneration) {
+    savedGenerationRef.current = savedGeneration;
+    requestedRef.current.clear();
+  }
+
+  /**
+   * The entries a panel's rows already name have to be loaded when the tab
+   * OPENS, not only when a selection changes. Without this the live picker
+   * on a saved project stayed empty: nothing had changed, so nothing
+   * loaded, and a project on the default entry alone had no other selection
+   * to make.
+   */
+  const useAutoLoad = (
+    entryIds: string[],
+    connections: string,
+    tableDescriptionsEntryId?: string,
+  ) => {
+    useEffect(() => {
+      for (const id of entryIds) {
+        if (id) void loadModelsFor(id);
+      }
+      // Table descriptions resolve their own credential, so their list is
+      // fetched separately — and only when that layer has a row to show.
+      if (tableDescriptionsEntryId) {
+        void loadModelsFor(tableDescriptionsEntryId, LAYER_TABLE_DESCRIPTIONS);
+      }
+      // loadModelsFor guards against repeats through requestedRef, so the
+      // only dependencies are which entries are selected and what they
+      // point at.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [connections, projectId, savedGeneration, tableDescriptionsEntryId]);
+  };
+
+  return {
+    modelsFor, needsReload, loadModelsFor, reloadModelsFor,
+    connectionUnsaved, connectionKeyOf: connectionKey, selectModel,
+    inheritAutofill, forgetAutofill, useAutoLoad,
+  };
+}
+
+export default useLiveLayerModels;

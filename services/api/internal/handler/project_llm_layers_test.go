@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1826,5 +1827,555 @@ func TestGetProjectLLMConfig_LeavesAStatedToggleAlone(t *testing.T) {
 	}
 	if got := env.Data.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; got != "false" {
 		t.Errorf("prompt_cache = %q, want the row's own \"false\"", got)
+	}
+}
+
+// --- the repoint guard -------------------------------------------------
+//
+// Repointing a connection does not touch the rows on it, and validation only
+// asks that a model be non-empty — so the write succeeded and every layer on
+// that entry asked the new endpoint for the old endpoint's model, on a
+// project that stayed runnable because rows are present and the version stamp
+// survives.
+
+// storedRowsProject is a configured project whose rows are ACTUALLY STORED,
+// which is the only fixture the repoint guard can be proven on: with no
+// stored rows there is nothing to strand, so a fixture without them passes
+// whether the guard exists or not.
+func storedRowsProject(t *testing.T, repo *mockProjectRepo) *models.Project {
+	t.Helper()
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "anthropic.claude-haiku-4-5-20251001-v1:0"}
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{"region": "us-east-1"}},
+	}
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer:     {ProviderID: llmlayer.DefaultProviderID, Model: "anthropic.claude-haiku-4-5-20251001-v1:0"},
+		llmlayer.LayerExploration: {ProviderID: llmlayer.DefaultProviderID, Model: "anthropic.claude-haiku-4-5-20251001-v1:0"},
+	}
+	p.LLMConfigVersion = llmlayer.ConfigVersion
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	return p
+}
+
+func TestUpdate_RefusesRepointingAProviderWithStoredRowsAndNamesTheLayers(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := storedRowsProject(t, repo)
+
+	w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "ollama", "config": {"base_url": "http://localhost:11434"}}]
+	}`)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, want := range []string{"default", llmlayer.DefaultLayer, llmlayer.LayerExploration} {
+		if !strings.Contains(body, want) {
+			t.Errorf("refusal %q must name %q so the user knows what to re-choose", body, want)
+		}
+	}
+
+	// And nothing moved: the measured defect left the project runnable on a
+	// model its new connection does not serve, so the stored document is the
+	// assertion that matters.
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if got := stored.LLMProviders[0].Provider; got != "bedrock" {
+		t.Errorf("stored provider = %q, want the write refused and bedrock kept", got)
+	}
+	if !stored.LLMConfigured() {
+		t.Error("the refused write must not un-configure the project")
+	}
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "anthropic.claude-haiku-4-5-20251001-v1:0" {
+		t.Errorf("stored default model = %q, want it untouched", got)
+	}
+}
+
+func TestUpdate_AcceptsARepointThatBringsTheRowsWithIt(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := storedRowsProject(t, repo)
+
+	// What the settings page sends: the new connection AND the models
+	// re-chosen for it, in one request.
+	w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "ollama", "config": {"base_url": "http://localhost:11434"}}],
+	  "layer_models": {
+	    "default": {"provider_id": "default", "model": "llama3.1:8b"},
+	    "exploration": {"provider_id": "default", "model": "llama3.1:8b"}
+	  }
+	}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if got := stored.LayerModels[llmlayer.LayerExploration].Model; got != "llama3.1:8b" {
+		t.Errorf("exploration model = %q, want the re-chosen one", got)
+	}
+}
+
+func TestUpdate_RepointGuardDoesNotRefuseWritesItHasNoBusinessWith(t *testing.T) {
+	cases := []struct{ name, body string }{
+		{
+			// No row names it, so no model is invalidated.
+			"repointing an entry no layer uses",
+			`{"llm_providers":[
+			   {"id":"default","provider":"bedrock","config":{"region":"us-east-1"}},
+			   {"id":"spare","provider":"ollama"}
+			 ]}`,
+		},
+		{
+			// A region reaches the same catalogue. Refusing it would reject
+			// providers-only writes that are correct today.
+			"changing only a region",
+			`{"llm_providers":[{"id":"default","provider":"bedrock","config":{"region":"eu-west-1"}}]}`,
+		},
+		{
+			"adding a secondary entry and touching nothing else",
+			`{"llm_providers":[
+			   {"id":"default","provider":"bedrock","config":{"region":"us-east-1"}},
+			   {"id":"cheap","provider":"ollama"}
+			 ]}`,
+		},
+		{
+			"re-sending the stored entries unchanged",
+			`{"llm_providers":[{"id":"default","provider":"bedrock","config":{"region":"us-east-1"}}]}`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			repo := newMockProjectRepo()
+			h := NewProjectsHandler(repo, newMockDomainPackRepo())
+			p := storedRowsProject(t, repo)
+			if w := putProject(t, h, p.ID, c.body); w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// With no stored rows there is nothing to strand, and this is the state the
+// settings page opens in — connections stored, gated, unrunnable. The guard
+// must not close it.
+func TestUpdate_AProvidersOnlyWriteStillWorksWithNoStoredRows(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	w := putProject(t, h, p.ID, `{"llm_providers":[{"id":"default","provider":"bedrock"}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if len(stored.LLMProviders) != 1 {
+		t.Errorf("llm_providers = %+v, want the connection stored", stored.LLMProviders)
+	}
+	if stored.LLMConfigVersion != 0 {
+		t.Errorf("llm_config_version = %d, want 0 — no rows means unconfigured", stored.LLMConfigVersion)
+	}
+}
+
+func TestUpdate_RepointGuardFollowsTheEndpointAndRespectsARowsOwn(t *testing.T) {
+	// An endpoint serves its OWN model, so gaining or losing one on the entry
+	// redefines what the row's model describes.
+	t.Run("an endpoint appearing on an in-use entry", func(t *testing.T) {
+		repo := newMockProjectRepo()
+		h := NewProjectsHandler(repo, newMockDomainPackRepo())
+		p := storedRowsProject(t, repo)
+		w := putProject(t, h, p.ID, `{
+		  "llm_providers": [{"id":"default","provider":"bedrock","config":{"region":"us-east-1","endpoint_id":"arn:aws:bedrock:us-east-1:1:endpoint/x"}}]
+		}`)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+		}
+	})
+
+	// But a row naming its own endpoint resolves through that whatever the
+	// entry says — the row's config is merged OVER the entry's — so the
+	// entry's endpoint is not what this row's model was chosen against.
+	t.Run("a row carrying its own endpoint", func(t *testing.T) {
+		repo := newMockProjectRepo()
+		h := NewProjectsHandler(repo, newMockDomainPackRepo())
+		p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+		p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+		p.LLMProviders = []llmlayer.ProviderEntry{
+			{ID: llmlayer.DefaultProviderID, Provider: "bedrock"},
+		}
+		p.LayerModels = map[string]llmlayer.LayerModel{
+			llmlayer.DefaultLayer: {
+				ProviderID: llmlayer.DefaultProviderID,
+				Model:      "opus",
+				Config:     map[string]string{"endpoint_id": "arn:aws:bedrock:us-east-1:1:endpoint/own"},
+			},
+		}
+		p.LLMConfigVersion = llmlayer.ConfigVersion
+		if err := repo.Create(context.Background(), p); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		w := putProject(t, h, p.ID, `{
+		  "llm_providers": [{"id":"default","provider":"bedrock","config":{"endpoint_id":"arn:aws:bedrock:us-east-1:1:endpoint/other"}}]
+		}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+// A document written before the entries were materialised has rows and no
+// stored entries; its rows resolve through the entries synthesised from the
+// legacy fields. Comparing against the empty slice would call that case
+// "nothing changed" and let the repoint through.
+func TestUpdate_RepointGuardSeesSynthesisedEntries(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	p.LLMConfigVersion = llmlayer.ConfigVersion
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	w := putProject(t, h, p.ID, `{"llm_providers":[{"id":"default","provider":"ollama"}]}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- per-half seeding --------------------------------------------------
+//
+// Seeding only while BOTH halves were empty meant storing either one stood
+// the other's seed down permanently: a legacy project whose connections had
+// been written that way lost the pre-filled model the seed exists to let
+// someone review, and had to pick one nobody had chosen.
+
+func getLLMConfig(t *testing.T, h *ProjectsHandler, id string) projectLLMConfigResponse {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/api/v1/projects/"+id+"/llm/config", nil)
+	req.SetPathValue("id", id)
+	w := httptest.NewRecorder()
+	h.GetProjectLLMConfig(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET llm/config = %d: %s", w.Code, w.Body.String())
+	}
+	var env struct {
+		Data projectLLMConfigResponse `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v (%s)", err, w.Body.String())
+	}
+	return env.Data
+}
+
+func TestGetProjectLLMConfig_SeedsTheRowsWhenOnlyTheConnectionsAreStored(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus", Config: map[string]string{"region": "us-east-1"}}
+	// Connections stored, no rows — reachable through the documented
+	// two-step, and the state a providers-only write leaves behind.
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{"region": "us-east-1"}},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if cfg.SeededProviders {
+		t.Error("the connections are stored — they must not be reported as seeded")
+	}
+	if !cfg.SeededLayerModels {
+		t.Fatal("the rows must still be seeded, or the legacy model is lost with nothing to restore it from")
+	}
+	if got := cfg.LayerModels[llmlayer.DefaultLayer].Model; got != "opus" {
+		t.Errorf("seeded default model = %q, want the legacy model pre-filled for review", got)
+	}
+	if !cfg.Seeded {
+		t.Error("seeded must stay true while either half is derived")
+	}
+}
+
+func TestGetProjectLLMConfig_SeedsTheConnectionsWhenOnlyTheRowsAreStored(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	p.LLMConfigVersion = llmlayer.ConfigVersion
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if !cfg.SeededProviders {
+		t.Fatal("with no stored entries the connections must be seeded, or the form has nothing to show")
+	}
+	if cfg.SeededLayerModels {
+		t.Error("the rows are stored — they must not be reported as seeded")
+	}
+}
+
+// The seeded default row names the reserved entry, and the legacy model was
+// chosen for whatever project.llm pointed at. Where stored connections have
+// since moved off that provider, pre-filling it would offer one provider's
+// model id against another's endpoint.
+func TestGetProjectLLMConfig_WithholdsASeededModelFromADifferentProvider(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "anthropic.claude-haiku-4-5-20251001-v1:0"}
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "ollama", Config: map[string]string{"base_url": "http://localhost:11434"}},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if cfg.SeededLayerModels {
+		t.Errorf("a Bedrock model id must not be pre-filled against an Ollama connection: %+v", cfg.LayerModels)
+	}
+	if len(cfg.LayerModels) != 0 {
+		t.Errorf("layer_models = %+v, want empty so the user picks", cfg.LayerModels)
+	}
+}
+
+func TestGetProjectLLMConfig_SeedsNeitherHalfOnceBothAreStored(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if cfg.Seeded || cfg.SeededProviders || cfg.SeededLayerModels {
+		t.Errorf("a fully stored configuration is not seeded: %+v", cfg)
+	}
+}
+
+// --- the conditional write ---------------------------------------------
+//
+// Any client-side guard is computed from state that may be stale: two tabs
+// open, one loaded before the other configured the project, and the first can
+// still write a configuration over the second's.
+
+func TestUpdate_RevisionBumpsOnAChangeAndNotOtherwise(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if p.LLMConfigRevision != 0 {
+		t.Fatalf("a project with no LLM configuration starts at %d, want 0", p.LLMConfigRevision)
+	}
+
+	cfgBody := `{
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "opus"}}
+	}`
+	if w := putProject(t, h, p.ID, cfgBody); w.Code != http.StatusOK {
+		t.Fatalf("first write: %s", w.Body.String())
+	}
+	first, _ := repo.GetByID(context.Background(), p.ID)
+	if first.LLMConfigRevision != 1 {
+		t.Fatalf("revision after the first LLM write = %d, want 1", first.LLMConfigRevision)
+	}
+
+	// Pressing Save without editing anything must not move the pin —
+	// otherwise it refuses another editor's pending save over a change
+	// nobody made.
+	if w := putProject(t, h, p.ID, cfgBody); w.Code != http.StatusOK {
+		t.Fatalf("re-save: %s", w.Body.String())
+	}
+	again, _ := repo.GetByID(context.Background(), p.ID)
+	if again.LLMConfigRevision != 1 {
+		t.Errorf("revision after re-saving the same configuration = %d, want 1", again.LLMConfigRevision)
+	}
+
+	// An unrelated edit is not a configuration change either.
+	if w := putProject(t, h, p.ID, `{"name": "renamed"}`); w.Code != http.StatusOK {
+		t.Fatalf("rename: %s", w.Body.String())
+	}
+	renamed, _ := repo.GetByID(context.Background(), p.ID)
+	if renamed.LLMConfigRevision != 1 {
+		t.Errorf("revision after a rename = %d, want 1", renamed.LLMConfigRevision)
+	}
+
+	// A real change moves it.
+	if w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`); w.Code != http.StatusOK {
+		t.Fatalf("model change: %s", w.Body.String())
+	}
+	moved, _ := repo.GetByID(context.Background(), p.ID)
+	if moved.LLMConfigRevision != 2 {
+		t.Errorf("revision after a model change = %d, want 2", moved.LLMConfigRevision)
+	}
+}
+
+func TestUpdate_RefusesASaveMadeAgainstAStaleRevision(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	// Editor A loads the project.
+	loaded := getLLMConfig(t, h, p.ID)
+
+	// Editor B saves first, moving the revision.
+	if w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {
+	    "default": {"provider_id": "default", "model": "opus"},
+	    "exploration": {"provider_id": "default", "model": "sonnet"}
+	  }
+	}`); w.Code != http.StatusOK {
+		t.Fatalf("editor B: %s", w.Body.String())
+	}
+
+	// Editor A saves the configuration it was holding, which does not know
+	// about B's override.
+	w := putProject(t, h, p.ID, fmt.Sprintf(`{
+	  "if_llm_config_revision": %d,
+	  "llm_providers": [{"id": "default", "provider": "ollama"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "llama3.1:8b"}}
+	}`, loaded.Revision))
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "reload") {
+		t.Errorf("the refusal %q must tell the user to reload", w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if got := stored.LayerModels[llmlayer.LayerExploration].Model; got != "sonnet" {
+		t.Errorf("editor B's override = %q, want it survived the stale save", got)
+	}
+	if got := stored.LLMProviders[0].Provider; got != "bedrock" {
+		t.Errorf("stored provider = %q, want the stale save refused", got)
+	}
+}
+
+func TestUpdate_AppliesASaveAtTheCurrentRevision(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+	loaded := getLLMConfig(t, h, p.ID)
+
+	w := putProject(t, h, p.ID, fmt.Sprintf(`{
+	  "if_llm_config_revision": %d,
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`, loaded.Revision))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "sonnet" {
+		t.Errorf("default model = %q, want the accepted write", got)
+	}
+}
+
+// Absent from the body there is no assertion to check, so every client that
+// predates the pin keeps working exactly as before.
+func TestUpdate_WithoutAPinBehavesAsItAlwaysHas(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+	if w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+}
+
+// A pin alongside an edit this write cannot disturb must not turn an
+// unrelated change into a 409.
+func TestUpdate_APinOnANonLLMWriteIsNotChecked(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	w := putProject(t, h, p.ID, `{"name": "renamed", "if_llm_config_revision": 99}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+}
+
+// Server-owned. A client that round-trips GET /projects/{id} into a PUT sends
+// it back, and honouring that would let the stale copy assert its own
+// revision and defeat the guard.
+func TestUpdate_ABodySuppliedRevisionIsIgnored(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	if w := putProject(t, h, p.ID, `{
+	  "llm_config_revision": 500,
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if stored.LLMConfigRevision >= 500 {
+		t.Errorf("revision = %d, want the body's value ignored and the server's own bump applied", stored.LLMConfigRevision)
+	}
+}
+
+func TestUpdate_ARevisionPinThatIsNotANumberIsRefused(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	w := putProject(t, h, p.ID, `{
+	  "if_llm_config_revision": "one",
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+}
+
+// The gate is what keeps an unrunnable project from starting work, and none
+// of this moves it.
+func TestUpdate_ConnectionsWithNoRowsStayGated(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if w := putProject(t, h, p.ID, `{"llm_providers":[{"id":"default","provider":"bedrock"}]}`); w.Code != http.StatusOK {
+		t.Fatalf("providers-only write: %s", w.Body.String())
+	}
+
+	req := httptest.NewRequest("GET", "/api/v1/projects/"+p.ID, nil)
+	req.SetPathValue("id", p.ID)
+	w := httptest.NewRecorder()
+	h.Get(w, req)
+	var env struct {
+		Data models.Project `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !env.Data.LLMConfigRequired {
+		t.Error("llm_config_required = false — a project with no models must stay behind the settings gate")
+	}
+	if env.Data.LLMConfigured() {
+		t.Error("a project with connections and no rows must not report as configured")
 	}
 }

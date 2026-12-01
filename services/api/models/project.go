@@ -89,6 +89,21 @@ type Project struct {
 	// settings, where the values are pre-filled from the legacy fields.
 	// Resolve it with LLMConfigured, never by comparing the field.
 	LLMConfigVersion int `bson:"llm_config_version,omitempty" json:"llm_config_version,omitempty"`
+	// LLMConfigRevision is a monotonic counter bumped by every accepted write
+	// that CHANGES llm_providers or layer_models. It exists so a save can be
+	// made conditional on the configuration the editor was looking at.
+	//
+	// Separate from LLMConfigVersion, which is a vocabulary generation: that
+	// is 0 or ConfigVersion and says whether the project has been configured
+	// at all, so it cannot tell two configurations apart and cannot serve as
+	// a pin.
+	//
+	// Server-owned. A client that round-trips GET /projects/{id} into a PUT
+	// sends it back, and honouring that would let the stale copy assert its
+	// own revision and defeat the guard — so the update handler never copies
+	// it from a request body. The same defence domain_packs applies to its
+	// revision and to _id.
+	LLMConfigRevision int `bson:"llm_config_revision,omitempty" json:"llm_config_revision,omitempty"`
 
 	// LLMConfigRequired is a READ-TIME flag (never stored, bson:"-") telling
 	// the dashboard that this project has not been configured for per-layer

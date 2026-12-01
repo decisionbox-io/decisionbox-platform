@@ -76,6 +76,11 @@ type Project struct {
 	// settings, where the values are pre-filled from the legacy fields.
 	// Resolve it with LLMConfigured, never by comparing the field.
 	LLMConfigVersion int `bson:"llm_config_version,omitempty" json:"llm_config_version,omitempty"`
+	// LLMConfigRevision is the API's conditional-write pin for the per-layer
+	// configuration. The agent never writes it and resolves nothing from it;
+	// it is decoded so the two copies of this document do not drift, which is
+	// the same reason the rest of the LLM fields are duplicated here.
+	LLMConfigRevision int `bson:"llm_config_revision,omitempty" json:"llm_config_revision,omitempty"`
 
 	Profile map[string]interface{} `bson:"profile,omitempty" json:"profile,omitempty"`
 
