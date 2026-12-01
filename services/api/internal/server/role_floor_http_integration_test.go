@@ -179,9 +179,15 @@ func TestInteg_RoleFloors_FeedbackRecordsAreAdminOnly(t *testing.T) {
 		})
 	}
 
+	// An admin clears the ROLE gate — which is what this test is about. The
+	// answer here is 404 rather than 200 because no discovery is stored for
+	// this run, and the handler fails closed when it cannot resolve the
+	// project these rows belong to. The one thing it must not be is 403.
 	srv := serverAs(t, "admin-1", "admin")
-	if got := do(t, srv, "GET", path, ""); got != http.StatusOK {
-		t.Errorf("GET %s = %d for an admin, want 200", path, got)
+	if got := do(t, srv, "GET", path, ""); got == http.StatusForbidden {
+		t.Errorf("GET %s = 403 for an admin — the role gate should admit them", path)
+	} else if got != http.StatusNotFound {
+		t.Errorf("GET %s = %d for an admin on a run with no stored discovery, want 404", path, got)
 	}
 
 	noPrincipal := serverAs(t, "")

@@ -50,14 +50,20 @@ func NewFeedbackHandler(repo database.FeedbackRepo, discoveries database.Discove
 // a caller that wanted to reach a restricted project would simply name an
 // open one.
 //
-// A run with no stored discovery is allowed through. There is no project to
-// authorise against, and nothing to reach either: the agent resolves feedback
-// only for discoveries it loads, so a row keyed to a run that has none is
-// never read back into a prompt, and the read returns an empty list.
+// A run with no stored discovery is treated differently by the two:
+//
+//   - a WRITE is allowed. There is no project to authorise against, and the
+//     row is inert — the agent resolves feedback only for discoveries it
+//     loads — and a run's discovery document may simply not have landed yet.
+//   - a READ is refused, because a missing parent does NOT mean there are no
+//     rows: retireDiscovery deletes a superseded attempt's discovery document
+//     and leaves its feedback behind, so rows outlive the document that names
+//     their project. Serving them with nothing to authorise against is how an
+//     admin of another org would read them.
 //
 // Safe where auth is disabled: NoAuthProvider injects an admin principal whose
 // org matches, and CanAccessProject admits admin outright.
-func (h *FeedbackHandler) mayReachRunsFeedback(w http.ResponseWriter, r *http.Request, runID string) bool {
+func (h *FeedbackHandler) mayReachRunsFeedback(w http.ResponseWriter, r *http.Request, runID string, orphanOK bool) bool {
 	if h.discoveries == nil || h.projects == nil {
 		return true
 	}
@@ -69,7 +75,13 @@ func (h *FeedbackHandler) mayReachRunsFeedback(w http.ResponseWriter, r *http.Re
 		return false
 	}
 	if disc == nil || disc.ProjectID == "" {
-		return true
+		if orphanOK {
+			return true
+		}
+		// Fail closed: there is no project to check these rows against, and
+		// they may well exist.
+		writeError(w, http.StatusNotFound, "no discovery is stored for this run")
+		return false
 	}
 
 	proj, err := h.projects.GetByID(ctx, disc.ProjectID)
@@ -153,7 +165,7 @@ func (h *FeedbackHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "comment is too long")
 		return
 	}
-	if !h.mayReachRunsFeedback(w, r, runID) {
+	if !h.mayReachRunsFeedback(w, r, runID, true) {
 		return
 	}
 
@@ -227,7 +239,7 @@ func (h *FeedbackHandler) Withdraw(w http.ResponseWriter, r *http.Request) {
 	if !body.valid(w) {
 		return
 	}
-	if !h.mayReachRunsFeedback(w, r, runID) {
+	if !h.mayReachRunsFeedback(w, r, runID, true) {
 		return
 	}
 
@@ -251,7 +263,10 @@ func (h *FeedbackHandler) Withdraw(w http.ResponseWriter, r *http.Request) {
 // GET /api/v1/discoveries/{runId}/feedback/records
 func (h *FeedbackHandler) ListRecords(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runId")
-	if !h.mayReachRunsFeedback(w, r, runID) {
+	// orphanOK=false: these rows name every reader and carry their text, and
+	// they outlive the discovery document that says which project they belong
+	// to. Unauthorisable means refused.
+	if !h.mayReachRunsFeedback(w, r, runID, false) {
 		return
 	}
 

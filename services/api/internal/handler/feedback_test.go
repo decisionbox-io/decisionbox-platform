@@ -574,6 +574,24 @@ func TestFeedbackHandler_Submit_IgnoresTheBodysProjectID(t *testing.T) {
 	}
 }
 
+func TestFeedbackHandler_ListRecords_RefusedWhenTheDiscoveryIsGone(t *testing.T) {
+	// A missing discovery document does NOT mean there are no rows:
+	// retireDiscovery deletes a superseded attempt's document and leaves its
+	// feedback behind, so these rows outlive the only thing that says which
+	// project — and therefore which org — they belong to. With nothing to
+	// authorise against, serving them is how another org's admin reads them.
+	h := NewFeedbackHandler(newMockFeedbackRepo(), newMockDiscoveryRepo(), newMockProjectRepo())
+	req, w := feedbackReq("GET", "", "")
+	req = asRole(req, "admin-1", "admin")
+	h.ListRecords(w, req)
+	if w.Code == http.StatusOK {
+		t.Fatal("records served for a run with no stored discovery — nothing authorised them")
+	}
+	if w.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", w.Code)
+	}
+}
+
 func TestFeedbackHandler_Writes_AllowedForARunWithNoStoredDiscovery(t *testing.T) {
 	// Nothing to authorise against, and nothing to reach: the agent resolves
 	// feedback only for discoveries it loads, so a row keyed to a run with
