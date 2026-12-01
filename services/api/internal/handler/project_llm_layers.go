@@ -952,8 +952,7 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 		// first write after it is enabled or changed moves what every client
 		// is shown. Skipping the bump here left a client holding the old
 		// revision able to pass a precondition against a configuration it
-		// has never seen.
-		bumpLLMConfigRevision(existing, before.fingerprint)
+		// has never seen. The advance itself happens in the write.
 		return true, nil
 	}
 
@@ -1035,9 +1034,6 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 		// Outside the configured-only branch above: on a project with no
 		// stored rows that branch does not run at all, and yet the legacy
 		// write has just moved the values the settings page is shown. The
-		// fingerprint covers those, so this is the bump that keeps a pin
-		// honest there.
-		bumpLLMConfigRevision(existing, before.fingerprint)
 		return true, nil
 	}
 
@@ -1110,7 +1106,6 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 
 	stampLLMConfigVersion(existing)
 	dualWriteLegacyLLM(existing)
-	bumpLLMConfigRevision(existing, before.fingerprint)
 
 	if !providersSent {
 		return true, nil
@@ -1220,9 +1215,25 @@ func captureLLMPreMergeState(p *models.Project, pin *int) llmPreMergeState {
 	}
 }
 
-// llmConfigChanged reports whether this request moved the configuration, so
-// the write can advance the revision inside its own atomic update.
-func llmConfigChanged(p *models.Project, before llmPreMergeState) bool {
+// llmConfigAdvances reports whether the write should advance the revision.
+//
+// On a real change, and only on a real change — deliberately, because the two
+// alternatives are mutually exclusive and this is the one that serves users.
+//
+// Advancing on every write that NAMES an LLM field, pinned or not, would also
+// be defensible: such a request was composed from a read this handler cannot
+// reconcile atomically, so if the configuration moved in between, the write
+// lands with the older one and publishes it under a revision an editor
+// already holds. But the cost falls on the wrong person. A client that sends
+// no pin has opted out of concurrency control; making its no-op write bump
+// the revision hands a 409 to every OTHER editor for a change nobody made,
+// and "reload and re-apply" is then a lie. A round trip of GET /llm/config
+// into a PUT — which is exactly what a careful API client does — is such a
+// no-op.
+//
+// So an unpinned client gets what it asked for and no more, and a pinned one
+// is told the truth. That is the trade.
+func llmConfigAdvances(p *models.Project, before llmPreMergeState) bool {
 	return llmConfigFingerprint(p) != before.fingerprint
 }
 
@@ -1261,14 +1272,10 @@ func llmConfigFingerprint(p *models.Project) string {
 		return llmlayer.NormalizeProviderID(entries[i].ID) < llmlayer.NormalizeProviderID(entries[j].ID)
 	})
 	for _, e := range entries {
-		b.WriteString(llmlayer.NormalizeProviderID(e.ID))
-		b.WriteString("\x00")
-		b.WriteString(e.Label)
-		b.WriteString("\x00")
-		b.WriteString(e.Provider)
-		b.WriteString("\x00")
+		writeCounted(&b, llmlayer.NormalizeProviderID(e.ID))
+		writeCounted(&b, e.Label)
+		writeCounted(&b, e.Provider)
 		writeSortedConfig(&b, e.Config)
-		b.WriteString("\x01")
 	}
 	b.WriteString("\x02")
 	// With no stored rows, the settings page is shown the SEED — derived from
@@ -1281,37 +1288,28 @@ func llmConfigFingerprint(p *models.Project) string {
 	// resolved rows on every configured write, so including them there would
 	// count the same change twice.
 	if len(p.LayerModels) == 0 {
-		b.WriteString(p.LLM.Provider)
-		b.WriteString("\x00")
-		b.WriteString(p.LLM.Model)
-		b.WriteString("\x00")
+		writeCounted(&b, p.LLM.Provider)
+		writeCounted(&b, p.LLM.Model)
 		writeSortedConfig(&b, p.LLM.Config)
 		// SeedFromLegacy carries these two onto the derived default row, so a
 		// legacy write that turns caching off changes the pre-filled value of
 		// a control on screen. Without them in here, a page opened before
 		// that write could save its old pre-fill against a pin the server
 		// still accepted and turn caching back on.
-		b.WriteString("\x00")
-		b.WriteString(boolPointerKey(p.PromptCacheEnabled))
-		b.WriteString("\x00")
-		b.WriteString(boolPointerKey(p.ReasoningEnabled))
+		writeCounted(&b, boolPointerKey(p.PromptCacheEnabled))
+		writeCounted(&b, boolPointerKey(p.ReasoningEnabled))
 		if blurb := p.BlurbLLM; blurb != nil {
-			b.WriteString(blurb.Provider)
-			b.WriteString("\x00")
-			b.WriteString(blurb.Model)
-			b.WriteString("\x00")
+			writeCounted(&b, blurb.Provider)
+			writeCounted(&b, blurb.Model)
 			writeSortedConfig(&b, blurb.Config)
 		}
 		b.WriteString("\x03")
 	}
 	for _, key := range sortedLayerKeys(p.LayerModels) {
 		lm := p.LayerModels[key]
-		b.WriteString(key)
-		b.WriteString("\x00")
-		b.WriteString(llmlayer.NormalizeProviderID(lm.ProviderID))
-		b.WriteString("\x00")
-		b.WriteString(lm.Model)
-		b.WriteString("\x00")
+		writeCounted(&b, key)
+		writeCounted(&b, llmlayer.NormalizeProviderID(lm.ProviderID))
+		writeCounted(&b, lm.Model)
 		// RESOLVED, not raw, for the default row's two toggles.
 		//
 		// GET /llm/config states them explicitly on that row whatever the
@@ -1323,7 +1321,6 @@ func llmConfigFingerprint(p *models.Project) string {
 		// added the stated keys and bumped the revision for a change nobody
 		// made (a 409 nobody earned).
 		writeSortedConfig(&b, resolvedRowConfig(p, key, lm))
-		b.WriteString("\x01")
 	}
 	return b.String()
 }
@@ -1363,24 +1360,26 @@ func writeSortedConfig(b *strings.Builder, cfg map[string]string) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	b.WriteString(strconv.Itoa(len(keys)))
+	b.WriteString(":")
 	for _, k := range keys {
-		b.WriteString(k)
-		b.WriteString("=")
-		b.WriteString(cfg[k])
-		b.WriteString("\x1f")
+		writeCounted(b, k)
+		writeCounted(b, cfg[k])
 	}
 }
 
-// bumpLLMConfigRevision advances the conditional-write pin when this write
-// actually changed the configuration.
+// writeCounted length-prefixes a string, so no value can impersonate a
+// delimiter.
 //
-// Only on a real change, so pressing Save without editing anything does not
-// refuse another editor's pending save.
-func bumpLLMConfigRevision(p *models.Project, before string) {
-	if llmConfigFingerprint(p) == before {
-		return
-	}
-	p.LLMConfigRevision++
+// Config keys and values are arbitrary — a base_url, a model id, a PEM
+// certificate — and joining them with separators meant a value containing one
+// could fingerprint identically to a map with an extra field. An accepted
+// edit would then change the stored configuration without invalidating any
+// pin, which is the one thing this fingerprint exists to prevent.
+func writeCounted(b *strings.Builder, s string) {
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteString(":")
+	b.WriteString(s)
 }
 
 // llmConfigRevisionConflict reports a save made against a configuration that
@@ -1556,10 +1555,15 @@ func applyLLMLayerCreate(w http.ResponseWriter, r *http.Request, p *models.Proje
 	dualWriteLegacyLLM(p)
 	// A created project's configuration is its first revision, so an editor
 	// that loads it straight away has a pin to send back. Compared against an
-	// EMPTY project rather than the empty string, so a project created with
-	// no LLM configuration at all — or one whose derived seed was just
-	// rejected above — is left at revision 0 with nothing to pin.
-	bumpLLMConfigRevision(p, llmConfigFingerprint(&models.Project{}))
+	// EMPTY project, so a project created with no LLM configuration at all —
+	// or one whose derived seed was just rejected above — is left at 0 with
+	// nothing to pin.
+	//
+	// Create writes the document outright rather than merging onto a stored
+	// one, so there is no atomic increment to defer to here.
+	if llmConfigFingerprint(p) != llmConfigFingerprint(&models.Project{}) {
+		p.LLMConfigRevision = 1
+	}
 	return true
 }
 

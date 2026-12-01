@@ -82,7 +82,14 @@ func GetPrompts(projectRepo database.ProjectRepo, domainPackRepo database.Domain
 			pack, err := domainPackRepo.GetBySlug(r.Context(), p.Domain)
 			if err == nil && pack != nil {
 				SeedProjectPrompts(p, pack)
-				if err := projectRepo.Update(r.Context(), id, p); err != nil {
+				// Prompts only: this path writes the whole project document
+				// from a read taken on a GET, so replaying its copy of the
+				// LLM configuration would restore the old providers and
+				// models under a newer revision — and the pin would then
+				// vouch for a configuration nobody saved.
+				if err := projectRepo.UpdateProjectWrite(r.Context(), id, p, database.ProjectWriteOptions{
+					LeaveLLMConfigAlone: true,
+				}); err != nil {
 					apilog.WithError(err).Warn("failed to seed project prompts")
 				}
 			}
@@ -110,9 +117,11 @@ func UpdatePrompts(projectRepo database.ProjectRepo) http.HandlerFunc {
 			return
 		}
 
-		// Update via project repo
+		// Update via project repo. Prompts only — see the seeding path above.
 		p.Prompts = &prompts
-		if err := projectRepo.Update(r.Context(), id, p); err != nil {
+		if err := projectRepo.UpdateProjectWrite(r.Context(), id, p, database.ProjectWriteOptions{
+			LeaveLLMConfigAlone: true,
+		}); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to update prompts: "+err.Error())
 			return
 		}

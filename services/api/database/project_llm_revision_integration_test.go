@@ -201,3 +201,44 @@ func TestInteg_ProjectWrite_StillWritesTheConfigurationByDefault(t *testing.T) {
 		t.Errorf("model = %q, want the plain Update to have written it", got)
 	}
 }
+
+// The revision a write REPORTS must be the one it stored. Computing it in two
+// layers meant a successful save reported one ahead of the truth, and the
+// next save pinned to it got a conflict it had not earned.
+func TestInteg_ProjectWrite_ReportsTheStoredRevision(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+	p := revisionFixture(t, repo, "revision-reported")
+
+	for i, model := range []string{"sonnet", "haiku", "opus-2"} {
+		p.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{
+			ProviderID: llmlayer.DefaultProviderID, Model: model,
+		}
+		if err := repo.UpdateProjectWrite(ctx, p.ID, p, ProjectWriteOptions{
+			AdvanceLLMConfigRevision: true,
+		}); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		stored, err := repo.GetByID(ctx, p.ID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		if p.LLMConfigRevision != stored.LLMConfigRevision {
+			t.Fatalf("write %d reported revision %d while %d is stored",
+				i, p.LLMConfigRevision, stored.LLMConfigRevision)
+		}
+		if p.LLMConfigRevision != i+1 {
+			t.Fatalf("write %d reported revision %d, want %d — one per change",
+				i, p.LLMConfigRevision, i+1)
+		}
+
+		// And a write pinned to what the last one reported is accepted,
+		// which is the sequence a settings page performs.
+		pin := p.LLMConfigRevision
+		if err := repo.UpdateProjectWrite(ctx, p.ID, p, ProjectWriteOptions{
+			ExpectLLMConfigRevision: &pin,
+		}); err != nil {
+			t.Fatalf("a write pinned to the reported revision = %v, want it applied", err)
+		}
+	}
+}

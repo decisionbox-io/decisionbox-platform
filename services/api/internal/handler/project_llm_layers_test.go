@@ -3023,3 +3023,135 @@ func TestUpdate_AManagedPresetChangeMovesTheRevision(t *testing.T) {
 		t.Errorf("revision stayed at %d while the preset replaced the configuration", before.Revision)
 	}
 }
+
+// --- review round 4 ---------------------------------------------------
+
+// The revision was computed in two layers: the handler incremented its
+// in-memory copy and the write incremented the stored one, so a successful
+// save reported a revision one ahead of the truth and the next save pinned to
+// it got a conflict it had not earned — the exact failure this whole change
+// exists to prevent.
+func TestUpdate_ReportsTheRevisionTheWriteProduced(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Save, then save again pinned to what the first save reported. The
+	// second must be accepted: a dashboard does exactly this.
+	w := putProject(t, h, p.ID, `{
+	  "if_llm_config_revision": 0,
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "opus"}}
+	}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("first save: %s", w.Body.String())
+	}
+	var env struct {
+		Data models.Project `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	reported := env.Data.LLMConfigRevision
+	stored := getLLMConfig(t, h, p.ID).Revision
+	if reported != stored {
+		t.Fatalf("the save reported revision %d while %d is stored", reported, stored)
+	}
+
+	w = putProject(t, h, p.ID, fmt.Sprintf(`{
+	  "if_llm_config_revision": %d,
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`, reported))
+	if w.Code != http.StatusOK {
+		t.Fatalf("the second save pinned to what the first reported = %d, want 200: %s", w.Code, w.Body.String())
+	}
+}
+
+// managedai.Apply replaces the configuration with the gateway preset on EVERY
+// write, named or not — so omitting the LLM fields from a write that named
+// none discarded the preset the response then claimed, and the next write saw
+// a change and bumped the revision all over again.
+func TestUpdate_AManagedWriteStillPersistsTheGatewayPreset(t *testing.T) {
+	t.Setenv(managedai.EnvGatewayURL, "https://ai.example.com/v1")
+	t.Setenv(managedai.EnvAnalysisModel, "decisionbox-analysis-model")
+	t.Setenv(managedai.EnvBlurbModel, "decisionbox-blurb-model")
+	t.Setenv(managedai.EnvEmbedModel, "decisionbox-embed-model")
+	managedai.Load()
+	t.Cleanup(func() {
+		t.Setenv(managedai.EnvGatewayURL, "")
+		managedai.Load()
+	})
+
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if w := putProject(t, h, p.ID, `{"name": "renamed"}`); w.Code != http.StatusOK {
+		t.Fatalf("rename: %s", w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if stored.LLM.Model == "opus" {
+		t.Errorf("stored model = %q, want the gateway preset persisted rather than discarded", stored.LLM.Model)
+	}
+	first := stored.LLMConfigRevision
+
+	// And a second rename changes nothing, so it moves nothing.
+	if w := putProject(t, h, p.ID, `{"name": "renamed again"}`); w.Code != http.StatusOK {
+		t.Fatalf("second rename: %s", w.Body.String())
+	}
+	stored, _ = repo.GetByID(context.Background(), p.ID)
+	if stored.LLMConfigRevision != first {
+		t.Errorf("revision %d -> %d on a second rename, want the preset already stored and nothing to move",
+			first, stored.LLMConfigRevision)
+	}
+}
+
+// Config keys and values are arbitrary — a base_url, a model id, a PEM
+// certificate — so joining them with separators let a value containing one
+// fingerprint identically to a map with an extra field. An accepted edit
+// would then change the stored configuration without invalidating any pin.
+func TestLLMConfigFingerprint_CannotBeForgedByAValue(t *testing.T) {
+	withOneKey := &models.Project{}
+	withOneKey.LLMProviders = []llmlayer.ProviderEntry{{
+		ID: llmlayer.DefaultProviderID, Provider: "openai",
+		Config: map[string]string{"base_url": "https://a\x1fextra\x1fhttps://b"},
+	}}
+	withOneKey.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "m"},
+	}
+
+	withTwoKeys := &models.Project{}
+	withTwoKeys.LLMProviders = []llmlayer.ProviderEntry{{
+		ID: llmlayer.DefaultProviderID, Provider: "openai",
+		Config: map[string]string{"base_url": "https://a", "extra": "https://b"},
+	}}
+	withTwoKeys.LayerModels = withOneKey.LayerModels
+
+	if llmConfigFingerprint(withOneKey) == llmConfigFingerprint(withTwoKeys) {
+		t.Error("two different configurations share a fingerprint, so an edit between them invalidates no pin")
+	}
+
+	// And the same configuration still fingerprints the same, whatever order
+	// its map was built in.
+	a := &models.Project{}
+	a.LLMProviders = []llmlayer.ProviderEntry{{
+		ID: llmlayer.DefaultProviderID, Provider: "openai",
+		Config: map[string]string{"base_url": "u", "env_var": "DBX_LLM_X", "auth_method": "api_key"},
+	}}
+	b := &models.Project{}
+	b.LLMProviders = []llmlayer.ProviderEntry{{
+		ID: llmlayer.DefaultProviderID, Provider: "openai",
+		Config: map[string]string{"auth_method": "api_key", "env_var": "DBX_LLM_X", "base_url": "u"},
+	}}
+	if llmConfigFingerprint(a) != llmConfigFingerprint(b) {
+		t.Error("the same configuration fingerprinted differently — every save would bump the revision")
+	}
+}

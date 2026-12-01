@@ -226,16 +226,6 @@ func revisionFilter(expected int) bson.M {
 	return bson.M{"$eq": expected}
 }
 
-// UpdateIfLLMConfigRevision writes only while the stored
-// llm_config_revision still equals expected.
-//
-// A revision of 0 is absent from the document — the field is omitempty in
-// bson, and every project written before the field existed has none — so the
-// filter has to accept both spellings of zero.
-func (r *ProjectRepository) UpdateIfLLMConfigRevision(ctx context.Context, id string, p *models.Project, expected int) error {
-	return r.update(ctx, id, p, revisionFilter(expected), ProjectWriteOptions{})
-}
-
 func (r *ProjectRepository) update(
 	ctx context.Context,
 	id string,
@@ -301,6 +291,27 @@ func (r *ProjectRepository) update(
 		filter["llm_config_revision"] = revisionPin
 	}
 
+	// FindOneAndUpdate rather than UpdateOne when the revision advances, so
+	// the value handed back is the one MongoDB STORED.
+	//
+	// Computing it in both layers was a real defect: the handler incremented
+	// its in-memory copy, the repository added one to that, and Mongo
+	// incremented the stored value once — so a successful save reported a
+	// revision one ahead of the truth and the next save pinned to it got a
+	// conflict it had not earned. One place decides, and it is the write.
+	if opts.AdvanceLLMConfigRevision {
+		stored, ferr := r.findOneAndUpdateRevision(ctx, oid, filter, update)
+		p.ID = id
+		if ferr != nil {
+			if errors.Is(ferr, mongo.ErrNoDocuments) {
+				return r.revisionMissOrConflict(ctx, oid, revisionPin)
+			}
+			return fmt.Errorf("update project: %w", ferr)
+		}
+		p.LLMConfigRevision = stored
+		return nil
+	}
+
 	result, err := r.col.UpdateOne(ctx, filter, update)
 	p.ID = id
 	p.LLMConfigRevision = revision
@@ -308,29 +319,49 @@ func (r *ProjectRepository) update(
 		return fmt.Errorf("update project: %w", err)
 	}
 	if result.MatchedCount == 0 {
-		// Either the project is gone or the revision moved under us. Tell the
-		// two apart, so a concurrent edit does not report as a missing
-		// project — the same distinction the Playbook repository draws.
-		if revisionPin != nil {
-			n, cerr := r.col.CountDocuments(ctx, bson.M{"_id": oid})
-			if cerr != nil {
-				// A timeout or a dropped connection is not a deleted
-				// project, and reporting one as the other sends the caller —
-				// and whoever reads the log — after the wrong thing.
-				return fmt.Errorf("update project: could not tell a revision conflict from a missing project: %w", cerr)
-			}
-			if n > 0 {
-				return ErrLLMConfigRevisionConflict
-			}
-		}
-		return fmt.Errorf("project not found")
-	}
-	// The caller's struct is its own JSON response, so it has to carry what
-	// the write actually produced rather than what it proposed.
-	if opts.AdvanceLLMConfigRevision {
-		p.LLMConfigRevision = revision + 1
+		return r.revisionMissOrConflict(ctx, oid, revisionPin)
 	}
 	return nil
+}
+
+// findOneAndUpdateRevision applies the update and returns the stored
+// llm_config_revision as it is AFTER it.
+func (r *ProjectRepository) findOneAndUpdateRevision(
+	ctx context.Context,
+	oid primitive.ObjectID,
+	filter, update bson.M,
+) (int, error) {
+	var after struct {
+		LLMConfigRevision int `bson:"llm_config_revision"`
+	}
+	err := r.col.FindOneAndUpdate(ctx, filter, update,
+		options.FindOneAndUpdate().
+			SetReturnDocument(options.After).
+			SetProjection(bson.M{"llm_config_revision": 1}),
+	).Decode(&after)
+	if err != nil {
+		return 0, err
+	}
+	return after.LLMConfigRevision, nil
+}
+
+// revisionMissOrConflict tells a project that is gone from one whose
+// revision moved under us, so a concurrent edit does not report as a missing
+// project — the same distinction the Playbook repository draws.
+func (r *ProjectRepository) revisionMissOrConflict(ctx context.Context, oid primitive.ObjectID, revisionPin bson.M) error {
+	if revisionPin != nil {
+		n, cerr := r.col.CountDocuments(ctx, bson.M{"_id": oid})
+		if cerr != nil {
+			// A timeout or a dropped connection is not a deleted project,
+			// and reporting one as the other sends the caller — and whoever
+			// reads the log — after the wrong thing.
+			return fmt.Errorf("update project: could not tell a revision conflict from a missing project: %w", cerr)
+		}
+		if n > 0 {
+			return ErrLLMConfigRevisionConflict
+		}
+	}
+	return fmt.Errorf("project not found")
 }
 
 // projectSetDocument renders the project as the document $set would receive,
