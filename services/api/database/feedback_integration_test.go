@@ -8,7 +8,6 @@ import (
 	"sync"
 	"testing"
 
-	goauth "github.com/decisionbox-io/decisionbox/libs/go-common/auth"
 	"github.com/decisionbox-io/decisionbox/services/api/models"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -118,8 +117,9 @@ func TestInteg_Feedback_UniqueIndexRejectsADuplicateRow(t *testing.T) {
 // --- migration ---
 
 // TestInteg_Feedback_MigrationFromTheSharedRecordSchema runs the migration
-// against a collection in exactly the state an existing deployment is in:
-// rows with no author, and the legacy three-field unique index.
+// against a collection in the state every existing deployment is in: carrying
+// the legacy three-field unique index, which InitDatabase created on every
+// startup and which rejects a second reader outright.
 //
 // It uses its OWN collection so it cannot be disturbed by the rest of this
 // package (which writes several rows per target, and so would make the legacy
@@ -130,19 +130,12 @@ func TestInteg_Feedback_MigrationFromTheSharedRecordSchema(t *testing.T) {
 	t.Cleanup(func() { _ = col.Drop(ctx) })
 	_ = col.Drop(ctx)
 
-	// --- the old world ---
+	// --- the old world: the unique index InitDatabase used to create ---
 	if _, err := col.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "discovery_id", Value: 1}}},
 		{Keys: legacyFeedbackTargetKey, Options: options.Index().SetUnique(true)},
 	}); err != nil {
 		t.Fatalf("create legacy indexes: %v", err)
-	}
-	if _, err := col.InsertOne(ctx, bson.M{
-		"project_id": "proj-fb", "discovery_id": "disc-mig",
-		"target_type": "insight", "target_id": "i-1", "rating": models.RatingLike,
-		"comment": "rated before ratings had authors",
-	}); err != nil {
-		t.Fatalf("seed legacy row: %v", err)
 	}
 
 	legacyName := indexNameForKey(t, ctx, col, legacyFeedbackTargetKey)
@@ -153,12 +146,6 @@ func TestInteg_Feedback_MigrationFromTheSharedRecordSchema(t *testing.T) {
 	// --- the migration ---
 	runMigration := func() {
 		t.Helper()
-		if _, err := col.UpdateMany(ctx,
-			bson.M{"user_id": bson.M{"$exists": false}},
-			bson.M{"$set": bson.M{"user_id": goauth.AnonymousSubject}},
-		); err != nil {
-			t.Fatalf("backfill: %v", err)
-		}
 		if err := dropLegacyIndexes(ctx, col, []bson.D{legacyFeedbackTargetKey}); err != nil {
 			t.Fatalf("drop legacy indexes: %v", err)
 		}
@@ -168,15 +155,6 @@ func TestInteg_Feedback_MigrationFromTheSharedRecordSchema(t *testing.T) {
 	}
 	runMigration()
 
-	// The unattributed row now has an owner.
-	var row bson.M
-	if err := col.FindOne(ctx, bson.M{"discovery_id": "disc-mig"}).Decode(&row); err != nil {
-		t.Fatalf("read back: %v", err)
-	}
-	if row["user_id"] != goauth.AnonymousSubject {
-		t.Errorf("user_id = %v, want %q", row["user_id"], goauth.AnonymousSubject)
-	}
-
 	// The legacy index is gone and the new one is there.
 	if n := indexNameForKey(t, ctx, col, legacyFeedbackTargetKey); n != "" {
 		t.Errorf("legacy unique index %q survived — a second reader is still rejected", n)
@@ -185,13 +163,14 @@ func TestInteg_Feedback_MigrationFromTheSharedRecordSchema(t *testing.T) {
 		t.Error("uq_feedback_target_user missing")
 	}
 
-	// Two readers can now both rate the migrated target.
+	// Two readers can now both rate one target, which the dropped index
+	// rejected outright.
 	for _, user := range []string{"alice", "bob"} {
 		if _, err := col.InsertOne(ctx, bson.M{
 			"discovery_id": "disc-mig", "target_type": "insight",
 			"target_id": "i-1", "user_id": user, "rating": models.RatingLike,
 		}); err != nil {
-			t.Fatalf("%s could not rate the migrated target: %v", user, err)
+			t.Fatalf("%s could not rate the target: %v", user, err)
 		}
 	}
 
@@ -236,62 +215,6 @@ func TestInteg_Feedback_DropLegacyIndexesOnAMissingCollection(t *testing.T) {
 	col := testDB.Collection("feedback_absent_scratch")
 	if err := dropLegacyIndexes(ctx, col, []bson.D{legacyFeedbackTargetKey}); err != nil {
 		t.Errorf("dropLegacyIndexes on a collection that does not exist: %v", err)
-	}
-}
-
-// --- backfilled rows behave as the issue asks ---
-
-func TestInteg_Feedback_BackfilledRowIsCountedAndOwnedByTheNoAuthCaller(t *testing.T) {
-	ctx := context.Background()
-	repo := NewFeedbackRepository(testDB)
-	col := testDB.Collection("feedback")
-
-	// A row as it looks after the backfill.
-	if _, err := col.InsertOne(ctx, bson.M{
-		"project_id": "proj-fb", "discovery_id": "disc-legacy",
-		"target_type": "insight", "target_id": "i-1",
-		"rating": models.RatingLike, "user_id": goauth.AnonymousSubject,
-	}); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-
-	// To an authenticated principal it is nobody's, but it counts.
-	entries, err := repo.ListByDiscovery(ctx, "disc-legacy", "alice")
-	if err != nil {
-		t.Fatalf("list as alice: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("entries = %d, want 1", len(entries))
-	}
-	if entries[0].Mine != nil {
-		t.Errorf("mine = %+v for alice, want null — nobody can claim a rating written before ratings had authors", entries[0].Mine)
-	}
-	if entries[0].Likes != 1 {
-		t.Errorf("likes = %d, want 1 — the rating must still count", entries[0].Likes)
-	}
-
-	// To the no-auth caller it is theirs, and re-rating updates it in place.
-	entries, err = repo.ListByDiscovery(ctx, "disc-legacy", goauth.AnonymousSubject)
-	if err != nil {
-		t.Fatalf("list as the no-auth subject: %v", err)
-	}
-	if entries[0].Mine == nil {
-		t.Fatal("mine = null for the no-auth caller — with authentication off there is one reader and the rating is theirs")
-	}
-
-	got, err := repo.Upsert(ctx, fbRating("disc-legacy", goauth.AnonymousSubject, "insight", "i-1", models.RatingDislike, "on reflection, no"))
-	if err != nil {
-		t.Fatalf("re-rate: %v", err)
-	}
-	if got.Likes != 0 || got.Dislikes != 1 {
-		t.Errorf("totals = %d/%d, want 0 like / 1 dislike — the re-rating should replace, not add a second row", got.Likes, got.Dislikes)
-	}
-	n, err := col.CountDocuments(ctx, bson.M{"discovery_id": "disc-legacy"})
-	if err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if n != 1 {
-		t.Errorf("rows = %d, want 1 — one human must not count twice", n)
 	}
 }
 
@@ -595,9 +518,8 @@ func hasIndexNamed(t *testing.T, ctx context.Context, col *mongo.Collection, nam
 // --- invariants ---
 
 func TestInteg_Feedback_UpsertRefusesARowWithNoAuthor(t *testing.T) {
-	// A row with no author is one nobody can claim or withdraw, and one that
-	// cannot be told apart from the pre-#606 rows the startup backfill exists
-	// to retire. It must not be writable.
+	// A row with no author is one nobody can claim or withdraw. It must not
+	// be writable.
 	ctx := context.Background()
 	repo := NewFeedbackRepository(testDB)
 
@@ -648,86 +570,6 @@ func TestInteg_Feedback_IndexKeyEqualsAcceptsEveryDirectionSpelling(t *testing.T
 		if n := indexNameForKey(t, ctx, col, key); n != "" {
 			t.Errorf("key %v matched index %q, want no match", key, n)
 		}
-	}
-}
-
-func TestInteg_Feedback_BackfillCannotBlockStartup(t *testing.T) {
-	// A row written by an OLDER build after this migration has already run (a
-	// rollback, or a mixed-version deploy) carries no author, and stamping it
-	// collides when the no-auth caller already holds a rating for that target.
-	// Turning one stale row into a refusal to start would be far worse than
-	// leaving it unattributable, so InitDatabase has to survive it.
-	ctx := context.Background()
-	col := testDB.Collection("feedback")
-
-	const disc = "disc-collide"
-	t.Cleanup(func() { _, _ = col.DeleteMany(ctx, bson.M{"discovery_id": disc}) })
-
-	// The no-auth caller's rating of the target...
-	if _, err := col.InsertOne(ctx, bson.M{
-		"discovery_id": disc, "target_type": "insight", "target_id": "i-1",
-		"user_id": goauth.AnonymousSubject, "rating": models.RatingLike,
-	}); err != nil {
-		t.Fatalf("seed owned row: %v", err)
-	}
-	// ...and an authorless row for the SAME target, as an old build writes it.
-	if _, err := col.InsertOne(ctx, bson.M{
-		"discovery_id": disc, "target_type": "insight", "target_id": "i-1",
-		"rating": models.RatingDislike,
-	}); err != nil {
-		t.Fatalf("seed authorless row: %v", err)
-	}
-	// Plus one authorless row that CAN be stamped, to prove the collision does
-	// not stop the rest of the pass.
-	if _, err := col.InsertOne(ctx, bson.M{
-		"discovery_id": disc, "target_type": "insight", "target_id": "i-2",
-		"rating": models.RatingLike,
-	}); err != nil {
-		t.Fatalf("seed stampable row: %v", err)
-	}
-
-	if err := InitDatabase(ctx, testDB); err != nil {
-		t.Fatalf("InitDatabase refused to start over an unattributable row: %v", err)
-	}
-
-	// The stampable row got its owner.
-	n, err := col.CountDocuments(ctx, bson.M{"discovery_id": disc, "target_id": "i-2", "user_id": goauth.AnonymousSubject})
-	if err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if n != 1 {
-		t.Errorf("stampable row was not stamped (%d) — one collision stopped the pass", n)
-	}
-
-	// The colliding row is still there, still authorless, and no data was lost.
-	n, err = col.CountDocuments(ctx, bson.M{"discovery_id": disc, "target_id": "i-1"})
-	if err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if n != 2 {
-		t.Errorf("rows for the collided target = %d, want 2 — nothing may be deleted to resolve a collision", n)
-	}
-
-	// And it reads exactly like any rating nobody can claim: counted, nobody's.
-	repo := NewFeedbackRepository(testDB)
-	entries, err := repo.ListByDiscovery(ctx, disc, goauth.AnonymousSubject)
-	if err != nil {
-		t.Fatalf("list: %v", err)
-	}
-	var target *models.TargetFeedback
-	for _, e := range entries {
-		if e.TargetID == "i-1" {
-			target = e
-		}
-	}
-	if target == nil {
-		t.Fatal("the collided target vanished from the listing")
-	}
-	if target.Likes != 1 || target.Dislikes != 1 {
-		t.Errorf("totals = %d/%d, want 1 like / 1 dislike — the unattributable rating must still count", target.Likes, target.Dislikes)
-	}
-	if target.Mine == nil || target.Mine.Rating != models.RatingLike {
-		t.Errorf("mine = %+v, want the no-auth caller's own like", target.Mine)
 	}
 }
 
@@ -804,13 +646,9 @@ func TestInteg_Feedback_ListRowsByDiscovery(t *testing.T) {
 			t.Fatalf("seed: %v", err)
 		}
 	}
-	// A rating from before ratings had authors — the case no reader's "mine"
-	// will ever return, and the reason this read exists.
-	if _, err := col.InsertOne(ctx, bson.M{
-		"discovery_id": disc, "target_type": "insight", "target_id": "i-2",
-		"user_id": goauth.AnonymousSubject, "rating": models.RatingLike,
-	}); err != nil {
-		t.Fatalf("seed legacy: %v", err)
+	// A third reader on a different target, so the listing spans more than one.
+	if _, err := repo.Upsert(ctx, fbRating(disc, "carol", "insight", "i-2", models.RatingLike, "")); err != nil {
+		t.Fatalf("seed: %v", err)
 	}
 
 	rows, err := repo.ListRowsByDiscovery(ctx, disc)
@@ -834,7 +672,7 @@ func TestInteg_Feedback_ListRowsByDiscovery(t *testing.T) {
 		t.Errorf("order = %q, %q, %q/%q", rows[0].UserID, rows[1].UserID, rows[2].UserID, rows[2].TargetID)
 	}
 
-	// And an admin can delete the unattributable one by the id it just learned.
+	// And an admin can delete another reader's row by the id it just learned.
 	if err := repo.Delete(ctx, rows[2].ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}

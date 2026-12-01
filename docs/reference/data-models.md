@@ -400,7 +400,7 @@ so one reader's rating can never replace another's.
 | `id` | string | Feedback ID |
 | `project_id` | string | Project ID |
 | `discovery_id` | string | Discovery run ID |
-| `user_id` | string | The author: the caller's principal subject, or the no-auth subject when authentication is off. Rows written before ratings had authors carry the no-auth subject after the startup backfill |
+| `user_id` | string | The author: the caller's principal subject, or the no-auth subject when authentication is off |
 | `target_type` | string | `insight`, `recommendation`, `exploration_step` |
 | `target_id` | string | ID of the rated item |
 | `rating` | string | `like` or `dislike` |

@@ -1241,26 +1241,12 @@ it.
 ### DELETE /api/v1/feedback/{id}
 
 Delete one feedback record by its id, **whoever wrote it**. Requires `admin`.
-This is how another reader's rating is removed, and how a rating written before
-ratings had authors (see below) is removed. Get the `id` from the records
+This is how another reader's rating is removed. Get the `id` from the records
 listing above.
 
 ```bash
 curl -X DELETE http://localhost:8080/api/v1/feedback/507f1f77bcf86cd799439014
 ```
-
-### Ratings recorded before ratings had authors
-
-Feedback predates per-reader records, so older deployments hold rows with no
-author. On startup those are stamped with the subject the platform issues when
-authentication is off, which is the one caller such a deployment has.
-
-- With authentication **off**, those ratings belong to that caller and keep
-  behaving as theirs: their thumbs stay filled, and re-rating replaces the row
-  rather than adding a second.
-- With authentication **on**, no principal carries that subject, so the ratings
-  are nobody's: they stay readable, they count toward `likes` and `dislikes`,
-  and `DELETE /api/v1/feedback/{id}` is how an admin removes one.
 
 ---
 

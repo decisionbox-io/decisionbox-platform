@@ -28,9 +28,7 @@ const TargetTypeExplorationStep = "exploration_step"
 //
 // UserID is the caller's principal subject: the OIDC sub claim, or
 // auth.AnonymousSubject with authentication off, where every caller is that
-// one subject. Rows written before the field existed are backfilled to that
-// subject on startup (see database.InitDatabase), so there is no "row with no
-// author" state for a reader or a writer to interpret.
+// one subject. It is always set — the repository refuses a record without one.
 type Feedback struct {
 	ID          string    `bson:"_id,omitempty" json:"id"`
 	ProjectID   string    `bson:"project_id" json:"project_id"`
@@ -65,8 +63,7 @@ type TargetFeedback struct {
 	// about", and the difference decides whether a thumb is filled.
 	Mine *Feedback `bson:"mine" json:"mine"`
 
-	// Likes and Dislikes count EVERY reader's rating, the caller's included,
-	// and a backfilled row from before ratings had authors.
+	// Likes and Dislikes count EVERY reader's rating, the caller's included.
 	Likes    int `bson:"likes" json:"likes"`
 	Dislikes int `bson:"dislikes" json:"dislikes"`
 }

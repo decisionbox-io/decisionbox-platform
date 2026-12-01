@@ -50,8 +50,7 @@ func ownerKey(discoveryID, userID, targetType, targetID string) bson.M {
 func (r *FeedbackRepository) Upsert(ctx context.Context, fb *models.Feedback) (*models.TargetFeedback, error) {
 	if fb.UserID == "" {
 		// Refused rather than written: a row with no author is one nobody can
-		// claim, withdraw or be told apart from the pre-#606 rows the startup
-		// backfill exists to retire. The handler resolves the author from the
+		// claim or withdraw. The handler resolves the author from the
 		// authenticated principal and answers 401 when there isn't one, so
 		// reaching here means a caller skipped that.
 		return nil, fmt.Errorf("upsert feedback: no author")
@@ -100,10 +99,9 @@ func (r *FeedbackRepository) ListByDiscovery(ctx context.Context, discoveryID, u
 // This is the shape the list endpoint used to serve to everyone, and the
 // reason it no longer does is that a row names its author and carries their
 // free text. It is kept because the admin delete addresses a row by its id,
-// and after the aggregate reads stopped carrying other readers' rows there
-// was no way left to learn one — least of all for the ratings written before
-// ratings had authors, which no reader's "mine" will ever return. The route
-// that exposes it is gated at admin.
+// and the aggregate reads deliberately carry no other reader's row — so
+// without this there is no way to learn the id of the rating an admin is
+// entitled to remove. The route that exposes it is gated at admin.
 func (r *FeedbackRepository) ListRowsByDiscovery(ctx context.Context, discoveryID string) ([]*models.Feedback, error) {
 	cursor, err := r.col.Find(ctx, bson.M{"discovery_id": discoveryID},
 		options.Find().SetSort(bson.D{

@@ -257,9 +257,7 @@ func (h *FeedbackHandler) Withdraw(w http.ResponseWriter, r *http.Request) {
 //
 // It exists because Delete addresses a row by its id and the aggregate reads
 // deliberately carry nobody else's row, so without this an admin has no way
-// to learn the id of the rating they are entitled to remove. That is most
-// acute for the ratings written before ratings had authors: no reader's "mine"
-// will ever return one.
+// to learn the id of the rating they are entitled to remove.
 // GET /api/v1/discoveries/{runId}/feedback/records
 func (h *FeedbackHandler) ListRecords(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runId")
