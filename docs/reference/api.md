@@ -1136,8 +1136,9 @@ curl -X POST http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/f
 
 `target_id` is limited to 200 characters — it is part of the stored key — and a
 longer `target_id` or `comment` is a `400`. Both limits are counted in
-characters, not bytes. The dashboard caps the comment field at the same bound,
-so a reader cannot write one the API will refuse.
+Unicode characters, not bytes or UTF-16 units. The dashboard caps the comment
+field at the same bound, counted the same way, so a reader cannot write one the
+API will refuse and an emoji costs one character on both sides.
 
 Upserted per reader: submitting again replaces **your own** previous rating of
 that target and nobody else's.

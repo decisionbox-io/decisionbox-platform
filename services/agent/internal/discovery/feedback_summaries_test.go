@@ -403,3 +403,75 @@ func TestBuildFeedbackSummaries_CapsTheBlockAndKeepsRealFindingsFirst(t *testing
 		t.Errorf("order = %q, %q — resolved findings should lead", got[0].InsightName, got[1].InsightName)
 	}
 }
+
+func TestBuildFeedbackSummaries_KeepsTheNewestFeedbackWhenCapping(t *testing.T) {
+	// The rows arrive in no particular order (ListByDiscoveryIDs issues an
+	// unsorted Find), while `discoveries` is newest-first. A reader's latest
+	// correction is the one the next run most needs to hear, so it must not be
+	// crowded out by a full cap's worth of older ratings.
+	discoveries := []*models.DiscoveryResult{
+		// Newest first, as the caller supplies them.
+		{ID: "disc-new", Insights: []models.Insight{{ID: "ins-new", Name: "Just corrected"}}},
+		{ID: "disc-old", Insights: func() []models.Insight {
+			out := make([]models.Insight, 0, 40)
+			for i := 0; i < 40; i++ {
+				out = append(out, models.Insight{
+					ID:   fmt.Sprintf("ins-old-%02d", i),
+					Name: fmt.Sprintf("Older finding %02d", i),
+				})
+			}
+			return out
+		}()},
+	}
+
+	// Every older rating first in the input, the new one last.
+	entries := make([]database.FeedbackEntry, 0, 41)
+	for i := 0; i < 40; i++ {
+		entries = append(entries, database.FeedbackEntry{
+			DiscoveryID: "disc-old", TargetType: "insight",
+			TargetID: fmt.Sprintf("ins-old-%02d", i), Rating: "like",
+		})
+	}
+	entries = append(entries, database.FeedbackEntry{
+		DiscoveryID: "disc-new", TargetType: "insight", TargetID: "ins-new",
+		Rating: "dislike", Comment: "this one is wrong",
+	})
+
+	got := buildFeedbackSummaries(discoveries, entries)
+	if len(got) != maxFeedbackSummaries {
+		t.Fatalf("summaries = %d, want %d", len(got), maxFeedbackSummaries)
+	}
+	if got[0].InsightName != "Just corrected" {
+		t.Errorf("first summary = %q, want the newest discovery's", got[0].InsightName)
+	}
+	var found bool
+	for _, s := range got {
+		if s.InsightName == "Just corrected" && s.Comment == "this one is wrong" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the newest correction was dropped by the cap")
+	}
+}
+
+func TestBuildFeedbackSummaries_OrderIsStableAcrossRuns(t *testing.T) {
+	// Same rows twice must render the same way, or the prompt churns between
+	// runs for no reason.
+	discoveries := feedbackTestDiscoveries()
+	entries := []database.FeedbackEntry{
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "recommendation", TargetID: "rec-high", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "recommendation", TargetID: "rec-low", Rating: "dislike"},
+	}
+	first := buildFeedbackSummaries(discoveries, entries)
+	second := buildFeedbackSummaries(discoveries, entries)
+	if len(first) != len(second) {
+		t.Fatalf("lengths differ: %d vs %d", len(first), len(second))
+	}
+	for i := range first {
+		if first[i].InsightName != second[i].InsightName {
+			t.Errorf("entry %d: %q then %q", i, first[i].InsightName, second[i].InsightName)
+		}
+	}
+}

@@ -53,6 +53,9 @@ function mount(feedback: TargetFeedback | null | undefined, onUpdate?: (fb: Targ
 }
 
 // "Useful" and "Not useful" both contain "useful", so anchor the match.
+// A supplementary-plane character: one code point, two UTF-16 units.
+const EMOJI = '\u{1F642}';
+
 const upThumb = () => screen.getByRole('button', { name: /^Useful/ });
 
 beforeEach(() => jest.clearAllMocks());
@@ -286,16 +289,48 @@ describe('FeedbackButtons comment length', () => {
     await user.click(screen.getByRole('button', { name: /Not useful/ }));
     const field = screen.getByPlaceholderText(/What was wrong/) as HTMLInputElement;
 
-    expect(field.maxLength).toBe(MAX_FEEDBACK_COMMENT_LEN);
-
     // Paste past the limit rather than typing 2001 characters one by one.
     await user.click(field);
     await user.paste('x'.repeat(MAX_FEEDBACK_COMMENT_LEN + 500));
-    expect(field.value.length).toBe(MAX_FEEDBACK_COMMENT_LEN);
+    expect([...field.value].length).toBe(MAX_FEEDBACK_COMMENT_LEN);
 
     await user.click(screen.getByText('Submit'));
     await waitFor(() => expect(mockedApi.submitFeedback).toHaveBeenCalled());
     const sent = mockedApi.submitFeedback.mock.calls[0][1].comment ?? '';
-    expect(sent.length).toBeLessThanOrEqual(MAX_FEEDBACK_COMMENT_LEN);
+    expect([...sent].length).toBeLessThanOrEqual(MAX_FEEDBACK_COMMENT_LEN);
+  });
+
+  it('counts emoji the way the server does', async () => {
+    // An emoji is two UTF-16 units and one code point. A unit-based cap would
+    // cut a comment of 1500 emoji to 1000 even though the API accepts it.
+    const user = userEvent.setup();
+    mockedApi.submitFeedback.mockResolvedValue(target({ mine: mine('dislike'), likes: 0, dislikes: 1 }));
+    mount(target());
+
+    await user.click(screen.getByRole('button', { name: /Not useful/ }));
+    const field = screen.getByPlaceholderText(/What was wrong/) as HTMLInputElement;
+    const emoji = EMOJI.repeat(1500);
+
+    await user.click(field);
+    await user.paste(emoji);
+
+    // Kept whole: 1500 code points is within the server's bound.
+    expect([...field.value].length).toBe(1500);
+    expect(field.value).toBe(emoji);
+  });
+
+  it('never leaves half a character when it does clamp', async () => {
+    const user = userEvent.setup();
+    mount(target());
+    await user.click(screen.getByRole('button', { name: /Not useful/ }));
+    const field = screen.getByPlaceholderText(/What was wrong/) as HTMLInputElement;
+
+    await user.click(field);
+    await user.paste(EMOJI.repeat(MAX_FEEDBACK_COMMENT_LEN + 100));
+
+    expect([...field.value].length).toBe(MAX_FEEDBACK_COMMENT_LEN);
+    // Cut on a character boundary: the value is exactly whole emoji, so no
+    // surrogate pair was split and no half character was left behind.
+    expect(field.value).toBe(EMOJI.repeat(MAX_FEEDBACK_COMMENT_LEN));
   });
 });

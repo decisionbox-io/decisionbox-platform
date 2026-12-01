@@ -1393,8 +1393,25 @@ export type FeedbackTargetType = 'insight' | 'recommendation' | 'exploration_ste
  * (`models.MaxFeedbackCommentLen`). The editor caps input at it so a reader
  * cannot write a comment the API will refuse: the refusal would lose the
  * rating too, and `FeedbackButtons` has nowhere to show it.
+ *
+ * Counted in CODE POINTS, as the server counts runes — see `clampToCodePoints`.
  */
 export const MAX_FEEDBACK_COMMENT_LEN = 2000;
+
+/**
+ * Truncates to a number of Unicode code points.
+ *
+ * `String.length`, `slice` and an input's `maxLength` all count UTF-16 code
+ * units, so an emoji counts twice where the server counts it once: a comment
+ * of 1500 emoji is within the server's bound and would be cut to 1000 by a
+ * unit-based limit, and slicing at a unit boundary can split a surrogate pair
+ * and leave half a character behind. Spreading the string iterates code
+ * points, which is the unit both ends then agree on.
+ */
+export function clampToCodePoints(value: string, max: number): string {
+  const points = [...value];
+  return points.length <= max ? value : points.slice(0, max).join('');
+}
 
 /** One reader's rating of one finding. A rating belongs to its author. */
 export interface Feedback {

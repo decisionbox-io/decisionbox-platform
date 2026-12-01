@@ -4218,9 +4218,22 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 
 	// Group by the finding, preserving first-seen order so the prompt is
 	// stable across runs that read the same rows back in a different order.
+	// Recency rank of each discovery: 0 is the newest. discoveries arrives
+	// newest-first, and the feedback rows do NOT — ListByDiscoveryIDs issues
+	// an unsorted Find — so without this the cap below would keep whichever
+	// rows Mongo happened to return first.
+	rankOf := make(map[string]int, len(discoveries))
+	for i, disc := range discoveries {
+		if _, seen := rankOf[disc.ID]; !seen {
+			rankOf[disc.ID] = i
+		}
+	}
+
 	type agg struct {
 		name         string
 		resolved     bool
+		rank         int
+		seq          int
 		likes        int
 		dislikes     int
 		comments     []string
@@ -4239,7 +4252,19 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 				name = fb.TargetType + " #" + fb.TargetID
 				resolved = false
 			}
-			a = &agg{name: name, resolved: resolved, seen: map[string]bool{}}
+			rank, known := rankOf[fb.DiscoveryID]
+			if !known {
+				// A row whose run is not among the recent discoveries sorts
+				// last rather than first.
+				rank = len(discoveries)
+			}
+			a = &agg{
+				name:     name,
+				resolved: resolved,
+				rank:     rank,
+				seq:      len(order),
+				seen:     map[string]bool{},
+			}
 			byTarget[key] = a
 			order = append(order, key)
 		}
@@ -4262,25 +4287,33 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 		}
 	}
 
-	// Findings whose target resolved to a real insight or recommendation come
-	// first, so the cap below can only ever drop rows that name nothing. A
-	// rating can be left on any target id the API accepted, and the API cannot
-	// tell a fabricated one from a legitimate one it cannot see (an
-	// exploration step lives in its own collection, and an older row is keyed
-	// by list index) — so the defence belongs here, where what a target
-	// resolves to IS known.
-	resolved := make([]string, 0, len(order))
-	unresolved := make([]string, 0)
-	for _, key := range order {
-		if byTarget[key].resolved {
-			resolved = append(resolved, key)
-		} else {
-			unresolved = append(unresolved, key)
+	// What the cap keeps, in priority order:
+	//
+	//  1. findings whose target RESOLVED to a real insight or recommendation.
+	//     A rating can be left on any target id the API accepted, and the API
+	//     cannot tell a fabricated one from a legitimate one it cannot see (an
+	//     exploration step lives in its own collection, and an older row is
+	//     keyed by list index) — so the defence belongs here, where what a
+	//     target resolves to IS known.
+	//  2. then the most RECENT discovery's, because the latest correction is
+	//     the one the next run most needs to hear and the rows arrive in no
+	//     particular order.
+	//  3. then first-seen, so the same rows render the same way twice.
+	ranked := make([]string, len(order))
+	copy(ranked, order)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := byTarget[ranked[i]], byTarget[ranked[j]]
+		if a.resolved != b.resolved {
+			return a.resolved
 		}
-	}
+		if a.rank != b.rank {
+			return a.rank < b.rank
+		}
+		return a.seq < b.seq
+	})
 
 	summaries := make([]models.FeedbackSummary, 0, len(order))
-	for _, key := range append(resolved, unresolved...) {
+	for _, key := range ranked {
 		// Capped like the insight and recommendation summaries beside it: this
 		// block is FIXED context in the previous-context frame, and the number
 		// of rated targets is bounded only by how many target ids have been
