@@ -573,24 +573,76 @@ func InitDatabase(ctx context.Context, db *DB) error {
 // admin. One rule, both worlds, and afterwards every lookup is plain equality
 // on user_id with no "absent author" case to interpret.
 //
-// Idempotent: once stamped, the filter matches nothing. It cannot create a
-// duplicate under the new unique index either, because the index it replaces
-// already forbade two rows for one target.
+// Idempotent: once stamped, the filter matches nothing.
+//
+// A collision is possible, and must NOT stop the API from starting. Normally
+// there is none — the index this release replaces already forbade two rows for
+// one target. But a row written by an OLDER build after this migration has
+// already run (a rollback, or a mixed-version deploy) carries no author, and
+// stamping it collides if the no-auth caller already holds a row for that
+// target. Blocking startup over one unattributable rating would turn a stale
+// row into an outage, so the bulk update falls back to a per-row pass that
+// stamps what it can and leaves what it cannot.
+//
+// A row left unstamped is in exactly the state the API already handles for a
+// rating nobody can claim: counted in the totals, nobody's "mine", and
+// removable by an admin through DELETE /api/v1/feedback/{id}.
 func migrateFeedbackOwners(ctx context.Context, db *DB) error {
-	res, err := db.Collection("feedback").UpdateMany(ctx,
-		bson.M{"user_id": bson.M{"$exists": false}},
-		bson.M{"$set": bson.M{"user_id": goauth.AnonymousSubject}},
-	)
-	if err != nil {
+	col := db.Collection("feedback")
+	filter := bson.M{"user_id": bson.M{"$exists": false}}
+	update := bson.M{"$set": bson.M{"user_id": goauth.AnonymousSubject}}
+
+	res, err := col.UpdateMany(ctx, filter, update)
+	if err == nil {
+		logBackfilledOwners(res.ModifiedCount, 0)
+		return nil
+	}
+	if !mongo.IsDuplicateKeyError(err) {
 		return fmt.Errorf("backfill feedback owners: %w", err)
 	}
-	if res.ModifiedCount > 0 {
+
+	// UpdateMany may have applied some rows before it stopped, so re-read the
+	// filter rather than assuming nothing landed.
+	cursor, err := col.Find(ctx, filter, options.Find().SetProjection(bson.M{"_id": 1}))
+	if err != nil {
+		return fmt.Errorf("backfill feedback owners (per row): %w", err)
+	}
+	var remaining []struct {
+		ID any `bson:"_id"`
+	}
+	if err := cursor.All(ctx, &remaining); err != nil {
+		return fmt.Errorf("backfill feedback owners (decode): %w", err)
+	}
+
+	var stamped, collided int64
+	for _, row := range remaining {
+		_, err := col.UpdateByID(ctx, row.ID, update)
+		switch {
+		case err == nil:
+			stamped++
+		case mongo.IsDuplicateKeyError(err):
+			collided++
+		default:
+			return fmt.Errorf("backfill feedback owners (row): %w", err)
+		}
+	}
+	logBackfilledOwners(stamped, collided)
+	return nil
+}
+
+func logBackfilledOwners(stamped, collided int64) {
+	if stamped > 0 {
 		apilog.WithFields(apilog.Fields{
-			"rows":    res.ModifiedCount,
+			"rows":    stamped,
 			"user_id": goauth.AnonymousSubject,
 		}).Info("Backfilled owner onto feedback rows written before ratings had authors")
 	}
-	return nil
+	if collided > 0 {
+		apilog.WithFields(apilog.Fields{
+			"rows": collided,
+		}).Warn("Feedback rows have no author and could not be given one — the same target already carries that owner's rating. " +
+			"They stay counted in the totals and belong to nobody; an admin can remove them via DELETE /api/v1/feedback/{id}")
+	}
 }
 
 // dropLegacyIndexes removes every index on col whose key pattern is one of

@@ -650,3 +650,83 @@ func TestInteg_Feedback_IndexKeyEqualsAcceptsEveryDirectionSpelling(t *testing.T
 		}
 	}
 }
+
+func TestInteg_Feedback_BackfillCannotBlockStartup(t *testing.T) {
+	// A row written by an OLDER build after this migration has already run (a
+	// rollback, or a mixed-version deploy) carries no author, and stamping it
+	// collides when the no-auth caller already holds a rating for that target.
+	// Turning one stale row into a refusal to start would be far worse than
+	// leaving it unattributable, so InitDatabase has to survive it.
+	ctx := context.Background()
+	col := testDB.Collection("feedback")
+
+	const disc = "disc-collide"
+	t.Cleanup(func() { _, _ = col.DeleteMany(ctx, bson.M{"discovery_id": disc}) })
+
+	// The no-auth caller's rating of the target...
+	if _, err := col.InsertOne(ctx, bson.M{
+		"discovery_id": disc, "target_type": "insight", "target_id": "i-1",
+		"user_id": goauth.AnonymousSubject, "rating": models.RatingLike,
+	}); err != nil {
+		t.Fatalf("seed owned row: %v", err)
+	}
+	// ...and an authorless row for the SAME target, as an old build writes it.
+	if _, err := col.InsertOne(ctx, bson.M{
+		"discovery_id": disc, "target_type": "insight", "target_id": "i-1",
+		"rating": models.RatingDislike,
+	}); err != nil {
+		t.Fatalf("seed authorless row: %v", err)
+	}
+	// Plus one authorless row that CAN be stamped, to prove the collision does
+	// not stop the rest of the pass.
+	if _, err := col.InsertOne(ctx, bson.M{
+		"discovery_id": disc, "target_type": "insight", "target_id": "i-2",
+		"rating": models.RatingLike,
+	}); err != nil {
+		t.Fatalf("seed stampable row: %v", err)
+	}
+
+	if err := InitDatabase(ctx, testDB); err != nil {
+		t.Fatalf("InitDatabase refused to start over an unattributable row: %v", err)
+	}
+
+	// The stampable row got its owner.
+	n, err := col.CountDocuments(ctx, bson.M{"discovery_id": disc, "target_id": "i-2", "user_id": goauth.AnonymousSubject})
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("stampable row was not stamped (%d) — one collision stopped the pass", n)
+	}
+
+	// The colliding row is still there, still authorless, and no data was lost.
+	n, err = col.CountDocuments(ctx, bson.M{"discovery_id": disc, "target_id": "i-1"})
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("rows for the collided target = %d, want 2 — nothing may be deleted to resolve a collision", n)
+	}
+
+	// And it reads exactly like any rating nobody can claim: counted, nobody's.
+	repo := NewFeedbackRepository(testDB)
+	entries, err := repo.ListByDiscovery(ctx, disc, goauth.AnonymousSubject)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	var target *models.TargetFeedback
+	for _, e := range entries {
+		if e.TargetID == "i-1" {
+			target = e
+		}
+	}
+	if target == nil {
+		t.Fatal("the collided target vanished from the listing")
+	}
+	if target.Likes != 1 || target.Dislikes != 1 {
+		t.Errorf("totals = %d/%d, want 1 like / 1 dislike — the unattributable rating must still count", target.Likes, target.Dislikes)
+	}
+	if target.Mine == nil || target.Mine.Rating != models.RatingLike {
+		t.Errorf("mine = %+v, want the no-auth caller's own like", target.Mine)
+	}
+}
