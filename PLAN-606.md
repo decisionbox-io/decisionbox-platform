@@ -2,6 +2,13 @@
 
 Implementation plan for #606.
 
+> **Revised after review.** Three things changed on Can Abacigil's direction:
+> no-auth and `anonymous` are **one user, not a special case** — so a one-time
+> backfill stamps the no-auth subject onto unattributed rows and every lookup is
+> then plain equality (§2.1); **no `FEEDBACK_MIN_ROLE`** (§2.2); and
+> **`read_marks` moves to `viewer` in this same PR** rather than a follow-up
+> issue, since it is the same feedback/UX concern (§2.2, §3).
+
 ---
 
 ## 1. The problem, restated against the code
@@ -37,8 +44,10 @@ mux.HandleFunc("DELETE /api/v1/feedback/{id}",                withRole(admin,  f
 ```
 
 So: a viewer — which is what most business readers are — cannot rate anything,
-and nobody can withdraw their own rating, because the only `DELETE` is an
-admin deleting the single shared row by its `_id`.
+and nobody can withdraw their own rating, because the only `DELETE` is an admin
+deleting the single shared row by its `_id`. The same `member` floor sits on
+`read_marks` (`server.go:360-361`), so a viewer cannot mark a finding read
+either; both are in scope here (§2.2).
 
 There is a fourth consequence the issue does not list, and it is a privacy one:
 `List` returns **every** row verbatim. Today that leaks nothing, because there
@@ -64,42 +73,42 @@ isn't one. `ask_sessions` is the precedent for putting ownership *in the lookup
 key* rather than in a check a caller is expected to remember
 (`ask_session_repo.go:41`, `sessionFilter`).
 
-Three decisions worth stating before the file list.
+### 2.1 Existing rows: one backfill, then no special cases
 
-### 2.1 Who owns an existing, unattributed row
+Pre-#606 rows have no `user_id` at all. Rather than teach every read and write
+what an absent owner means, **a one-time startup backfill stamps
+`goauth.AnonymousSubject` ("anonymous") onto every row that lacks one**, and
+from then on every lookup is plain equality on `user_id`. No widened filters, no
+`$ifNull`, no branch on who the caller is.
 
-Existing rows have no `user_id` at all. The rule:
+This is what the codebase already says that subject means —
+`libs/go-common/auth/noauth.go:8-16`, verbatim:
 
-- **An authenticated principal never adopts an unattributed row.** The upsert
-  filter is plain equality on their `sub`, so a legacy row stays unattributed:
-  readable, counted in the totals, nobody's "mine", deletable only by an admin.
-  That is exactly what the issue asks for.
-- **The NoAuth subject does adopt them.** When authentication is off, every
-  caller is `goauth.AnonymousSubject` — there is exactly one reader, and a row
-  with no author is provably theirs. For that caller alone the filter widens to
-  `user_id ∈ {"anonymous", null}` (a Mongo `null` predicate matches a missing
-  field), and the write stamps `user_id: "anonymous"` onto the row it adopts.
+> `AnonymousSubject` is the principal subject `NoAuthProvider` issues. It is a
+> real owner id, not a placeholder for "nobody": with authentication off every
+> caller is this same person, so per-user data written by a NoAuth deployment
+> belongs to it. […] Rows written before a deployment turned authentication on
+> carry this subject and no real owner.
 
-Why the second half matters: authentication off is the **default** community
-deployment. Without adoption, every rating anyone has already cast would stop
-reading as theirs the moment they upgrade — the thumb un-fills, and re-clicking
-it writes a *second* row, so one human counts twice in the totals. With
-adoption, the first re-vote migrates the row in place and the count stays
-honest. It also grants nobody anything: with authentication off, every caller
-is already that subject and already an admin.
+The backfill makes the data match that definition instead of leaving the
+repository to infer it. Both worlds then fall out of one rule:
 
-This is the one place where the plan reads past the issue's literal text
-("rather than assigning them to whoever asks first"). The spirit of that line
-is that one authenticated reader of many must not claim a shared row, which the
-first half enforces; in the NoAuth world there is no "whoever asks first". Flagged
-for the reviewer — if you want the literal rule instead, it is a two-line change
-to drop the widening, and the cost is the regression described above.
+- **Authentication off** (the default community deployment): the caller *is*
+  `anonymous`, so every rating already cast is theirs. Thumbs stay filled across
+  the upgrade, and a re-vote updates the row in place instead of adding a second
+  one. One user, treated as one user.
+- **Authentication on**: no real principal has the sub `anonymous`, so those
+  rows are nobody's `mine` — readable, counted in the totals, deletable by an
+  admin. Which is exactly the migration rule the issue asks for, now with no
+  code to get wrong.
 
-Verified against `mongo:7.0`: the widened upsert updates the legacy row in
-place (`matchedCount=1`, no new row); the same filter on a target with no row
-inserts one carrying `user_id: "anonymous"` from the `$set`; and an
-authenticated `alice` on a legacy target inserts her own row and leaves the
-legacy one alone.
+Ordering inside the migration is backfill → drop the legacy index → create the
+new one (§5.1). The backfill cannot create a duplicate: two rows for one target
+could not exist before, because the old unique index forbade it, so stamping
+them all with one subject collides with nothing. If a hand-edited deployment
+somehow held one, the new unique index would fail to build and startup would
+stop with that error — the right direction to fail, rather than silently
+dropping a row.
 
 ### 2.2 Role floors
 
@@ -108,24 +117,32 @@ POST   /api/v1/discoveries/{runId}/feedback   viewer   (was member)
 GET    /api/v1/discoveries/{runId}/feedback   viewer   (unchanged)
 DELETE /api/v1/discoveries/{runId}/feedback   viewer   (new — withdraw mine)
 DELETE /api/v1/feedback/{id}                  admin    (unchanged — delete anyone's)
+
+POST   /api/v1/projects/{id}/reads            viewer   (was member)
+DELETE /api/v1/projects/{id}/reads            viewer   (was member)
+GET    /api/v1/projects/{id}/reads            viewer   (unchanged)
 ```
 
 `viewer` for the writes, for the reason already written into the route table
-next to the Ask session routes (`server.go:335-341`): the handler scopes on a
-key that carries the owner, so the tier gate only has to admit someone who
-could own the thing. A rating is the reader's own opinion, not project
-configuration.
+next to the Ask session routes (`server.go:331-341`): the handler scopes on a
+key that carries the owner, so the tier gate only has to admit someone who could
+own the thing. A rating is the reader's own opinion and a read mark is the
+reader's own place in a list — neither is project configuration.
 
-**No `FEEDBACK_MIN_ROLE` env var.** The issue offers one only as a tie-breaker
-"if that is contentious". It would be the only per-route role knob in a table of
-nearly a hundred routes, it would be dead config in every deployment, and Rule 8 says no
-speculative knobs. If the reviewer wants it, say so on this PR and it goes in
-as `viewer`-default.
+`read_marks` needs **nothing but the two route floors**: it is already keyed
+`(project_id, user_id, target_type, target_id)` with a unique index
+(`init.go:297-304`), its handlers already resolve `userID(r)` and already answer
+`401` without a principal (`reads.go:24,62,93`). A viewer admitted by the route
+can still only touch its own marks, because the key says so.
 
-Two routes rather than one role-dependent route, because that is what the issue
-describes ("Today's admin-only DELETE stays correct for the second case") and it
-keeps every authority decision in the route table: no handler has to inspect
-the caller's tier, and `libs/go-common/auth` needs no new exported role check.
+No `FEEDBACK_MIN_ROLE` — settled on review. It would be the only per-route role
+knob in a table of nearly a hundred routes and dead config in every deployment.
+
+Two feedback delete routes rather than one role-dependent route, because that is
+what the issue describes ("Today's admin-only DELETE stays correct for the
+second case") and it keeps every authority decision in the route table: no
+handler has to inspect the caller's tier, and `libs/go-common/auth` needs no new
+exported role check.
 
 ### 2.3 What `GET` returns
 
@@ -141,15 +158,15 @@ One entry per rated target, not one per row:
 
 `mine` is `null` — present and null, never absent — when the caller has not
 rated that target, so a client can tell "no vote" from "field I don't
-understand". Nobody else's row, and therefore nobody else's comment, is ever
-in the response. The agent is unaffected: it reads Mongo directly, not this
+understand". Nobody else's row, and therefore nobody else's comment, is ever in
+the response. The agent is unaffected: it reads Mongo directly, not this
 endpoint, and still sees every comment (§6).
 
 `POST` and the new `DELETE` return **the same entry** for the target they
 touched, so a card updates its own totals from the write's response instead of
-refetching the run's whole feedback list. Without that, a thumb click leaves
-the displayed count stale until reload — i.e. the surface the issue asks for
-would still be lying, just differently.
+refetching the run's whole feedback list. Without that, a thumb click leaves the
+displayed count stale until reload — i.e. the surface the issue exists for would
+still be lying, just differently.
 
 The read is one aggregation, verified against `mongo:7.0`:
 
@@ -160,24 +177,23 @@ mongo.Pipeline{
      "_id": bson.D{{Key: "target_type", Value: "$target_type"},
                    {Key: "target_id",   Value: "$target_id"}},
      "discovery_id": bson.M{"$first": "$discovery_id"},
-     "likes":    bson.M{"$sum": cond(models.RatingLike)},
-     "dislikes": bson.M{"$sum": cond(models.RatingDislike)},
-     "mine":     bson.M{"$push": bson.M{"$cond": bson.A{mineExpr, "$$ROOT", "$$REMOVE"}}},
+     "likes":    bson.M{"$sum": ratingCount(models.RatingLike)},
+     "dislikes": bson.M{"$sum": ratingCount(models.RatingDislike)},
+     "mine": bson.M{"$push": bson.M{"$cond": bson.A{
+        bson.M{"$eq": bson.A{"$user_id", userID}}, "$$ROOT", "$$REMOVE"}}},
   }}},
   {{Key: "$set", Value: bson.M{"mine": bson.M{"$arrayElemAt": bson.A{"$mine", 0}}}}},
 }
 ```
 
-`$$REMOVE` inside `$push` omits non-matching rows, so `mine` is a 0-or-1
-element array and `$arrayElemAt` flattens it to a document or nothing — which
-decodes straight into a `*models.Feedback` that is `nil` when the caller has no
-row. `mineExpr` is `{$eq: ["$user_id", uid]}` for a real principal, and
-`{$or: [{$eq: ["$user_id", "anonymous"]}, {$eq: [{$ifNull: ["$user_id", null]}, null]}]}`
-for the NoAuth subject — the same ownership rule as §2.1, so the read and the
-write cannot disagree. `mongo.Pipeline` + `$group` + `$$ROOT` is already the
-house idiom (`run_repo.go:432`, `database.go:425`, `schema_index_runs.go:91`).
-`$match` rides the existing `{discovery_id: 1}` index, so no new index is needed
-for the read.
+`$$REMOVE` inside `$push` omits non-matching rows, so `mine` is a 0-or-1 element
+array and `$arrayElemAt` flattens it to a document or nothing — which decodes
+straight into a `*models.Feedback` that is `nil` when the caller has no row.
+After §2.1's backfill the ownership test is a plain `$eq` in both the read and
+the write, so the two cannot disagree. `mongo.Pipeline` + `$group` + `$$ROOT` is
+already the house idiom (`run_repo.go:432`, `database.go:425`,
+`schema_index_runs.go:91`). `$match` rides the existing `{discovery_id: 1}`
+index, so the read needs no new index.
 
 ---
 
@@ -187,12 +203,13 @@ for the read.
 
 | File | Change |
 |---|---|
-| `services/api/models/feedback.go` | `Feedback` gains `UserID string` (`bson:"user_id" json:"user_id"` — no `omitempty`: a row whose author we cannot name is a different thing from one whose author is `""`). New `TargetFeedback` type (`discovery_id`, `target_type`, `target_id`, `mine *Feedback`, `likes`, `dislikes`). New constants `RatingLike`/`RatingDislike` and `TargetTypeExplorationStep`, and `IsValidFeedbackRating` / `IsValidFeedbackTargetType` — the three target-type literals and the two ratings are currently inline in the handler and would otherwise be duplicated into the new withdraw path (Rule 2). `models.IsValidTargetType` (`bookmark.go:12`) is **not** reused: it must not start accepting `exploration_step`, which bookmarks and read marks don't have. |
-| `services/api/database/feedback_repo.go` | `Upsert` keys on four fields and returns `*models.TargetFeedback`; one duplicate-key retry (§5.3). New `ListByDiscovery(ctx, discoveryID, userID)` and `DeleteMine(ctx, discoveryID, userID, targetType, targetID)`, both on the §2.3 pipeline via a shared private `aggregate(ctx, match, userID)`. `Delete(ctx, id)` unchanged. Private `ownerFilter(userID)` / `mineExpr(userID)` hold the §2.1 rule in one place each. |
+| `services/api/models/feedback.go` | `Feedback` gains `UserID string` (`bson:"user_id" json:"user_id"` — no `omitempty`: after the backfill no row has an absent owner, and a row that somehow did is not the same thing as one owned by `""`). New `TargetFeedback` type (`discovery_id`, `target_type`, `target_id`, `mine *Feedback`, `likes`, `dislikes`). New constants `RatingLike`/`RatingDislike` and `TargetTypeExplorationStep`, and `IsValidFeedbackRating` / `IsValidFeedbackTargetType` — the three target-type literals and the two ratings are currently inline in the handler and would otherwise be duplicated into the new withdraw path (Rule 2). `models.IsValidTargetType` (`bookmark.go:12`) is **not** reused: it must not start accepting `exploration_step`, which bookmarks and read marks don't have. |
+| `services/api/database/feedback_repo.go` | `Upsert` keys on four fields and returns `*models.TargetFeedback`; one duplicate-key retry (§5.4). New `ListByDiscovery(ctx, discoveryID, userID)` and `DeleteMine(ctx, discoveryID, userID, targetType, targetID)`, both on the §2.3 pipeline via a shared private `aggregate(ctx, match, userID)`. `Delete(ctx, id)` unchanged. |
 | `services/api/database/interfaces.go:134-139` | `FeedbackRepo` tracks the new signatures. Signatures **change** rather than gaining optional arguments, so the compiler enumerates every caller — the approach PR #426 used for the same class of change. |
-| `services/api/database/init.go` | Feedback index set becomes unique on `{discovery_id, target_type, target_id, user_id}`, explicitly named `uq_feedback_target_user` (the `uq_run_step` convention, so a future change can address it). Plus the index migration — §5.1. |
+| `services/api/database/init.go` | Feedback index set becomes unique on `{discovery_id, target_type, target_id, user_id}`, explicitly named `uq_feedback_target_user` (the `uq_run_step` convention, so a future change can address it). Plus the backfill and the index drop — §5.1. |
 | `services/api/internal/handler/feedback.go` | `Submit` resolves `userID(r)` → `401` when absent, stamps it on the record, validates via the new model helpers, returns the `TargetFeedback`. `List` passes the caller through. New `Withdraw` (the `reads.MarkUnread` shape: `{target_type, target_id}` JSON body, delete by key, return the refreshed `TargetFeedback`). `Delete` unchanged. |
-| `services/api/internal/server/server.go:317-320` | The four routes of §2.2, with the rationale as a comment in the house style. |
+| `services/api/internal/server/server.go:317-320` | The four feedback routes of §2.2, with the rationale as a comment in the house style. |
+| `services/api/internal/server/server.go:360-361` | `POST` and `DELETE /api/v1/projects/{id}/reads` move `member` → `viewer`. The only change read marks need; see §2.2. |
 
 ### Agent — Go
 
@@ -216,15 +233,19 @@ index guarantees one row per (target, reader), so a row is a reader.
 | `.../projects/[id]/insights/page.tsx:49,71-77` and `.../recommendations/page.tsx:31,51-55` | Same, and their key is `${target_type}:${target_id}:${discovery_id}` — which is why `TargetFeedback` carries `discovery_id` (`$first` in the pipeline) rather than leaving the client to thread it. |
 | `.../discoveries/[runId]/insights/[insightId]/page.tsx:89-92` and `.../recommendations/[recommendationId]/page.tsx:70-73` | The `find` by `target_type`/`target_id` works unchanged against the new entries; the state type becomes `TargetFeedback \| null`. |
 
+No dashboard change is needed for the read-marks floor: `useReadSet` already
+calls the same three endpoints, which now simply admit a viewer.
+
 ### Docs — Rule 4
 
 | File | Change |
 |---|---|
 | `docs/reference/api.md:1095-1147` | Rewrite the Feedback section: `POST` is `viewer` and upserts per reader; the "one rating per (discovery, target_type, target_id)" line is now wrong and becomes the four-field key; `GET`'s response documented with `mine`/`likes`/`dislikes`; the new `DELETE` documented beside the admin one, with who may call which. |
-| `docs/reference/data-models.md:391-404` | `user_id` row, with what a missing one means; the aggregate shape. |
+| `docs/reference/api.md:1398-1420` | Read Marks: say the routes are open to any `viewer` and why (the key carries the owner). The section currently states no role at all. |
+| `docs/reference/data-models.md:391-404` | `user_id` row, and what it means on a row that predates the field. |
 | `docs/reference/prompt-variables.md:88-92`, `docs/concepts/prompts.md:60` | The sample `{{PREVIOUS_CONTEXT}}` renderings gain the counts. |
 | `docs/getting-started/first-discovery.md:143-149` | "Use the thumbs…" — say the rating is yours, that clicking again withdraws it, and that the counts are everyone's. |
-| `CHANGELOG.md` | An `[Unreleased] / ### Changed` entry in the house prose style: the key change, the list-response change as a **breaking** API change, the new role floors, the withdraw route, and the unattributed-row rule of §2.1 including the NoAuth adoption. |
+| `CHANGELOG.md` | An `[Unreleased] / ### Changed` entry in the house prose style: the key change, the list-response change as a **breaking** API change, the new role floors on both feedback and read marks, the withdraw route, and the backfill of §2.1. |
 
 `docs/concepts/architecture.md` and `docs/concepts/discovery-lifecycle.md`
 mention feedback only as a collection and a pipeline step — still accurate, no
@@ -238,10 +259,11 @@ other forbidden tokens, and `make lint-docs` is part of `make lint`.
 
 **Phase 1 — model + repository + migration.** `models/feedback.go`,
 `feedback_repo.go`, `interfaces.go`, `init.go`. Integration tests first, since
-the migration is the part that cannot be verified by a unit test.
+the backfill and the index drop are the parts no unit test can verify.
 
-**Phase 2 — handlers + routes.** `feedback.go`, `server.go`, the rewritten
-`mockFeedbackRepo`, the handler unit tests.
+**Phase 2 — handlers + routes.** `feedback.go`, the feedback and read-marks
+route floors in `server.go`, the rewritten `mockFeedbackRepo`, the handler unit
+tests and the role-floor integration test.
 
 **Phase 3 — agent context.** `buildFeedbackSummaries` and the two prompt
 sections, with `feedback_summaries_test.go` extended.
@@ -259,15 +281,27 @@ is the surface the issue exists for.
 
 ## 5. Data, schema and migration
 
-### 5.1 The index migration — the one thing that must not be got wrong
+All three steps below live in one place — the `feedback` entry of the
+`InitDatabase` migration — and all three are idempotent, because a deployment
+can upgrade from any older version at any time. None of them is ever removed
+from the tree.
 
-`InitDatabase` (`init.go:478`) only ever calls `CreateMany`. It has no way to
-remove an index a previous release created, and §1 showed that leaving the
-legacy unique index in place breaks the feature closed.
+### 5.1 The migration, in order
+
+**(a) Backfill the owner.**
+`UpdateMany({user_id: {$exists: false}}, {$set: {user_id: goauth.AnonymousSubject}})`.
+After the first boot this matches nothing. It is a collection scan of
+`feedback` once per startup, which is cheap at any plausible size and happens
+off the request path; the alternative — a sentinel document recording that the
+migration ran — is more state to keep honest than the scan costs.
+
+**(b) Drop the legacy unique index.** `InitDatabase` (`init.go:478`) only ever
+calls `CreateMany`; it has no way to remove an index a previous release created,
+and §1 showed that leaving this one in place breaks the feature **closed**.
 
 Add a `DropIndexKeys []bson.D` field to the `schema` table's anonymous struct
 (`init.go:22`), populated for `feedback` alone with the legacy triple, and have
-the `InitDatabase` loop drop matching indexes **before** `CreateMany` for that
+the `InitDatabase` loop drop matching indexes before `CreateMany` for that
 collection. The drop matches on the **key pattern, not the name**: the legacy
 index was created without `SetName`, so its name is Mongo's auto-generated
 `discovery_id_1_target_type_1_target_id_1` — deterministic, but matching the key
@@ -279,45 +313,41 @@ is the `LLMModelWindowRepository.EnsureIndexes` pattern
 (`services/agent/internal/database/llm_model_window_repo.go:54`), made
 declarative because the schema table already owns these indexes.
 
-The drop stays in the tree permanently: a deployment can upgrade from any older
-version at any time.
+**(c) Create `uq_feedback_target_user`** — unique on the four fields.
 
-Verified end to end against `mongo:7.0` — legacy index present, four-field
-index added, second reader rejected `E11000`; drop by key pattern; second reader
-now accepted, same reader's duplicate still rejected.
+Verified end to end against `mongo:7.0`: legacy index present, four-field index
+added, second reader rejected `E11000`; drop by key pattern; second reader now
+accepted, and the same reader's duplicate still rejected.
 
 ### 5.2 Documents
 
-New rows carry `user_id`. Old rows don't, and are not backfilled. Under the
-four-field unique index a missing `user_id` indexes as `null`, which is distinct
-from `"anonymous"` and from any real `sub` — so a legacy row never collides with
-a new one. Two legacy rows for one target cannot exist (the old unique index
-prevented it).
+Every row carries `user_id` after (a) — old rows as `anonymous`, new rows as the
+caller's subject. There is no "absent owner" state left for a reader or a writer
+to interpret.
 
 One honest residue: on a deployment that ran **with** authentication on, a
-legacy row and the row of the reader who originally cast it are two rows, so
-that one human can count twice in the totals once they re-vote. There is no
-information anywhere that would let us do better — the old schema did not
-record who voted. It is the issue's chosen trade ("rather than assigning them to
-whoever asks first") and it goes in the CHANGELOG. The NoAuth case, which is the
-common one, does not have this problem (§2.1).
+pre-#606 row and the row of the reader who originally cast it are two rows, so
+that one human can count twice in the totals once they re-vote. Nothing anywhere
+would let us do better — the old schema did not record who voted. It is the
+trade the issue chose, and it goes in the CHANGELOG. The no-auth case, which is
+the common one, does not have this problem (§2.1).
 
-### 5.3 Concurrency
-
-An upsert against a unique index can lose a race and return `E11000` — two
-tabs, or a double-clicked thumb. The existing code has the same exposure and
-answers it with a 500. The new `Upsert` retries the `UpdateOne` **once** on a
-duplicate-key write error: by then the row exists, so the retry matches and
-updates. One retry, not a loop — a second failure is a real problem and should
-be reported as one.
-
-### 5.4 Project deletion
+### 5.3 Project deletion
 
 `database.go:373-377` cascades feedback by `discovery_id` with `DeleteMany`.
 Unchanged and still correct with several rows per target;
 `projects_delete_integration_test.go:107` seeds one row per discovery and
-counts, so it keeps passing. A second row for the same target gets added to
-that seed so the cascade is exercised against the new shape.
+counts, so it keeps passing. A second row for the same target gets added to that
+seed so the cascade is exercised against the new shape.
+
+### 5.4 Concurrency
+
+An upsert against a unique index can lose a race and return `E11000` — two tabs,
+or a double-clicked thumb. The existing code has the same exposure and answers
+it with a 500. The new `Upsert` retries the `UpdateOne` **once** on a
+duplicate-key write error: by then the row exists, so the retry matches and
+updates. One retry, not a loop — a second failure is a real problem and should
+be reported as one.
 
 ---
 
@@ -372,38 +402,38 @@ Real Mongo via the package's existing testcontainer (`integration_test.go`
 - The unique index exists and rejects a hand-inserted duplicate of
   `(discovery, target_type, target_id, user_id)`.
 - **Migration**, on a scratch collection so it cannot be disturbed by the
-  package's other tests and cannot disturb them: create the legacy unique index
-  exactly as the old `init.go` did, seed an unattributed row, run the drop, and
-  assert the legacy index is gone, the four-field one is present, and two
-  readers can now both rate. Plus a second, smaller assertion that
-  `InitDatabase` leaves the real `feedback` collection with
-  `uq_feedback_target_user` and without the legacy index.
-- Unattributed rows: counted in `likes`/`dislikes`; `mine: nil` for a real
-  principal; adopted in place by the `anonymous` caller (one row after, not two);
-  `alice` voting on a target that has one gets her own row and leaves it alone.
+  package's other tests and cannot disturb them: seed a row with no `user_id`
+  and the legacy unique index exactly as the old `init.go` created it, run the
+  migration, then assert the row now carries `anonymous`, the legacy index is
+  gone, `uq_feedback_target_user` is present, and two readers can both rate.
+  Re-run the migration and assert it changes nothing (idempotence). Plus a
+  second, smaller assertion that `InitDatabase` leaves the real `feedback`
+  collection in that state.
+- Backfilled rows: counted in `likes`/`dislikes`; `mine: nil` for a real
+  principal; `mine` for the `anonymous` caller, whose re-vote updates that row
+  in place rather than adding a second.
 - `ListByDiscovery`: totals across readers; `mine` is the caller's row and no
   other; a target only *others* rated comes back with `mine: nil` and non-zero
   totals; another discovery's rows excluded; an unrated target absent entirely;
   the caller's own comment present and **no other reader's comment anywhere in
   the result**.
-- `DeleteMine`: removes only the caller's row, totals drop by exactly one,
-  other readers' rows survive; idempotent when the caller had no row (returns
-  the unchanged aggregate, no error); returns a zero-valued entry when the
-  target now has no rows at all.
+- `DeleteMine`: removes only the caller's row, totals drop by exactly one, other
+  readers' rows survive; idempotent when the caller had no row (returns the
+  unchanged aggregate, no error); returns a zero-valued entry when the target
+  now has no rows at all.
 - `Delete(id)`: deletes another reader's row; invalid ObjectID → error.
 - Races: N goroutines upserting as the **same** reader on one target → exactly
-  one row and no error (this is what pins the §5.3 retry — it fails without it);
+  one row and no error (this is what pins the §5.4 retry — it fails without it);
   N goroutines as **different** readers → N rows.
 
 ### 7.2 `services/api/internal/handler/feedback_test.go` + `mock_test.go`
 
-`mockFeedbackRepo` (`mock_test.go:859`) is rewritten to apply the real key
-*and* the real ownership rule, and to compute the aggregates — the
-`mockAskSessionRepo` standard (`search_test.go:112`: "a handler test that passes
-here would pass against Mongo"). The existing 400-path tests get a principal
-attached via the package's `newAuthedRequest` (`lists_test.go:20`) / `asCaller`
-(`search_test.go:108`), since without one they would now land on the `401`
-before reaching validation.
+`mockFeedbackRepo` (`mock_test.go:859`) is rewritten to apply the real
+four-field key and to compute the aggregates — the `mockAskSessionRepo` standard
+(`search_test.go:112`: "a handler test that passes here would pass against
+Mongo"). The existing 400-path tests get a principal attached via the package's
+`newAuthedRequest` (`lists_test.go:20`) / `asCaller` (`search_test.go:108`),
+since without one they would now land on the `401` before reaching validation.
 
 - `Submit`: `401` with no principal and with a principal whose `Sub` is empty;
   the six existing 400 cases still 400; two readers' votes coexist and neither
@@ -417,7 +447,23 @@ before reaching validation.
 - `Delete`: unchanged behaviour, including deleting a row that belongs to
   someone else (that is the admin case).
 
-### 7.3 `services/agent/internal/discovery/feedback_summaries_test.go` (extend)
+### 7.3 Role floors — `services/api/internal/server/` (new integration test)
+
+The floors are middleware, so no handler test can see them. The package already
+boots a real server against a real Mongo
+(`route_groups_http_integration_test.go`), but with `NoAuthProvider`, which
+makes every caller an admin and so cannot exercise a `viewer`. A test-local
+`auth.Provider` that injects `&auth.UserPrincipal{Sub: "v-1", Roles: ["viewer"]}`
+fixes that, and then the assertions are the issue in one place:
+
+- As a **viewer**: `POST` and `DELETE /api/v1/discoveries/{runId}/feedback`, and
+  `POST`/`DELETE /api/v1/projects/{id}/reads`, are **not** `403`. Each of these
+  is `403` today, which is the whole complaint.
+- As a **viewer**: `DELETE /api/v1/feedback/{id}` **is** `403` — the admin floor
+  has to stay put, or the second half of the issue's delete rule is gone.
+- With **no principal**: `401`, not `403`.
+
+### 7.4 `services/agent/internal/discovery/feedback_summaries_test.go` (extend)
 
 - Five rows from five readers on one target → **one** summary with
   `likes`/`dislikes` set.
@@ -430,7 +476,7 @@ before reaching validation.
 - `renderPreviousContext`-level assertions that the rendered lines carry the
   counts and that a disagreed-about finding is rendered in exactly one section.
 
-### 7.4 Dashboard
+### 7.5 Dashboard
 
 `ui/dashboard/src/__tests__/api.test.ts` — the three feedback describes updated
 for the new shapes, `withdrawFeedback` added (method, URL, body), and the
@@ -455,10 +501,10 @@ for the new shapes, `withdrawFeedback` added (method, URL, body), and the
 
 `make build`, `make test-go`, `make lint-go` (after
 `export PATH=$PATH:$(go env GOPATH)/bin`), `make test-ui`, `make lint-ui`,
-`make lint-docs`, and — because the migration and the key are the whole change —
-`cd services/api && go test -tags=integration -count=1 ./database/` and
-`./internal/handler/` against real Mongo. Anything not run gets said plainly on
-the PR.
+`make lint-docs`, and — because the migration, the key and the role floors are
+the whole change — `cd services/api && go test -tags=integration -count=1
+./database/ ./internal/handler/ ./internal/server/` against real Mongo. Anything
+not run gets said plainly on the PR.
 
 ---
 
@@ -466,18 +512,37 @@ the PR.
 
 | Risk | Handling |
 |---|---|
-| **The legacy unique index survives the upgrade** → the feature fails closed, 500 on the second reader. The single biggest risk. | §5.1, pinned by the migration integration test, which fails if the drop is wrong. |
+| **The legacy unique index survives the upgrade** → the feature fails closed, 500 on the second reader. The single biggest risk. | §5.1(b), pinned by the migration integration test, which fails if the drop is wrong. |
+| **The backfill doesn't run, or runs twice.** | One `UpdateMany` with an `$exists: false` filter: a second run matches nothing. Idempotence is asserted, not assumed (§7.1). |
 | **Breaking change to `GET …/feedback`'s response.** | Every consumer in this repo is the five dashboard pages listed in §3 and they move in the same PR; the shape is documented in `api.md` and called out as breaking in the CHANGELOG. Any client outside this repo has to move with it — there is no way to deliver per-reader data through a shape that has no reader in it. |
 | A reader's comment leaking to other readers. | The aggregate never carries another row; asserted by a test in both §7.1 and §7.2 rather than left to inspection. |
-| `viewer` can now write. | It writes only a row keyed to itself, and can delete only a row keyed to itself. No project state is reachable. |
+| **`viewer` can now write** — to feedback and to read marks. | Each writes only a row keyed to itself and can delete only a row keyed to itself; no project state is reachable from either. Pinned by §7.3, including that the admin-only delete stays `403` for a viewer. |
 | Double-counting one human on an upgraded authenticated deployment. | Unavoidable from the old data (§5.2); documented. |
-| Upsert race → `E11000` 500 on a double-click. | §5.3 retry, pinned by a concurrency test. |
-| Agent prompt regressions from the aggregation. | §7.3, including the "appears in exactly one section" case. |
-| `mine` matching two rows for the `anonymous` caller (a legacy row *and* an `anonymous` row for one target). | Only reachable through a race, and self-healing: the adopting write stamps the legacy row, after which there is one. `$arrayElemAt` picks one deterministically from the group; both still count in the totals. |
+| Upsert race → `E11000` 500 on a double-click. | §5.4 retry, pinned by a concurrency test. |
+| Agent prompt regressions from the aggregation. | §7.4, including the "appears in exactly one section" case. |
 
 ---
 
 ## 10. Alternatives considered
+
+**Leave pre-#606 rows unattributed and widen the filter for the no-auth
+caller.** The first draft of this plan. It kept the `anonymous` subject out of
+old rows at the cost of a `{$in: [sub, null]}` filter and an `$ifNull` branch in
+the aggregation — ownership spelled two ways, in two places, that have to agree
+forever. Rejected on review: no-auth and `anonymous` are one user, so the
+simpler and truer move is to write that owner down once and compare with `$eq`
+everywhere after.
+
+**Leave them unattributed with no widening at all.** Simplest code, but then the
+no-auth deployment — the default — is not treated as one user: every rating
+already cast stops reading as the caller's on upgrade, and re-clicking writes a
+second row, counting one human twice. Rejected.
+
+**Put the backfill in `services/api/internal/backfill/`.** That package is
+operator-invoked subcommands (`RunBackfillEmbeddings(args []string)`), not
+startup migration. A migration the feature's correctness depends on cannot wait
+for someone to remember to run a command. It goes in `InitDatabase` beside the
+index change it belongs with.
 
 **Keep `Feedback[]` and add a second aggregate endpoint.** Two round trips per
 page, two shapes to keep in step, and the raw listing would hand every viewer
@@ -496,18 +561,11 @@ Rejected in favour of §2.2's two routes. (Note the shape is *not* the Ask
 session one: `ask_sessions`' delete has no admin escape by design, and #606
 explicitly wants one.)
 
-**Backfill `user_id: "anonymous"` onto every legacy row at startup.** Would fix
-the double-count on upgraded authenticated deployments too — by asserting
-something false about who wrote those rows, and by making them undeletable-as-
-unattributed and claimable by the NoAuth caller on a deployment that later turns
-authentication off. The narrow adoption rule of §2.1 buys the part that matters
-without the lie. Rejected.
-
 **Add a `{discovery_id, user_id}` index for the "mine" read.** Unnecessary: the
 read is one aggregation whose `$match` rides the existing `{discovery_id: 1}`
 index, and there is no separate "mine" query to serve.
 
-**A `FEEDBACK_MIN_ROLE` env var.** §2.2.
+**A `FEEDBACK_MIN_ROLE` env var.** §2.2 — settled on review, not included.
 
 **Cap the agent's feedback summaries.** §6 — aggregation restores the bound the
 cap would have re-created.
@@ -520,14 +578,12 @@ cap would have re-created.
   against the run. Pre-existing, not made worse by this change (the key does not
   include it), and fixing it means deciding what to do with rows whose
   `project_id` is already wrong. Not touched.
-- **`Upsert` writes `created_at` on every update**, so it is really
-  "last rated at". Pre-existing; harmless for the aggregate; renaming a stored
-  field is not this issue.
-- **`read_marks` has the same `member` floor for a per-user write**
-  (`server.go:360-361`), so a viewer cannot mark a finding read either. The same
-  argument as §2.2 applies, but it is a different feature and a different
-  surface; a separate issue is the right place for it. Say the word on this PR
-  and it gets filed.
+- **`Upsert` writes `created_at` on every update**, so it is really "last rated
+  at". Pre-existing; harmless for the aggregate; renaming a stored field is not
+  this issue.
+- **Bookmarks and bookmark lists** are also `member`-gated writes on per-user
+  data, but they are a filing feature rather than a feedback/UX signal and the
+  review scoped this PR to feedback and read marks. Not touched.
 - Any surface outside this repository that consumes the feedback endpoints.
   There are none in this repository beyond the five dashboard pages in §3.
 
