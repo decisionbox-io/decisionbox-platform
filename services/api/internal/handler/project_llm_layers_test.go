@@ -3309,3 +3309,75 @@ func TestUpdate_RefusesTwoSpellingsOfThePrecondition(t *testing.T) {
 		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
 	}
 }
+
+// --- review round 7 ---------------------------------------------------
+
+// A managed write persists the configuration — including the two project
+// toggles, which a rename reads and writes back — so an unpinned one could
+// restore a stale toggle after a concurrent change had advanced the revision,
+// and the same revision would then identify two configurations.
+func TestUpdate_AManagedWriteIsHeldToTheRevisionItRead(t *testing.T) {
+	t.Setenv(managedai.EnvGatewayURL, "https://ai.example.com/v1")
+	t.Setenv(managedai.EnvAnalysisModel, "decisionbox-analysis-model")
+	t.Setenv(managedai.EnvBlurbModel, "decisionbox-blurb-model")
+	t.Setenv(managedai.EnvEmbedModel, "decisionbox-embed-model")
+	managedai.Load()
+	t.Cleanup(func() {
+		t.Setenv(managedai.EnvGatewayURL, "")
+		managedai.Load()
+	})
+
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// The first write stores the preset and moves the revision.
+	if w := putProject(t, h, p.ID, `{"name": "first"}`); w.Code != http.StatusOK {
+		t.Fatalf("first: %s", w.Body.String())
+	}
+	at := getLLMConfig(t, h, p.ID).Revision
+
+	// A write asserting the OLD revision is refused rather than restoring
+	// whatever it was holding.
+	w := putProject(t, h, p.ID, fmt.Sprintf(`{"name": "stale", "if_llm_config_revision": %d}`, at-1))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", w.Code, w.Body.String())
+	}
+}
+
+// withLegacyModelConfig restores the legacy model-scoped settings for the
+// seed, and resolving the toggles against the project's own stripped entries
+// undid it: a legacy prompt_cache of false and reasoning of true came back as
+// true and false, and saving the untouched form persisted both reversals.
+func TestGetProjectLLMConfig_SeedsLegacyTogglesRatherThanTheirDefaults(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	// The legacy config is the ONLY place these are set.
+	p.LLM = models.LLMConfig{
+		Provider: "bedrock", Model: "opus",
+		Config: map[string]string{
+			gollm.PromptCacheKey:      "false",
+			gollm.ReasoningEnabledKey: "true",
+		},
+	}
+	// Stored connection, same provider, stripped of the model-scoped half.
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock"},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	row := cfg.LayerModels[llmlayer.DefaultLayer]
+	if got := row.Config[gollm.PromptCacheKey]; got != "false" {
+		t.Errorf("pre-filled prompt_cache = %q, want the legacy false", got)
+	}
+	if got := row.Config[gollm.ReasoningEnabledKey]; got != "true" {
+		t.Errorf("pre-filled reasoning_enabled = %q, want the legacy true", got)
+	}
+}

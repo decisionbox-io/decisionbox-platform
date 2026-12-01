@@ -749,6 +749,10 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// asserted, whether the configuration actually changed, and whether the
 	// request named any LLM field at all.
 	llmSent := llmFieldSent(sentFields)
+	// Whether this write will persist an LLM field at all: a request that
+	// named one, or any write on a managed deployment, where the gateway
+	// preset is applied to every one.
+	persistsLLMConfig := llmSent || managedai.Enabled()
 	writeErr := h.repo.UpdateProjectWrite(r.Context(), id, existing, database.ProjectWriteOptions{
 		// The expectation the CLIENT asserted, or — for a write that touches
 		// the configuration without asserting one — the revision this
@@ -765,14 +769,14 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		//
 		// A client that sends its own pin keeps it, since that assertion may
 		// be older than this request's read and is the one it wants checked.
-		ExpectLLMConfigRevision:  llmWriteExpectation(llmBefore, llmSent, managedai.Enabled()),
+		ExpectLLMConfigRevision:  llmWriteExpectation(llmBefore, persistsLLMConfig),
 		AdvanceLLMConfigRevision: llmConfigAdvances(existing, llmBefore),
 		// A managed deployment is the exception: managedai.Apply replaces the
 		// configuration with the gateway preset on EVERY write, named or
 		// not, so omitting the fields would discard the preset the response
 		// then claims. There is no user-supplied configuration there to
 		// replay in the first place.
-		LeaveLLMConfigAlone: !llmSent && !managedai.Enabled(),
+		LeaveLLMConfigAlone: !persistsLLMConfig,
 	})
 	if errors.Is(writeErr, database.ErrLLMConfigRevisionConflict) {
 		writeError(w, http.StatusConflict, llmConfigRevisionConflictMessage)

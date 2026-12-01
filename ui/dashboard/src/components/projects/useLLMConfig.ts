@@ -495,7 +495,6 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setSavedIds(entries.map((e) => e.id));
       setSavedEntries(entries);
       setSavedLayerModels(layerModels);
-      setSavedGeneration((n) => n + 1);
       setSeeded(false);
       setConfigured(true);
       setConfigRevision(nextRevision(saved, configRevision));
@@ -522,6 +521,15 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         return false;
       }
       setEntryForms((prev) => prev.map((f) => ({ ...f, apiKey: '', isNew: false })));
+      // Moved HERE, after the credential has landed.
+      //
+      // This is the signal that invalidates every per-connection model list,
+      // and a credential is the one thing that changes what a connection can
+      // answer without changing its identity. Bumping it before the secret
+      // write meant the refetch it triggers went out with the OLD key and
+      // nothing re-fired afterwards, so a successful save left the picker
+      // showing the previous credential's models.
+      setSavedGeneration((n) => n + 1);
       // Best-effort, and deliberately NOT part of whether the save
       // succeeded: listing secrets needs admin, while editing the
       // configuration does not. A member's valid save would otherwise be

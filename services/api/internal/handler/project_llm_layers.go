@@ -731,7 +731,13 @@ func seedProjectLLMConfig(project *models.Project, resp *projectLLMConfigRespons
 			// pre-filled as true and saving the untouched form turned
 			// caching back on.
 			if row, ok := kept[llmlayer.DefaultLayer]; ok {
-				row.Config = resolvedRowConfig(project, llmlayer.DefaultLayer, row)
+				// From `derive`, not the project: that is the configuration
+				// with the legacy model-scoped settings restored, and
+				// resolving against the project's own stripped entries
+				// undid the restore — a legacy prompt_cache of false and
+				// reasoning of true came back as true and false, and saving
+				// the untouched form persisted both reversals.
+				row.Config = resolvedToggles(derive, row)
 				kept[llmlayer.DefaultLayer] = row
 			}
 			resp.LayerModels = kept
@@ -1263,15 +1269,20 @@ func captureLLMPreMergeState(p *models.Project, pin *int) llmPreMergeState {
 // configuration it never saw and reverting it under a revision someone else
 // is holding.
 //
-// Nothing for a write that names no LLM field, since it no longer writes one;
-// and nothing in managed mode, where the gateway preset is authoritative on
-// every write and a refusal would block an unrelated edit over a
-// configuration no user owns.
-func llmWriteExpectation(before llmPreMergeState, llmSent, managed bool) *int {
+// Nothing for a write that does not persist an LLM field, since it cannot
+// disturb one.
+//
+// Managed mode is NOT exempt. The gateway preset is authoritative, but the
+// write still persists the configuration — including the two project toggles,
+// which a rename reads and writes back — so an unpinned managed write could
+// restore a stale one after a concurrent change had advanced the revision,
+// and the same revision would then identify two configurations. Being held to
+// what it read costs nothing when nothing else is writing.
+func llmWriteExpectation(before llmPreMergeState, persistsLLMConfig bool) *int {
 	if before.pin != nil {
 		return before.pin
 	}
-	if !llmSent || managed {
+	if !persistsLLMConfig {
 		return nil
 	}
 	read := before.revision
@@ -1431,7 +1442,19 @@ func resolvedRowConfig(p *models.Project, key string, lm llmlayer.LayerModel) ma
 	if key != llmlayer.DefaultLayer {
 		return lm.Config
 	}
-	spec, err := p.LayerSpecUnchecked(llmlayer.DefaultLayer)
+	return resolvedToggles(p.LLMLayerConfig(), lm)
+}
+
+// resolvedToggles states a row's two toggles as the given configuration
+// resolves them — which merges the entry's config over the project-level
+// fields, and is therefore what actually runs.
+//
+// Takes the configuration rather than the project so a caller can resolve
+// through a RECONSTRUCTED one. The settings seed does: it restores the legacy
+// model-scoped settings onto the entries first, and resolving through the
+// project's own stripped entries would undo that.
+func resolvedToggles(cfg llmlayer.ProjectConfig, lm llmlayer.LayerModel) map[string]string {
+	spec, err := cfg.SpecUnchecked(llmlayer.DefaultLayer)
 	if err != nil {
 		return lm.Config
 	}

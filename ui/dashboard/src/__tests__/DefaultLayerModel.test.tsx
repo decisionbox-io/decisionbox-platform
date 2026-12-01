@@ -340,6 +340,16 @@ describe('DefaultLayerModel — a checked credential beats a fetched list', () =
     await waitFor(() => expect(picker.getAttribute('data-models')).toBe('big-200k,small-8k'));
   });
 
+  // Check connection finding nothing and Reload models finding something are
+  // both answers about this connection, and the useful one is the list.
+  // Preferring the empty array left Reload unable to fill the picker.
+  it('does not let an empty discovery hide a populated fetch', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({ models: LIVE });
+    renderCard({ discoveredModels: { [connectionKeyFor(ENTRY)]: [] } });
+    const picker = await screen.findByLabelText('Model');
+    await waitFor(() => expect(picker.getAttribute('data-models')).toBe('big-200k,small-8k'));
+  });
+
   it('falls back to the fetched list when nothing has been checked', async () => {
     (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
       models: [{ id: 'from-the-server', name: 'Server' } as never],

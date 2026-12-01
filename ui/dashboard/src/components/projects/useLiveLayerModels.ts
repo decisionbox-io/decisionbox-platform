@@ -230,6 +230,7 @@ export function useLiveLayerModels({
    */
   const modelsFor = (entryId: string, layer = DEFAULT_LAYER) => {
     if (connectionUnsaved(entryId)) return discoveredModels?.[editedConnectionKey(entryId)] ?? null;
+    const fetched = liveByEntry[cacheKeyFor(entryId, layer)] ?? null;
     // A list the check discovered for THIS connection wins over one fetched
     // for it earlier, because the check is the newer answer — and for a
     // replacement credential it is the only correct one. Typing a new key
@@ -240,9 +241,20 @@ export function useLiveLayerModels({
     //
     // Keyed by the connection either way, so a list discovered before an
     // edit is not offered after it.
+    //
+    // Not for a layer that lists under its OWN credential. The check runs
+    // the entry's chain, and table descriptions resolve
+    // blurb-llm-credentials first — so a check on the default card would
+    // otherwise answer for a layer it has not authenticated as, and let a
+    // model be saved that schema indexing cannot reach.
+    if (listsByLayer(layer)) return fetched;
     const discovered = discoveredModels?.[editedConnectionKey(entryId)];
-    if (discovered) return discovered;
-    return liveByEntry[cacheKeyFor(entryId, layer)] ?? null;
+    // An empty discovery is not preferred over a populated fetch: Check
+    // connection finding nothing and Reload models finding something are
+    // both answers about this connection, and the useful one is the list.
+    // Preferring the empty array left Reload unable to fill the picker.
+    if (discovered && discovered.length > 0) return discovered;
+    return fetched;
   };
 
   /**

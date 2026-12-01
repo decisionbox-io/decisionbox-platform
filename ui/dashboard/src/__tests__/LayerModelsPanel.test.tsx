@@ -686,3 +686,38 @@ describe('LayerModelsPanel — an override inherits the default row', () => {
     await act(async () => {});
   });
 });
+
+// Table descriptions resolve blurb-llm-credentials before the entry's own
+// key, so a check run on the default card has not authenticated as that
+// layer. Preferring its result there would let a model be saved that schema
+// indexing cannot reach.
+describe('LayerModelsPanel — a layer that lists under its own credential keeps its own list', () => {
+  it('ignores a discovery made with the entry credential', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockImplementation((_p: string, body: Record<string, string>) => (
+      body.layer === 'table_descriptions'
+        ? Promise.resolve({ models: [{ id: 'what-indexing-can-reach' }] })
+        : Promise.resolve({ models: [{ id: 'what-the-entry-can-reach' }] })
+    ));
+    render(
+      <MantineProvider>
+        <LayerModelsPanel
+          projectId="proj-1" entries={ENTRIES} savedEntries={ENTRIES}
+          providers={[BEDROCK_META as never]}
+          value={{
+            [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' },
+            table_descriptions: { provider_id: 'default', model: 'haiku' },
+          }}
+          onChange={jest.fn()}
+          discoveredModels={{ [connectionKeyFor(ENTRIES[0])]: [{ id: 'what-the-entry-can-reach' } as never] }}
+        />
+      </MantineProvider>,
+    );
+    await screen.findByText('Small layers');
+    await waitFor(() => expect(api.listLiveLLMModelsForProvider).toHaveBeenCalledWith(
+      'proj-1', expect.objectContaining({ layer: 'table_descriptions' }),
+    ));
+    const pickers = screen.getAllByLabelText('Model');
+    const tdPicker = pickers[pickers.length - 1];
+    await waitFor(() => expect(tdPicker.getAttribute('data-models')).toBe('what-indexing-can-reach'));
+  });
+});
