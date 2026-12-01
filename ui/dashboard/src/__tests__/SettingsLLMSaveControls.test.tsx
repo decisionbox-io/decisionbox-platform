@@ -85,6 +85,7 @@ const llmConfig = {
   hasStoredDefaultModel: false,
   modelsTabBlocked: false,
   providersTabDirty: false,
+  credentialsPending: [] as string[],
   liveModels: { marker: true },
   save: jest.fn().mockResolvedValue(true),
   saveModels: jest.fn().mockResolvedValue(true),
@@ -122,6 +123,7 @@ beforeEach(() => {
   llmConfig.hasStoredDefaultModel = false;
   llmConfig.modelsTabBlocked = false;
   llmConfig.providersTabDirty = false;
+  llmConfig.credentialsPending = [];
   llmConfig.saving = false;
   llmConfig.savingModels = false;
   llmConfig.save = jest.fn().mockResolvedValue(true);
@@ -342,5 +344,21 @@ describe('settings — one LLM save at a time', () => {
     await renderPage('Per-layer models');
     expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeDisabled();
     llmConfig.saving = false;
+  });
+});
+
+// The connection is saved and its key is not, so a layer row would be stored
+// against something the server cannot reach. That is a different reason from
+// unsaved form state, and it gets its own words.
+describe('settings — a pending credential names itself', () => {
+  it('says the key has not been stored and where to press Save', async () => {
+    llmConfig.hasStoredDefaultModel = true;
+    llmConfig.modelsTabBlocked = true;
+    llmConfig.providersTabDirty = false;
+    llmConfig.credentialsPending = ['default'];
+    await renderPage('Per-layer models');
+
+    expect(screen.getByText(/A credential has not been stored yet/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeDisabled();
   });
 });

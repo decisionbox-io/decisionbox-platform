@@ -3384,3 +3384,51 @@ func TestGetProjectLLMConfig_SeedsLegacyTogglesRatherThanTheirDefaults(t *testin
 		t.Errorf("pre-filled reasoning_enabled = %q, want the legacy true", got)
 	}
 }
+
+// --- review round 9 ---------------------------------------------------
+
+// A project with stored ROWS and no stored entries derives its connections
+// from the legacy fields, so a legacy write changes the connection GET
+// reports. Asking only about the rows missed that, and a save pinned to the
+// unmoved revision restored the old connection.
+func TestUpdate_ALegacyConnectionChangeMovesTheRevisionWhenEntriesAreSynthesised(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus", Config: map[string]string{"region": "us-east-1"}}
+	// Rows stored, entries synthesised.
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	p.LLMConfigVersion = llmlayer.ConfigVersion
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	before := getLLMConfig(t, h, p.ID)
+	if before.Providers[0].Config["region"] != "us-east-1" {
+		t.Fatalf("derived connection = %+v, want the legacy region", before.Providers[0].Config)
+	}
+
+	// A legacy write moves the connection the page is shown.
+	if w := putProject(t, h, p.ID, `{"llm": {"provider": "bedrock", "model": "opus", "config": {"region": "eu-west-1"}}}`); w.Code != http.StatusOK {
+		t.Fatalf("legacy write: %s", w.Body.String())
+	}
+	after := getLLMConfig(t, h, p.ID)
+	if after.Providers[0].Config["region"] != "eu-west-1" {
+		t.Fatalf("derived connection = %+v, want the new region", after.Providers[0].Config)
+	}
+	if after.Revision == before.Revision {
+		t.Errorf("revision stayed at %d while the connection shown changed", before.Revision)
+	}
+
+	// So a save pinned to what the page loaded is refused rather than
+	// restoring the old connection.
+	w := putProject(t, h, p.ID, fmt.Sprintf(`{
+	  "if_llm_config_revision": %d,
+	  "llm_providers": [{"id": "default", "provider": "bedrock", "config": {"region": "us-east-1"}}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "opus"}}
+	}`, before.Revision))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409: %s", w.Code, w.Body.String())
+	}
+}

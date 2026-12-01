@@ -563,9 +563,15 @@ export default function ProjectSettingsPage() {
               && llmConfig.hasStoredDefaultModel
               && llmConfig.modelsTabBlocked && (
               <LLMSaveBlockedAlert
-                message={llmConfig.providersTabDirty
-                  ? 'There are unsaved changes to the connection or the default model. Save the configuration first, so a layer here cannot be stored against something the server does not have yet.'
-                  : 'A connection carries settings — a token cap or a wire override — that only the whole-configuration save can move onto the layers. Save it once there, then edit them here.'}
+                message={(() => {
+                  if (llmConfig.credentialsPending.length > 0) {
+                    return 'A credential has not been stored yet. The connection is saved but its key is not, so a layer here would be stored against something the server cannot reach — press Save on LLM Providers again.';
+                  }
+                  if (llmConfig.providersTabDirty) {
+                    return 'There are unsaved changes to the connection or the default model. Save the configuration first, so a layer here cannot be stored against something the server does not have yet.';
+                  }
+                  return 'A connection carries settings — a token cap or a wire override — that only the whole-configuration save can move onto the layers. Save it once there, then edit them here.';
+                })()}
                 owner="providers"
                 current="models"
                 onGo={(tab) => setActiveTab(tab === 'models' ? 'models' : 'ai')}

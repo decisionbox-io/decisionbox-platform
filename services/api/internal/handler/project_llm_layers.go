@@ -1388,16 +1388,20 @@ func llmConfigFingerprint(p *models.Project) string {
 		writeSortedConfig(&b, e.Config)
 	}
 	b.WriteString("\x02")
-	// With no stored rows, the settings page is shown the SEED — derived from
-	// the legacy fields — so those fields are part of the configuration a pin
-	// asserts. Without them a legacy `llm` write changed the pre-filled model
-	// while leaving the revision where it was, and a page opened beforehand
-	// could save its old pre-fill with a pin the server still accepted.
+	// Whenever EITHER half is derived, the settings page is shown values that
+	// come from the legacy fields — so those fields are part of the
+	// configuration a pin asserts.
 	//
-	// Only with no rows: dualWriteLegacyLLM rewrites these fields from the
-	// resolved rows on every configured write, so including them there would
-	// count the same change twice.
-	if len(p.LayerModels) == 0 {
+	// With no rows that is the model; with no ENTRIES it is the connections,
+	// which EffectiveProviders synthesises from the same fields. Asking only
+	// about the rows missed the second case, so on a project with rows and no
+	// stored entries a legacy write changed the connection GET reports while
+	// the revision stood still, and a save pinned to it restored the old one.
+	//
+	// Not when both halves are stored: dualWriteLegacyLLM rewrites these
+	// fields from the resolved rows on every configured write, so including
+	// them there would count one change twice.
+	if len(p.LayerModels) == 0 || len(p.LLMProviders) == 0 {
 		writeCounted(&b, p.LLM.Provider)
 		writeCounted(&b, p.LLM.Model)
 		writeSortedConfig(&b, p.LLM.Config)

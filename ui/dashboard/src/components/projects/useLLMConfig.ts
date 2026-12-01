@@ -162,6 +162,12 @@ export interface UseLLMConfig {
   modelsTabBlocked: boolean;
   /** True while the Providers tab specifically has unsaved work. */
   providersTabDirty: boolean;
+  /**
+   * Entry ids whose credential write has not landed. The connection is
+   * stored; its key is not — so it is not probed, and no layer row is
+   * written against it.
+   */
+  credentialsPending: string[];
   /** The shared live-model instance both tabs render from. */
   liveModels: UseLiveLayerModels;
   /** Writes layer_models alone — the per-layer tab's save. */
@@ -204,6 +210,16 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   // Providers tab has only drafted.
   const [savedLayerModels, setSavedLayerModels] = useState<Record<string, LayerModel>>({});
   const [entrySettingsStored, setEntrySettingsStored] = useState(false);
+  // Entry ids whose credential write did not land.
+  //
+  // Separate from savedEntries, which must always say what the SERVER has.
+  // Overloading that to mean "and its key is ready" came apart twice: a
+  // key-only rotation that failed left the entries matching, so the
+  // per-layer tab saved against a key the server never got; and reverting
+  // the form after a failed host change made it match a deliberately stale
+  // snapshot, re-enabling the probe that would send the old key to the newly
+  // stored host. Readiness is its own fact and gates its own things.
+  const [credentialsPending, setCredentialsPending] = useState<string[]>([]);
   const [discoveredModels, setDiscoveredModels] = useState<Record<string, LiveModel[]>>({});
   const reportDiscoveredModels = useCallback((connectionKey: string, models: LiveModel[]) => {
     setDiscoveredModels((prev) => ({ ...prev, [connectionKey]: models }));
@@ -370,7 +386,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
    * the entry would keep supplying it and the value would come back on
    * reload. Only the combined save strips the entry.
    */
-  const modelsTabBlocked = providersTabDirty || entrySettingsStored;
+  const modelsTabBlocked = providersTabDirty || entrySettingsStored || credentialsPending.length > 0;
 
   // ONE instance, shared by both tabs. Two would each fetch their own lists,
   // neither would notice the other's save, and the token caps the default row
@@ -378,6 +394,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   // lesson the entries themselves taught when two hooks owned them.
   const liveModels = useLiveLayerModels({
     projectId, entries, savedEntries, savedGeneration, discoveredModels,
+    credentialsPending,
   });
 
   const layersByProviderId = useMemo(() => {
@@ -493,13 +510,12 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // The entry FORMS are not touched here: their typed key and their
       // isNew flag describe the credential, which is still pending.
       //
-      // Nor is savedEntries/savedIds, for the same reason one step removed.
-      // Marking a connection stored is what permits the server-side model
-      // probe for it — and with a key still in flight that probe would send
-      // the PREVIOUS credential to the newly stored host. The save path is
-      // careful to make that window passive and one request long; actively
-      // probing inside it would undo that care. They move below, once the
-      // credential has landed.
+      // savedEntries and savedIds DO move here: they say what the server has,
+      // and it now has these. What they must not also mean is "and its key
+      // is ready" — credentialsPending carries that, and gates the probe and
+      // the per-layer save on its own.
+      setSavedIds(entries.map((e) => e.id));
+      setSavedEntries(entries);
       setSavedLayerModels(layerModels);
       setSeeded(false);
       setConfigured(true);
@@ -518,6 +534,12 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         .filter(Boolean)
         .map((e) => connectionKeyFor(e));
 
+      // Pending from here until each write lands: a connection whose key is
+      // in flight must not be probed, because the server would reach the
+      // stored host with the credential it still holds.
+      const awaitingCredential = entryForms.filter((f) => f.apiKey).map((f) => f.id);
+      if (awaitingCredential.length > 0) setCredentialsPending(awaitingCredential);
+
       try {
         await Promise.all(
           pendingCredentialWrites(entryForms).map(({ key, value }) => api.setSecret(projectId, key, value)),
@@ -535,12 +557,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         return false;
       }
       setEntryForms((prev) => prev.map((f) => ({ ...f, apiKey: '', isNew: false })));
-
-      // The connection counts as stored only now, with its credential beside
-      // it — so the probe that this unlocks uses the key that belongs to the
-      // host it is probing.
-      setSavedIds(entries.map((e) => e.id));
-      setSavedEntries(entries);
+      setCredentialsPending([]);
       // A list discovered with the PREVIOUS credential is not an answer about
       // this connection any more, and the connection's identity has not
       // changed, so nothing else would retire it: Reload could fetch a
@@ -624,6 +641,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     discoveredModels, reportDiscoveredModels,
     layersByProviderId, validationError, validationTab, save, entries,
     configRevision, hasStoredDefaultModel, modelsTabBlocked, providersTabDirty,
+    credentialsPending,
     liveModels, saveModels, savingModels,
   };
 }

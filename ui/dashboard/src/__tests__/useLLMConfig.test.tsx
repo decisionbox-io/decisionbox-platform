@@ -799,7 +799,10 @@ describe('useLLMConfig.save — a failed credential write leaves one story', () 
     expect(hook.result.current.savedIds).toContain('default');
     expect(hook.result.current.hasStoredDefaultModel).toBe(true);
     expect(hook.result.current.configRevision).toBe(9);
-    expect(hook.result.current.modelsTabBlocked).toBe(false);
+    // ...and the credential's absence is its OWN fact, which is what holds
+    // the per-layer tab back rather than a lie about the stored connection.
+    expect(hook.result.current.credentialsPending).toContain('default');
+    expect(hook.result.current.modelsTabBlocked).toBe(true);
     // And the typed key is kept, so pressing Save again is a retry.
     expect(hook.result.current.entryForms[0].apiKey).toBe('the-key');
   });
@@ -842,24 +845,46 @@ describe('useLLMConfig.save — a connection is stored only once its key is', ()
     return hook;
   }
 
-  // Marking it stored is what permits the server-side model probe, and with
-  // a key still in flight that probe would send the PREVIOUS credential to
-  // the newly stored host.
-  it('does not mark it stored when the credential write fails', async () => {
+  // savedEntries says what the SERVER has, truthfully, even when the key did
+  // not land — overloading it to mean "and its key is ready" came apart in
+  // both directions. Readiness is its own fact, and it is what gates the
+  // probe and the per-layer save.
+  it('records the stored connection and marks the credential pending', async () => {
     const hook = await repointAndRotate(true);
     const stored = hook.result.current.savedEntries.find((e) => e.id === 'default');
-    expect(stored?.provider).toBe('bedrock');
-    // And so the per-layer tab will not write a row against it either.
+    expect(stored?.provider).toBe('ollama');
+    expect(hook.result.current.credentialsPending).toContain('default');
+    // So no row is written against a connection the server cannot reach.
     expect(hook.result.current.modelsTabBlocked).toBe(true);
     // The configuration itself IS saved, and says so.
     expect(hook.result.current.configured).toBe(true);
     expect(hook.result.current.configRevision).toBe(4);
   });
 
-  it('marks it stored once the credential lands', async () => {
+  // And a key-only rotation that fails is caught too: the connection fields
+  // match, so nothing about the entries says anything is wrong — only
+  // readiness does.
+  it('holds the per-layer tab after a failed key-only rotation', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 4 });
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-new-key' })),
+      );
+    });
+    await act(async () => { await hook.result.current.save(); });
+
+    expect(hook.result.current.providersTabDirty).toBe(false);
+    expect(hook.result.current.credentialsPending).toContain('default');
+    expect(hook.result.current.modelsTabBlocked).toBe(true);
+  });
+
+  it('clears the pending credential once it lands', async () => {
     const hook = await repointAndRotate(false);
     const stored = hook.result.current.savedEntries.find((e) => e.id === 'default');
     expect(stored?.provider).toBe('ollama');
+    expect(hook.result.current.credentialsPending).toHaveLength(0);
     expect(hook.result.current.modelsTabBlocked).toBe(false);
   });
 

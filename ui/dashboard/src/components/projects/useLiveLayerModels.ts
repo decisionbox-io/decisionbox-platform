@@ -49,6 +49,13 @@ export interface UseLiveLayerModelsOptions {
   savedGeneration?: number;
   /** Discovered model lists, keyed by connection — see connectionKeyFor. */
   discoveredModels?: Record<string, LiveModel[]>;
+  /**
+   * Entry ids whose credential write has not landed. The server would reach
+   * the stored host with the credential it still holds, which for a
+   * connection that was just repointed is the previous one — so these are
+   * not probed at all.
+   */
+  credentialsPending?: string[];
 }
 
 export interface UseLiveLayerModels {
@@ -103,6 +110,7 @@ export interface UseLiveLayerModels {
 
 export function useLiveLayerModels({
   projectId, entries, savedEntries, savedGeneration = 0, discoveredModels,
+  credentialsPending,
 }: UseLiveLayerModelsOptions): UseLiveLayerModels {
   const stored = savedEntries ?? entries;
   const [liveByEntry, setLiveByEntry] = useState<Record<string, LiveModel[] | null>>({});
@@ -173,6 +181,9 @@ export function useLiveLayerModels({
     // edited one returns the stored entry's models, which would then be
     // shown against the new provider.
     if (connectionUnsaved(entryId)) return;
+    // Nor about one whose credential has not landed: the probe would reach
+    // the stored host with the key the server still holds.
+    if (credentialsPending?.includes(entryId)) return;
     const key = cacheKeyFor(entryId, layer);
     if (requestedRef.current.has(key)) return;
     requestedRef.current.add(key);
@@ -344,6 +355,12 @@ export function useLiveLayerModels({
   if (savedGenerationRef.current !== savedGeneration) {
     savedGenerationRef.current = savedGeneration;
     requestedRef.current.clear();
+    // The CACHED answers go too, not just the markers that say they were
+    // asked for. Clearing only the markers left the previous credential's
+    // list on screen until the new probe landed, so a model it cannot
+    // access could be picked in between.
+    setLiveByEntry({});
+    setLiveErrors({});
   }
 
   /**
