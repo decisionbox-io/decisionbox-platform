@@ -1135,7 +1135,9 @@ curl -X POST http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/f
 | `comment` | No | string | Optional comment (typically with dislikes), up to 2000 characters |
 
 `target_id` is limited to 200 characters — it is part of the stored key — and a
-longer `target_id` or `comment` is a `400`.
+longer `target_id` or `comment` is a `400`. Both limits are counted in
+characters, not bytes. The dashboard caps the comment field at the same bound,
+so a reader cannot write one the API will refuse.
 
 Upserted per reader: submitting again replaces **your own** previous rating of
 that target and nobody else's.

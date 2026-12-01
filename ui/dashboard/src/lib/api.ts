@@ -1388,6 +1388,14 @@ export interface DebugLogEntry {
 
 export type FeedbackTargetType = 'insight' | 'recommendation' | 'exploration_step';
 
+/**
+ * Mirrors the server's bound on a feedback comment
+ * (`models.MaxFeedbackCommentLen`). The editor caps input at it so a reader
+ * cannot write a comment the API will refuse: the refusal would lose the
+ * rating too, and `FeedbackButtons` has nowhere to show it.
+ */
+export const MAX_FEEDBACK_COMMENT_LEN = 2000;
+
 /** One reader's rating of one finding. A rating belongs to its author. */
 export interface Feedback {
   id: string;

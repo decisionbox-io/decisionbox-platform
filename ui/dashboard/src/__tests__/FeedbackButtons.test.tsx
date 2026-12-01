@@ -6,9 +6,13 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MantineProvider } from '@mantine/core';
 import FeedbackButtons from '@/components/common/FeedbackButtons';
-import { api, TargetFeedback } from '@/lib/api';
+import { api, MAX_FEEDBACK_COMMENT_LEN, TargetFeedback } from '@/lib/api';
 
+// Only `api` is replaced. The module's real constants are kept, so the test
+// asserts the editor is capped at the bound the client actually declares
+// rather than at a number copied into the mock.
 jest.mock('@/lib/api', () => ({
+  ...jest.requireActual('@/lib/api'),
   api: {
     submitFeedback: jest.fn(),
     withdrawFeedback: jest.fn(),
@@ -267,5 +271,31 @@ describe('FeedbackButtons and a late feedback fetch', () => {
     expect(screen.getByLabelText('4 found this useful')).toBeInTheDocument();
     render(rerender, target({ mine: null, likes: 5, dislikes: 0 }));
     expect(screen.getByLabelText('5 found this useful')).toBeInTheDocument();
+  });
+});
+
+describe('FeedbackButtons comment length', () => {
+  it('caps the comment at the limit the server enforces', async () => {
+    // Over the bound the API answers 400 and the component's catch swallows
+    // it, so the reader would lose the rating as well as the comment and be
+    // told nothing. The editor cannot produce one.
+    const user = userEvent.setup();
+    mockedApi.submitFeedback.mockResolvedValue(target({ mine: mine('dislike'), likes: 0, dislikes: 1 }));
+    mount(target());
+
+    await user.click(screen.getByRole('button', { name: /Not useful/ }));
+    const field = screen.getByPlaceholderText(/What was wrong/) as HTMLInputElement;
+
+    expect(field.maxLength).toBe(MAX_FEEDBACK_COMMENT_LEN);
+
+    // Paste past the limit rather than typing 2001 characters one by one.
+    await user.click(field);
+    await user.paste('x'.repeat(MAX_FEEDBACK_COMMENT_LEN + 500));
+    expect(field.value.length).toBe(MAX_FEEDBACK_COMMENT_LEN);
+
+    await user.click(screen.getByText('Submit'));
+    await waitFor(() => expect(mockedApi.submitFeedback).toHaveBeenCalled());
+    const sent = mockedApi.submitFeedback.mock.calls[0][1].comment ?? '';
+    expect(sent.length).toBeLessThanOrEqual(MAX_FEEDBACK_COMMENT_LEN);
   });
 });

@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { ActionIcon, Group, Text, TextInput, Tooltip } from '@mantine/core';
 import { IconThumbUp, IconThumbUpFilled, IconThumbDown, IconThumbDownFilled } from '@tabler/icons-react';
-import { api, FeedbackTargetType, TargetFeedback } from '@/lib/api';
+import { api, FeedbackTargetType, MAX_FEEDBACK_COMMENT_LEN, TargetFeedback } from '@/lib/api';
 
 interface FeedbackButtonsProps {
   projectId?: string;
@@ -141,8 +141,12 @@ export default function FeedbackButtons({ projectId, discoveryId, targetType, ta
 
       {showComment && mine !== 'dislike' && (
         <Group gap={4} wrap="nowrap">
+          {/* Capped at the server's own bound: a longer comment is refused,
+              and the refusal loses the rating with it — with nowhere here to
+              say why. */}
           <TextInput size="xs" placeholder="What was wrong? (optional)" value={comment}
-            onChange={(e) => setComment(e.currentTarget.value)}
+            maxLength={MAX_FEEDBACK_COMMENT_LEN}
+            onChange={(e) => setComment(e.currentTarget.value.slice(0, MAX_FEEDBACK_COMMENT_LEN))}
             onKeyDown={(e) => { if (e.key === 'Enter') handleVote('dislike'); }}
             style={{ width: 200 }} />
           <Text size="xs" c="blue" style={{ cursor: 'pointer', whiteSpace: 'nowrap' }}
