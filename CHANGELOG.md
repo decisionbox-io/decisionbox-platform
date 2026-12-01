@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Feedback on a finding is now one record per reader, not one shared record per finding.** `feedback` rows gain `user_id` and are keyed by `(discovery_id, target_type, target_id, user_id)`, enforced by a new `uq_feedback_target_user` unique index. The old index covered only the first three fields and was unique, so the second reader to rate a finding silently overwrote the first — their comment included — and no interface could honestly say "you marked this useful", because the only fact on record was what the finding was rated. [Details](docs/reference/api.md#feedback).
+
+  `GET /api/v1/discoveries/{runId}/feedback` **changes shape**: it returns one entry per rated target — `{discovery_id, target_type, target_id, mine, likes, dislikes}` — instead of the rows. `mine` is the caller's own rating or an explicit `null`; the totals count every reader. `POST` and the new `DELETE` return the same entry for the target they touched, so a card updates both what it says about you and what it says about everyone from the response of the click that changed them. A client reading the old array shape has to move with it: per-reader data cannot be delivered through a shape with no reader in it. The rows are no longer served at all, which also means a reader's free-text comment is visible to its author and to the database, and to nobody else — a listing of rows would have handed every viewer every colleague's.
+
+  `DELETE /api/v1/discoveries/{runId}/feedback` withdraws the caller's own rating, addressed by target rather than by row id and keyed on the caller, so it cannot reach anyone else's; it is idempotent, because withdrawing a rating you do not have is the state you asked for. `DELETE /api/v1/feedback/{id}` stays `admin`-only and is still how another reader's rating is removed.
+
+  **Existing rows are backfilled on startup** to the subject the platform issues when authentication is off, which is what that subject already means: with authentication off there is one caller, so ratings already cast stay theirs — thumbs keep reading as filled across the upgrade and a re-rating replaces the row instead of adding a second. With authentication on, no principal carries that subject, so those ratings are nobody's: readable, counted, and removable by an admin. One consequence worth knowing on a deployment that ran *with* authentication: a reader who rated a finding before this release and rates it again after will hold two rows, because the old schema never recorded who voted and nothing can recover it.
+
+  The agent folds each finding's readers into one line of `{{PREVIOUS_CONTEXT}}` and renders the split with it ("marked not useful by 3 of 4 readers"). Per-reader rows would otherwise repeat a finding once per reader and list a finding its readers disagree about under *both* "disliked (AVOID)" and "liked (MONITOR)". An even split reads as MONITOR, since AVOID tells the next run to suppress a line of enquiry.
+
+- **Rating a finding and marking one read no longer require `member`.** `POST`/`DELETE /api/v1/discoveries/{runId}/feedback` and `POST`/`DELETE /api/v1/projects/{id}/reads` are now open to `viewer`. Both are the reader reacting to a finding rather than changing project configuration, and both key every write on the caller, so the tier gate only has to admit someone who could own one. The old floor collected the signal from the smallest group and left out the readers it exists to hear from: most business readers can only ever be viewers.
+
 ## [0.43.0] - 2026-11-30
 
 ### Added
