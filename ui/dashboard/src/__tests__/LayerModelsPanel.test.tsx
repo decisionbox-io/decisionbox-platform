@@ -196,7 +196,9 @@ describe('LayerModelsPanel', () => {
     // The model belongs to the connection it was picked from; carrying it to
     // another entry would send a model that entry may not serve.
     const onChangeCalls = () => onChange.mock.calls.map((c) => c[0]);
-    fireEvent.change(screen.getAllByLabelText('Model')[1], { target: { value: 'haiku' } });
+    // The only picker on this panel now: the default pair is edited on the
+    // Providers tab, so the first one here is the override's.
+    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'haiku' } });
     await waitFor(() => expect(onChangeCalls().length).toBeGreaterThan(0));
     expect(onChangeCalls()[0].exploration.model).toBe('haiku');
   });
@@ -229,62 +231,27 @@ describe('LayerModelsPanel — live models for the entries already selected', ()
   });
 });
 
-// Every model-scoped control has to exist on the DEFAULT row too. A project
-// that runs one model everywhere never opens an override, so a control
-// offered only there is a control it cannot reach — which is how the token
-// caps and wire_override disappeared from settings for exactly the
-// customer-named Bedrock / Vertex / Azure deployments that need them.
-describe('LayerModelsPanel — the default row carries the model settings', () => {
-  it('offers the token caps and the wire override', async () => {
-    renderPanel({ [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' } });
-    await screen.findByText('Main layers');
-    // One per row rendered; the default card is the first.
-    expect(screen.getAllByLabelText('Max input tokens').length).toBeGreaterThan(0);
-    expect(screen.getAllByLabelText('Max output tokens').length).toBeGreaterThan(0);
-    expect(screen.getAllByLabelText('Wire override').length).toBeGreaterThan(0);
-  });
-
-  it('writes a wire override onto the default row', async () => {
-    const onChange = renderPanel({ [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' } });
-    await screen.findByText('Main layers');
-    fireEvent.change(screen.getAllByLabelText('Wire override')[0], { target: { value: 'anthropic-messages' } });
-    expect(onChange).toHaveBeenCalled();
-    const next = onChange.mock.calls[onChange.mock.calls.length - 1][0];
-    expect(next[DEFAULT_LAYER].config.wire_override).toBe('anthropic-messages');
-  });
-
-  it('hides the wire override on a provider that does not declare it', async () => {
-    render(
-      <MantineProvider>
-        <LayerModelsPanel
-          projectId="proj-1"
-          entries={[{ id: 'default', label: 'Claude', provider: 'claude' }]}
-          providers={[{ id: 'claude', name: 'Claude', description: '', config_fields: [], auth_methods: [] } as never]}
-          value={{ [DEFAULT_LAYER]: { provider_id: 'default', model: 'sonnet' } }}
-          onChange={jest.fn()}
-        />
-      </MantineProvider>,
-    );
-    await screen.findByText('Main layers');
-    expect(screen.queryByLabelText('Wire override')).not.toBeInTheDocument();
-  });
-});
 
 // The default row always uses the reserved entry — the API refuses anything
 // else, because the legacy mirror an older agent image reads resolves its
 // credential from a fixed key. A picker here produced a selection that could
 // never be saved.
 describe('LayerModelsPanel — the default row is pinned to the reserved entry', () => {
-  it('shows the connection rather than offering a choice', async () => {
+  it('shows the default pair read-only, naming it as a layer picker would', async () => {
     renderPanel({ [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' } });
     await screen.findByText('Main layers');
 
-    // Not a control at all: a box that looks typeable, or a dropdown that
-    // looks openable, promises a choice the API refuses.
+    // Not a control at all. The pair is edited on the Providers tab, beside
+    // the connection it is chosen from; here it is context, because an
+    // override only reads in contrast to what it overrides.
     expect(screen.queryByLabelText('Provider')).not.toBeInTheDocument();
-    // And it names the entry the way the layer pickers name it, so one
-    // connection is not called two things on one screen.
-    expect(screen.getByText('Bedrock — Opus')).toBeInTheDocument();
+    expect(screen.getByText('Bedrock — Opus · opus')).toBeInTheDocument();
+  });
+
+  it('says so when the default pair has no model yet', async () => {
+    renderPanel({ [DEFAULT_LAYER]: { provider_id: 'default', model: '' } });
+    await screen.findByText('Main layers');
+    expect(screen.getByText('Bedrock — Opus — no model chosen yet')).toBeInTheDocument();
   });
 
   it('names it exactly as a layer picker would', async () => {
@@ -308,15 +275,6 @@ describe('LayerModelsPanel — the default row is pinned to the reserved entry',
     expect(screen.getAllByText('Bedrock — Opus').length).toBeGreaterThan(0);
   });
 
-  it('keeps writing the reserved entry onto the row', async () => {
-    const onChange = renderPanel({ [DEFAULT_LAYER]: { model: 'opus' } });
-    await screen.findByText('Main layers');
-    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'sonnet' } });
-    const next = onChange.mock.calls[onChange.mock.calls.length - 1][0];
-    expect(next[DEFAULT_LAYER].provider_id).toBe('default');
-    expect(next[DEFAULT_LAYER].model).toBe('sonnet');
-  });
-
   // An override row DOES choose, which is the whole point of a second entry.
   it('still offers the choice on a layer of its own', async () => {
     renderPanel({
@@ -329,30 +287,6 @@ describe('LayerModelsPanel — the default row is pinned to the reserved entry',
   });
 });
 
-// A model list that failed to load must not stay empty for the session. An
-// entry the user has just added is not on the server yet, so the lookup 404s
-// — and the picker stayed empty even after the connection was saved and
-// working.
-describe('LayerModelsPanel — a failed model load can be retried', () => {
-  it('offers a reload and asks again', async () => {
-    (api.listLiveLLMModelsForProvider as jest.Mock).mockRejectedValueOnce(new Error('not found'));
-    // An override on a MAIN layer, which is the group the accordion opens
-    // with — a collapsed panel's controls are not reachable.
-    renderPanel({
-      [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' },
-      analysis: { provider_id: 'cheap', model: '' },
-    });
-    await screen.findByText('Main layers');
-    await waitFor(() => expect(api.listLiveLLMModelsForProvider).toHaveBeenCalled());
-
-    const before = (api.listLiveLLMModelsForProvider as jest.Mock).mock.calls.length;
-    const reload = screen.getAllByRole('button', { name: 'Reload models' })[0];
-    fireEvent.click(reload);
-    await waitFor(() => {
-      expect((api.listLiveLLMModelsForProvider as jest.Mock).mock.calls.length).toBeGreaterThan(before);
-    });
-  });
-});
 
 // An entry keeps its id when its provider, endpoint or credentials change —
 // that is what an id is for. Caching the model list against the id alone
@@ -417,137 +351,6 @@ describe('LayerModelsPanel — a changed connection invalidates its model list',
   });
 });
 
-// The live-model endpoint answers about the STORED connection. A list
-// fetched while the form says something else describes the stored entry —
-// so caching it against the edited values left a repointed entry offering
-// its old provider's models, and saving did not clear them because the key
-// was already the new one.
-describe('LayerModelsPanel — an edited connection has no model list yet', () => {
-  const EDITED: LLMProviderEntry[] = [
-    { id: 'default', label: 'Claude', provider: 'claude' },
-    ENTRIES[1],
-  ];
-
-  it('does not ask the server about a connection it has not got', async () => {
-    render(
-      <MantineProvider>
-        <LayerModelsPanel
-          projectId="proj-1" entries={EDITED} savedEntries={ENTRIES}
-          providers={[BEDROCK_META as never]}
-          value={{ [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' } }}
-          onChange={jest.fn()}
-        />
-      </MantineProvider>,
-    );
-    await screen.findByText('Main layers');
-    const askedForDefault = (api.listLiveLLMModelsForProvider as jest.Mock).mock.calls
-      .filter(([, body]) => body.provider_id === 'default');
-    expect(askedForDefault).toHaveLength(0);
-  });
-
-  it('asks once the form matches what was saved', async () => {
-    render(
-      <MantineProvider>
-        <LayerModelsPanel
-          projectId="proj-1" entries={ENTRIES} savedEntries={ENTRIES}
-          providers={[BEDROCK_META as never]}
-          value={{ [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' } }}
-          onChange={jest.fn()}
-        />
-      </MantineProvider>,
-    );
-    await waitFor(() => {
-      const asked = (api.listLiveLLMModelsForProvider as jest.Mock).mock.calls
-        .filter(([, body]) => body.provider_id === 'default');
-      expect(asked.length).toBeGreaterThan(0);
-    });
-  });
-
-  // ...but refusing to ask is only half an answer. Repointing an entry also
-  // clears its model (it named the old provider), and saving is blocked
-  // until a model is chosen — so a picker with nothing in it and a Reload
-  // that declines to fetch is a dead end reachable in two clicks. The
-  // Providers tab has already authenticated against the NEW connection to
-  // list its models; that list is the one honest thing to offer here.
-  it('offers the models the providers tab discovered for the edited connection', async () => {
-    render(
-      <MantineProvider>
-        <LayerModelsPanel
-          projectId="proj-1" entries={EDITED} savedEntries={ENTRIES}
-          providers={[BEDROCK_META as never]}
-          value={{ [DEFAULT_LAYER]: { provider_id: 'default', model: '' } }}
-          onChange={jest.fn()}
-          discoveredModels={{
-            [connectionKeyFor(EDITED[0])]: [
-              { id: 'claude-opus-5', display_name: 'Opus 5', wire: 'anthropic', source: 'live', dispatchable: true },
-            ] as never,
-          }}
-        />
-      </MantineProvider>,
-    );
-    await screen.findByText('Main layers');
-    // The default row's picker is the one the repointed entry blocks.
-    const pickers = screen.getAllByLabelText('Model');
-    expect(pickers.some((p) => p.getAttribute('data-models') === 'claude-opus-5')).toBe(true);
-    // Still without asking the server about a connection it has not got.
-    expect((api.listLiveLLMModelsForProvider as jest.Mock).mock.calls
-      .filter(([, body]) => body.provider_id === 'default')).toHaveLength(0);
-  });
-
-  // The guard exists because the server answers about the STORED connection.
-  // Nothing discovered for the edited one is not a licence to fall back to
-  // the stored one's list.
-  it('leaves the picker empty when nothing was discovered for it', async () => {
-    render(
-      <MantineProvider>
-        <LayerModelsPanel
-          projectId="proj-1" entries={EDITED} savedEntries={ENTRIES}
-          providers={[BEDROCK_META as never]}
-          value={{ [DEFAULT_LAYER]: { provider_id: 'default', model: '' } }}
-          onChange={jest.fn()}
-          discoveredModels={{
-            [connectionKeyFor(ENTRIES[1])]: [
-              { id: 'other', display_name: 'Other', wire: '', source: 'live', dispatchable: true },
-            ] as never,
-          }}
-        />
-      </MantineProvider>,
-    );
-    await screen.findByText('Main layers');
-    const pickers = screen.getAllByLabelText('Model');
-    expect(pickers.every((p) => p.getAttribute('data-models') !== 'other')).toBe(true);
-  });
-
-  // Keyed by entry id, a list discovered for Ollama was still offered after
-  // the entry was repointed again — and the Models tab clears the model on a
-  // provider change, so the user would pick one of those stale ids and save
-  // it against a connection that cannot serve it.
-  it('does not offer a list discovered before the connection changed again', async () => {
-    const AGAIN: LLMProviderEntry[] = [
-      { id: 'default', label: 'vLLM', provider: 'litellm', config: { base_url: 'http://vllm' } },
-      ENTRIES[1],
-    ];
-    render(
-      <MantineProvider>
-        <LayerModelsPanel
-          projectId="proj-1" entries={AGAIN} savedEntries={ENTRIES}
-          providers={[BEDROCK_META as never]}
-          value={{ [DEFAULT_LAYER]: { provider_id: 'default', model: '' } }}
-          onChange={jest.fn()}
-          // Discovered while the entry still said Claude.
-          discoveredModels={{
-            [connectionKeyFor(EDITED[0])]: [
-              { id: 'claude-opus-5', display_name: 'Opus 5', wire: 'anthropic', source: 'live', dispatchable: true },
-            ] as never,
-          }}
-        />
-      </MantineProvider>,
-    );
-    await screen.findByText('Main layers');
-    const pickers = screen.getAllByLabelText('Model');
-    expect(pickers.every((p) => p.getAttribute('data-models') !== 'claude-opus-5')).toBe(true);
-  });
-});
 
 // The same connection reaches the key from two directions — built from a
 // form on the Providers tab, decoded from the server on the Models tab — so
@@ -586,13 +389,13 @@ describe('LayerModelsPanel — inherited toggles show what will run', () => {
     });
     await screen.findByText('Main layers');
 
+    // The override's own controls. The default row's live on the Providers
+    // tab, so the one set here is the inheriting one — which is the subject.
     const caching = screen.getAllByRole('switch', { name: /Prompt caching/ });
     const reasoning = screen.getAllByRole('switch', { name: /Reasoning/ });
-    // [0] is the default card; [1] is the override row below it.
+    expect(caching).toHaveLength(1);
     expect(caching[0]).not.toBeChecked();
-    expect(caching[1]).not.toBeChecked();
     expect(reasoning[0]).toBeChecked();
-    expect(reasoning[1]).toBeChecked();
   });
 
   it('still shows an override that sets its own', async () => {
@@ -602,8 +405,8 @@ describe('LayerModelsPanel — inherited toggles show what will run', () => {
     });
     await screen.findByText('Main layers');
     const caching = screen.getAllByRole('switch', { name: /Prompt caching/ });
-    expect(caching[0]).not.toBeChecked();
-    expect(caching[1]).toBeChecked();
+    expect(caching).toHaveLength(1);
+    expect(caching[0]).toBeChecked();
   });
 });
 
@@ -649,7 +452,13 @@ describe('LayerModelsPanel — a save refetches the model lists', () => {
         models: [{ id: 'fresh', display_name: 'Fresh', wire: '', source: 'live', dispatchable: true }],
       });
 
-    const value = { [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' } };
+    // An override row, because the only pickers on this panel are the
+    // overrides' — and a picker is what shows which answer landed. It shares
+    // the default entry, so it shares the cache key under test.
+    const value = {
+      [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' },
+      analysis: { provider_id: 'default', model: 'opus' },
+    };
     const el = (gen: number) => (
       <MantineProvider>
         <LayerModelsPanel
@@ -727,99 +536,7 @@ describe('LayerModelsPanel — table descriptions list under their own credentia
   });
 });
 
-// Live discovery that fails comes back as HTTP 200 with a live_error and
-// catalogue-only rows. The combobox filters those out, so the picker looked
-// deliberately empty — and the non-empty row count suppressed the Reload
-// button, leaving no way back short of a page reload.
-describe('LayerModelsPanel — a failed discovery keeps its retry', () => {
-  it('offers Reload when the API reported a live error', async () => {
-    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
-      models: [{ id: 'catalogue-only', name: 'From the catalogue' }],
-      live_error: 'dial tcp: connection refused',
-    });
-    renderPanel({ [DEFAULT_LAYER]: { provider_id: 'default', model: 'opus' } });
-    await screen.findByText('Main layers');
 
-    await waitFor(() => {
-      expect(screen.getAllByRole('button', { name: 'Reload models' }).length).toBeGreaterThan(0);
-    });
-  });
-});
-
-// An uncatalogued gateway model's real window is recorded nowhere unless
-// the picker prefills it: the row carries no override and everything
-// downstream budgets against the global fallback, so a model advertising 8K
-// is handed prompts sized for a much larger one. The single-model editor
-// has always prefilled from what the endpoint REPORTED; the per-layer rows
-// have to as well.
-describe('LayerModelsPanel — selecting a model records its reported limits', () => {
-  const LIVE = [
-    { id: 'small-8k', name: 'Small', source: 'live', dispatchable: true, live_max_input_tokens: 8192, live_max_output_tokens: 1024 },
-    { id: 'big-200k', name: 'Big', source: 'live', dispatchable: true, live_max_input_tokens: 200000 },
-    { id: 'unknown', name: 'Unknown', source: 'live', dispatchable: true },
-  ];
-
-  beforeEach(() => {
-    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({ models: LIVE });
-  });
-
-  it('prefills the token limits the endpoint reported', async () => {
-    const onChange = renderPanel({ [DEFAULT_LAYER]: { provider_id: 'default', model: '' } });
-    await screen.findByText('Main layers');
-    await waitFor(() => expect(api.listLiveLLMModelsForProvider).toHaveBeenCalled());
-
-    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'small-8k' } });
-    const next = onChange.mock.calls[onChange.mock.calls.length - 1][0];
-    expect(next[DEFAULT_LAYER].config.max_input_tokens).toBe('8192');
-    expect(next[DEFAULT_LAYER].config.max_output_tokens).toBe('1024');
-  });
-
-  it('never overwrites a limit the operator typed', async () => {
-    const onChange = renderPanel({
-      [DEFAULT_LAYER]: { provider_id: 'default', model: '', config: { max_input_tokens: '4096' } },
-    });
-    await screen.findByText('Main layers');
-    await waitFor(() => expect(api.listLiveLLMModelsForProvider).toHaveBeenCalled());
-
-    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'small-8k' } });
-    const next = onChange.mock.calls[onChange.mock.calls.length - 1][0];
-    expect(next[DEFAULT_LAYER].config.max_input_tokens).toBe('4096');
-  });
-
-  it('clears its own stale value when the new model reports none', async () => {
-    const onChange = renderPanel({ [DEFAULT_LAYER]: { provider_id: 'default', model: '' } });
-    await screen.findByText('Main layers');
-    await waitFor(() => expect(api.listLiveLLMModelsForProvider).toHaveBeenCalled());
-
-    // The panel fills 8192 itself here, which is what makes it the panel's
-    // to clear a moment later.
-    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'small-8k' } });
-    expect(onChange.mock.calls.at(-1)![0][DEFAULT_LAYER].config.max_input_tokens).toBe('8192');
-
-    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'unknown' } });
-    const next = onChange.mock.calls.at(-1)![0];
-    expect(next[DEFAULT_LAYER].config?.max_input_tokens).toBeUndefined();
-  });
-
-  // A limit that merely EQUALS what the current model reports is not the
-  // panel's to touch. Pinning input to the number the model reports is the
-  // obvious thing for an operator to type, and recognising that as
-  // auto-filled turned their 8192 into 200000 on the next model switch —
-  // or deleted it when the next model reported nothing.
-  it('leaves a typed limit alone even when it matches the current model', async () => {
-    const onChange = renderPanel({
-      [DEFAULT_LAYER]: { provider_id: 'default', model: 'small-8k', config: { max_input_tokens: '8192' } },
-    });
-    await screen.findByText('Main layers');
-    await waitFor(() => expect(api.listLiveLLMModelsForProvider).toHaveBeenCalled());
-
-    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'big-200k' } });
-    expect(onChange.mock.calls.at(-1)![0][DEFAULT_LAYER].config.max_input_tokens).toBe('8192');
-
-    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'unknown' } });
-    expect(onChange.mock.calls.at(-1)![0][DEFAULT_LAYER].config.max_input_tokens).toBe('8192');
-  });
-});
 
 // Mantine renders Select options as divs carrying data-combobox-option, not
 // role=option — and the default row now shows its entry's label as text, so
@@ -941,37 +658,13 @@ describe('LayerModelsPanel — an override inherits the default row', () => {
     (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({ models: LIVE });
   });
 
-  it('refreshes the limits it inherited when the override picks its own model', async () => {
-    const latest = renderControlled({ [DEFAULT_LAYER]: { provider_id: 'default', model: '' } });
-    await screen.findByText('Main layers');
-    await waitFor(() => expect(api.listLiveLLMModelsForProvider).toHaveBeenCalled());
-
-    // The panel fills the default's limits from the big model.
-    fireEvent.change(screen.getAllByLabelText('Model')[0], { target: { value: 'big-200k' } });
-    await waitFor(() => expect(latest()[DEFAULT_LAYER].config?.max_input_tokens).toBe('200000'));
-
-    // Turn off "uses the default" for the first overridable layer.
-    const switches = screen.getAllByRole('switch', { name: 'uses the default' });
-    await act(async () => { fireEvent.click(switches[0]); });
-
-    // That override now carries the copied 200000 — and its own picker.
-    const overridden = Object.keys(latest()).find((k) => k !== DEFAULT_LAYER)!;
-    expect(latest()[overridden].config?.max_input_tokens).toBe('200000');
-
-    const pickers = screen.getAllByLabelText('Model');
-    await act(async () => {
-      fireEvent.change(pickers[pickers.length - 1], { target: { value: 'small-8k' } });
-    });
-
-    await waitFor(() => expect(latest()[overridden].config?.max_input_tokens).toBe('8192'));
-    expect(latest()[overridden].config?.max_output_tokens).toBe('1024');
-    // And the default row it was copied from is untouched.
-    expect(latest()[DEFAULT_LAYER].config?.max_input_tokens).toBe('200000');
-    // Enabling the override also asks for the new row's model list, so let
-    // that settle rather than leaving it to resolve after the test.
-    await act(async () => {});
-  });
-
+  // The three-step interaction that crosses BOTH tabs — the default pair's
+  // limits filled on the Providers tab, copied onto an override here, then
+  // refreshed when the override picks its own model — is covered in
+  // LLMConfigTwoTabs.test.tsx, where the two halves share one live-model
+  // instance as they do on the page. It cannot be shown from this panel
+  // alone any more, and showing it against a second instance would prove
+  // the opposite of what the page does.
   it('still leaves a limit the operator typed on the default row alone', async () => {
     const latest = renderControlled({
       [DEFAULT_LAYER]: { provider_id: 'default', model: 'big-200k', config: { max_input_tokens: '4096' } },

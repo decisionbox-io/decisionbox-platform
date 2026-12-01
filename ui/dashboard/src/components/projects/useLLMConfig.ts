@@ -4,11 +4,25 @@
  * The per-layer LLM configuration's load/edit/save lifecycle, shared by the
  * two settings tabs that show it and by the creation wizard.
  *
- * It is one hook rather than two panels with two saves because the halves are
- * not independent: a layer row referencing a provider entry that has not been
- * saved yet is a write the API refuses, and rightly. So the entries and the
- * layer rows go out in one PUT, with the credentials the user typed written
- * alongside.
+ * It is one hook rather than two panels with their own state because the
+ * halves are not independent: a layer row referencing a provider entry that
+ * has not been saved yet is a write the API refuses, and rightly.
+ *
+ * That dependency runs ONE WAY, which is the whole shape of the two saves
+ * here. Rows need entries. Entries do not need rows — stampLLMConfigVersion
+ * puts the version back to 0 whenever there are none, so "connections stored,
+ * no models" is a gated, unrunnable state the API already supports. So:
+ *
+ *   save()        the Providers tab's. The connections, the DEFAULT pair and
+ *                 the typed credentials — a complete runnable configuration,
+ *                 in one PUT, since the default model is edited beside the
+ *                 connection it is chosen from.
+ *   saveModels()  the per-layer tab's. layer_models alone, never a
+ *                 connection, and only on a project that already has a
+ *                 default pair.
+ *
+ * Both carry a revision pin, because both write the whole layer_models map
+ * and a page loaded before someone else's edit would otherwise replace it.
  *
  * For a project that has never been configured the API seeds both halves from
  * its legacy fields, which is what makes the forced trip through settings a
@@ -27,6 +41,10 @@ import {
   pendingCredentialWrites,
 } from './LLMProvidersPanel';
 import { DEFAULT_LAYER } from './LayerModelsPanel';
+import { UseLiveLayerModels, useLiveLayerModels } from './useLiveLayerModels';
+
+/** The two settings tabs the LLM configuration is spread across. */
+export type LLMConfigTab = 'providers' | 'models';
 
 export interface UseLLMConfig {
   loading: boolean;
@@ -87,6 +105,30 @@ export interface UseLLMConfig {
   /** A user-facing reason the configuration cannot be saved yet, or null. */
   validationError: string | null;
   /**
+   * Which tab owns `validationError`, so the tab that does NOT can say so
+   * and offer the way across.
+   *
+   * The reported bug was this message appearing beside a dead button with no
+   * sign it was about somewhere else: "Pick a default model" on the Providers
+   * tab, which named neither the tab nor the reason. The default model now
+   * lives on that tab, so the message is about a field in front of the user;
+   * what is left genuinely belongs elsewhere and now says where.
+   */
+  validationTab: LLMConfigTab | null;
+  /**
+   * The project's stored configuration revision, as loaded or last written.
+   * Sent with every write so a save made against a configuration that has
+   * since moved is refused rather than applied over it.
+   */
+  configRevision: number;
+  /** True once the project has a stored default pair to override. */
+  hasStoredDefaultModel: boolean;
+  /** The shared live-model instance both tabs render from. */
+  liveModels: UseLiveLayerModels;
+  /** Writes layer_models alone — the per-layer tab's save. */
+  saveModels: () => Promise<boolean>;
+  savingModels: boolean;
+  /**
    * Persists the configuration. Resolves TRUE when it was written and FALSE
    * when it was not — a failed credential write, a rejected project update,
    * or a validation error that stopped it before the request.
@@ -116,6 +158,9 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   const [savedIds, setSavedIds] = useState<string[]>([]);
   const [savedEntries, setSavedEntries] = useState<LLMProviderEntry[]>([]);
   const [savedGeneration, setSavedGeneration] = useState(0);
+  const [savingModels, setSavingModels] = useState(false);
+  const [configRevision, setConfigRevision] = useState(0);
+  const [hasStoredDefaultModel, setHasStoredDefaultModel] = useState(false);
   const [discoveredModels, setDiscoveredModels] = useState<Record<string, LiveModel[]>>({});
   const reportDiscoveredModels = useCallback((connectionKey: string, models: LiveModel[]) => {
     setDiscoveredModels((prev) => ({ ...prev, [connectionKey]: models }));
@@ -130,6 +175,11 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         setProviders(provs);
         setSeeded(cfg.seeded);
         setConfigured(cfg.configured);
+        setConfigRevision(cfg.revision ?? 0);
+        // The STORED rows, not the seeded ones: a derived default pair has
+        // not been reviewed, and an override written against it would be an
+        // override of something nobody chose.
+        setHasStoredDefaultModel(Boolean(!cfg.seeded_layer_models && cfg.layer_models?.[DEFAULT_LAYER]));
         // The registry metadata goes in: a single-method provider's entry
         // needs its sole auth method pre-selected, or its credential input
         // never renders.
@@ -223,6 +273,14 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
 
   const entries = useMemo(() => entriesFrom(entryForms), [entryForms]);
 
+  // ONE instance, shared by both tabs. Two would each fetch their own lists,
+  // neither would notice the other's save, and the token caps the default row
+  // auto-filled would be invisible to an override created from it — the same
+  // lesson the entries themselves taught when two hooks owned them.
+  const liveModels = useLiveLayerModels({
+    projectId, entries, savedEntries, savedGeneration, discoveredModels,
+  });
+
   const layersByProviderId = useMemo(() => {
     const out: Record<string, string[]> = {};
     for (const [layer, row] of Object.entries(layerModels)) {
@@ -233,33 +291,66 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     return out;
   }, [layerModels]);
 
-  const validationError = useMemo(() => {
+  // Which tab each refusal belongs to. The entry-side messages and the
+  // DEFAULT-model one are both the Providers tab's now, which is the point of
+  // moving that pair there: the message asks for something in front of the
+  // user instead of somewhere they were not told about.
+  const validation = useMemo((): { error: string | null; tab: LLMConfigTab | null } => {
     const ids = entries.map((e) => e.id);
     if (!ids.includes(DEFAULT_LLM_PROVIDER_ID)) {
-      return 'One provider must be the default — it is what every layer uses unless it names another.';
+      return {
+        error: 'One provider must be the default — it is what every layer uses unless it names another.',
+        tab: 'providers',
+      };
     }
     const dupes = ids.filter((id, i) => ids.indexOf(id) !== i);
-    if (dupes.length > 0) return `Duplicate provider id: ${dupes.join(', ')}.`;
+    if (dupes.length > 0) return { error: `Duplicate provider id: ${dupes.join(', ')}.`, tab: 'providers' };
     // Phrased as the NAME, which is the only half of this the user sees:
     // the id is derived from it and never shown, so naming an id they did
     // not type would be telling them about a field that is not on screen.
     const unnamed = entries.find((e) => !isValidLLMProviderId(e.id));
-    if (unnamed) return 'Give every connection a name — it needs at least one letter or digit.';
+    if (unnamed) {
+      return {
+        error: 'Give every connection a name — it needs at least one letter or digit.',
+        tab: 'providers',
+      };
+    }
     const noProvider = entryForms.find((f) => !f.provider);
-    if (noProvider) return `Choose a provider for "${noProvider.label.trim() || noProvider.id}".`;
+    if (noProvider) {
+      return { error: `Choose a provider for "${noProvider.label.trim() || noProvider.id}".`, tab: 'providers' };
+    }
 
     const defaultRow = layerModels[DEFAULT_LAYER];
-    if (!defaultRow) return 'Pick a default model — it is what every layer without its own uses.';
+    // The Providers tab's, because that is where the default pair is
+    // chosen — beside the connection it is chosen from.
+    if (!defaultRow) {
+      return {
+        error: 'Pick a default model — it is what every layer without its own uses.',
+        tab: 'providers',
+      };
+    }
     for (const [layer, row] of Object.entries(layerModels)) {
       const id = row.provider_id || DEFAULT_LLM_PROVIDER_ID;
-      if (!ids.includes(id)) return `"${layer}" names provider "${id}", which this project does not have.`;
+      if (!ids.includes(id)) {
+        return {
+          error: `"${layer}" names provider "${id}", which this project does not have.`,
+          tab: layer === DEFAULT_LAYER ? 'providers' : 'models',
+        };
+      }
       const entry = entries.find((e) => e.id === id);
       const endpoint = (row.config?.['endpoint_id'] || entry?.config?.['endpoint_id'] || '').trim();
       // An endpoint serves its own model, so it may legitimately carry none.
-      if (!row.model && !endpoint) return `Pick a model for "${layer === DEFAULT_LAYER ? 'the default' : layer}".`;
+      if (!row.model && !endpoint) {
+        return {
+          error: `Pick a model for "${layer === DEFAULT_LAYER ? 'the default' : layer}".`,
+          tab: layer === DEFAULT_LAYER ? 'providers' : 'models',
+        };
+      }
     }
-    return null;
+    return { error: null, tab: null };
   }, [entries, entryForms, layerModels]);
+  const validationError = validation.error;
+  const validationTab = validation.tab;
 
   const save = useCallback(async (): Promise<boolean> => {
     if (!projectId || validationError) return false;
@@ -283,6 +374,10 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       const saved = await api.updateProject(projectId, {
         llm_providers: entries,
         layer_models: layerModels,
+        // Refused with a 409 when the configuration has moved since this
+        // page loaded. Both saves write the whole layer_models map, so
+        // without the pin a stale tab replaces an override it never saw.
+        if_llm_config_revision: configRevision,
       });
       await Promise.all(
         pendingCredentialWrites(entryForms).map(({ key, value }) => api.setSecret(projectId, key, value)),
@@ -293,6 +388,8 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setSavedGeneration((n) => n + 1);
       setSeeded(false);
       setConfigured(true);
+      setConfigRevision(saved.llm_config_revision ?? configRevision + 1);
+      setHasStoredDefaultModel(Boolean(layerModels[DEFAULT_LAYER]));
       // Best-effort, and deliberately NOT part of whether the save
       // succeeded: listing secrets needs admin, while editing the
       // configuration does not. A member's valid save would otherwise be
@@ -312,13 +409,48 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     } finally {
       setSaving(false);
     }
-  }, [projectId, entries, entryForms, layerModels, validationError, onSaved]);
+  }, [projectId, entries, entryForms, layerModels, validationError, configRevision, onSaved]);
+
+  /**
+   * saveModels persists the per-layer rows and NOTHING else.
+   *
+   * Scoped deliberately: a layer row is the only half with a real dependency
+   * — it names a provider entry, and the API refuses one the server does not
+   * have — so this write must never be the thing that introduces a
+   * connection. It also means the per-layer tab cannot repoint a connection
+   * by accident, which is what the server's own repoint guard refuses.
+   *
+   * Refused before the request on a project with no STORED default pair:
+   * an override of a pair nobody has saved is an override of nothing, and
+   * the API requires a default row.
+   */
+  const saveModels = useCallback(async (): Promise<boolean> => {
+    if (!projectId || validationError || !hasStoredDefaultModel) return false;
+    setSavingModels(true);
+    try {
+      const saved = await api.updateProject(projectId, {
+        layer_models: layerModels,
+        if_llm_config_revision: configRevision,
+      });
+      setSavedGeneration((n) => n + 1);
+      setConfigRevision(saved.llm_config_revision ?? configRevision + 1);
+      notifications.show({ title: 'Saved', message: 'Per-layer models updated', color: 'green' });
+      onSaved?.(saved);
+      return true;
+    } catch (e: unknown) {
+      notifications.show({ title: 'Error', message: (e as Error).message, color: 'red' });
+      return false;
+    } finally {
+      setSavingModels(false);
+    }
+  }, [projectId, layerModels, validationError, hasStoredDefaultModel, configRevision, onSaved]);
 
   return {
     loading, error, saving, seeded, configured, providers,
     entryForms, setEntryForms: editEntries, layerModels, setLayerModels,
     secrets, savedIds, savedEntries, savedGeneration,
     discoveredModels, reportDiscoveredModels,
-    layersByProviderId, validationError, save, entries,
+    layersByProviderId, validationError, validationTab, save, entries,
+    configRevision, hasStoredDefaultModel, liveModels, saveModels, savingModels,
   };
 }

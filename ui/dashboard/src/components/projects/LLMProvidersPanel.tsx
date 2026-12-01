@@ -24,7 +24,8 @@
 
 import { useState } from 'react';
 import {
-  ActionIcon, Alert, Badge, Button, Card, Group, Stack, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Badge, Button, Card, Divider, Group, Stack, Text, TextInput,
+  Tooltip,
 } from '@mantine/core';
 import { IconAlertCircle, IconPlus, IconShieldCheck, IconTrash } from '@tabler/icons-react';
 import {
@@ -35,7 +36,8 @@ import {
 import {
   CredentialsPhaseValue, ProviderCredentialsPhase, emptyCredentials,
 } from '@/components/ProviderCredentialsPhase';
-import { TestConnectionButton } from './WarehouseConfigPanel';
+import { DefaultLayerModel } from './DefaultLayerModel';
+import { UseLiveLayerModels } from './useLiveLayerModels';
 
 /**
  * Config keys that describe the MODEL rather than the connection, and so
@@ -212,11 +214,26 @@ export interface LLMProvidersPanelProps {
    * a connection that has since changed again.
    */
   onModelsDiscovered?: (connectionKey: string, models: LiveModel[]) => void;
+  /**
+   * The DEFAULT pair, edited on the reserved entry's card.
+   *
+   * Passed in rather than owned here because it is a layer ROW, which the
+   * per-layer tab also edits — one state owner, two surfaces, the same
+   * arrangement the entries themselves already have.
+   *
+   * All three together or none: without them the card renders the connection
+   * alone, which is what a host that puts the default model somewhere else
+   * wants.
+   */
+  defaultModel?: LayerModel;
+  onDefaultModelChange?: (next: LayerModel) => void;
+  /** The shared model-list instance — see DefaultLayerModelProps.live. */
+  live?: UseLiveLayerModels;
 }
 
 export function LLMProvidersPanel({
   projectId, providers, value, onChange, secrets, layersByProviderId, savedIds,
-  savedEntries, onModelsDiscovered,
+  savedEntries, onModelsDiscovered, defaultModel, onDefaultModelChange, live,
 }: LLMProvidersPanelProps) {
   const [liveModels, setLiveModels] = useState<Record<string, LiveModel[] | null>>({});
 
@@ -271,7 +288,6 @@ export function LLMProvidersPanel({
       </Stack>
 
       {value.map((form, index) => {
-        const meta = providers.find((p) => p.id === form.provider) || null;
         const inUseBy = layersByProviderId[form.id] || [];
         // The RESERVED default entry, which is always one the server sent:
         // its id is fixed and it cannot be removed. A new card whose id the
@@ -442,21 +458,36 @@ export function LLMProvidersPanel({
               >
                 <Text size="xs" c="dimmed">
                   {(liveModels[form.id]?.length ?? 0) > 0
-                    ? `${liveModels[form.id]!.length} models reachable on this connection. Pick which layers use them under Models.`
-                    : 'Models are chosen per layer under Models.'}
+                    ? `${liveModels[form.id]!.length} models reachable on this connection.`
+                    : 'A layer that wants a different model gets one under Per-layer models.'}
                 </Text>
-                {/*
-                  * target="llm" tests the project's DEFAULT layer, which is
-                  * only this card's own connection on the reserved entry. On
-                  * a secondary card it reported the default provider's
-                  * result, so a broken secondary looked healthy. Checking a
-                  * secondary entry is what "Check connection" above does —
-                  * through the entry, by id.
-                  */}
-                {meta && form.id === DEFAULT_LLM_PROVIDER_ID && savedIds.includes(form.id) && (
-                  <TestConnectionButton projectId={projectId} target="llm" />
-                )}
               </ProviderCredentialsPhase>
+
+              {/*
+                * The DEFAULT pair, on the reserved card only. A secondary
+                * entry has no default model: it exists to be named by a
+                * layer's own row, and the API refuses a default row that
+                * points anywhere but the reserved entry.
+                *
+                * Below the credentials phase rather than inside it, so the
+                * model is chosen after the connection has been checked —
+                * which is also the order that makes the discovered list
+                * available to the picker.
+                */}
+              {isDefault && defaultModel && onDefaultModelChange && live && (
+                <>
+                  <Divider />
+                  <DefaultLayerModel
+                    projectId={projectId}
+                    entry={entriesFrom([form])[0]}
+                    providers={providers}
+                    row={defaultModel}
+                    onChange={onDefaultModelChange}
+                    live={live}
+                    entryUnsaved={!savedIds.includes(form.id)}
+                  />
+                </>
+              )}
             </Stack>
           </Card>
         );

@@ -12,7 +12,7 @@ import {
 } from '@/lib/api';
 import { TestConnectionButton } from './WarehouseConfigPanel';
 import { LLMProvidersPanel } from './LLMProvidersPanel';
-import { LayerModelsPanel } from './LayerModelsPanel';
+import { DEFAULT_LAYER, LayerModelsPanel } from './LayerModelsPanel';
 import { UseLLMConfig, useLLMConfig } from './useLLMConfig';
 
 // autoSingleAuthMethod returns the only auth method when a provider has
@@ -189,6 +189,15 @@ export default function ProvidersPanel({
             savedIds={llmConfig.savedIds}
             savedEntries={llmConfig.savedEntries}
             onModelsDiscovered={llmConfig.reportDiscoveredModels}
+            // The default pair is edited on the reserved connection's card
+            // here too. This variant shows both halves on ONE screen with
+            // one save, so there is no other tab to put it on — and no
+            // "go to the other tab" to offer below.
+            defaultModel={llmConfig.layerModels[DEFAULT_LAYER] ?? {}}
+            onDefaultModelChange={(next) => llmConfig.setLayerModels({
+              ...llmConfig.layerModels, [DEFAULT_LAYER]: next,
+            })}
+            live={llmConfig.liveModels}
           />
           {/*
             * savedEntries/savedGeneration are not optional extras: without
@@ -206,6 +215,7 @@ export default function ProvidersPanel({
             value={llmConfig.layerModels}
             onChange={llmConfig.setLayerModels}
             discoveredModels={llmConfig.discoveredModels}
+            liveModels={llmConfig.liveModels}
           />
           {llmConfig.validationError && (
             <Alert color="yellow" icon={<IconAlertCircle size={16} />}>{llmConfig.validationError}</Alert>

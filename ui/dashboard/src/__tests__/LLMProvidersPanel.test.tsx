@@ -290,10 +290,14 @@ describe('LLMProvidersPanel — which connection "Check connection" checks', () 
 // "Test LLM Connection" tests the project's DEFAULT layer. Rendered inside a
 // secondary entry's card it answered about a different connection entirely,
 // so a broken secondary showed a green tick.
+// The default-layer connection test moved onto the DEFAULT MODEL section of
+// the reserved card, because that is the pair it exercises — and the card was
+// carrying two buttons with the same target once the model arrived beside the
+// connection. Its own tests live in DefaultLayerModel.test.tsx.
 describe('LLMProvidersPanel — the default-layer test button', () => {
-  it('appears only on the reserved default entry', () => {
+  it('is not offered by the connection half alone', () => {
     renderPanel([form({ id: 'default' }), form({ id: 'cheap' })]);
-    expect(screen.getAllByRole('button', { name: 'Test LLM Connection' })).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Test LLM Connection' })).not.toBeInTheDocument();
   });
 });
 

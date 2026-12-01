@@ -360,6 +360,18 @@ export interface Project {
   llm_providers?: LLMProviderEntry[];
   layer_models?: Record<string, LayerModel>;
   llm_config_version?: number;
+  /**
+   * The configuration revision. Server-owned: a body that carries it is
+   * ignored, so round-tripping a project through a PUT cannot assert a
+   * revision and defeat the guard.
+   */
+  llm_config_revision?: number;
+  /**
+   * Write-only precondition on `llm_providers` / `layer_models`: the write
+   * applies only while the project is still at this revision, and is
+   * refused with a 409 otherwise. Never returned.
+   */
+  if_llm_config_revision?: number;
   // Read-time flag: this project has not been configured for per-layer models
   // and must be sent to settings before it can run. Always false on a managed
   // deployment, which has no AI configuration surface.
@@ -1180,9 +1192,24 @@ export interface ProjectLLMConfigResponse {
   configured: boolean;
   version: number;
   required_version: number;
+  /**
+   * The configuration revision, sent back as `if_llm_config_revision` so a
+   * save made against a configuration that has since moved is refused
+   * rather than applied over it.
+   */
+  revision?: number;
   providers: LLMProviderEntry[];
   layer_models: Record<string, LayerModel>;
+  /** True while EITHER half below is derived from the legacy fields. */
   seeded: boolean;
+  /**
+   * The halves separately. They are stored independently, so a project can
+   * have stored connections and a derived default model, or the reverse —
+   * and an override must only ever be written against a pair someone has
+   * actually saved.
+   */
+  seeded_providers?: boolean;
+  seeded_layer_models?: boolean;
 }
 
 export interface LiveModelsResponse {

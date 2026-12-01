@@ -16,8 +16,8 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Accordion, ActionIcon, Alert, Badge, Box, Button, Card, Divider, Group, Input,
-  Loader, Select, Stack, Switch, Text, TextInput, Tooltip,
+  Accordion, ActionIcon, Alert, Badge, Box, Button, Card, Divider, Group,
+  Loader, Select, Stack, Switch, Text, Tooltip,
 } from '@mantine/core';
 import { IconAlertCircle, IconRotateClockwise } from '@tabler/icons-react';
 import {
@@ -27,10 +27,10 @@ import {
 } from '@/lib/api';
 import { LiveModelCombobox } from '@/components/common/LLMModelField';
 import { TestConnectionButton } from './WarehouseConfigPanel';
-import { LayerModelFields, PROMPT_CACHE_KEY, REASONING_KEY, boolFrom } from './LayerModelFields';
+import { LayerModelFields } from './LayerModelFields';
 import {
   DEFAULT_LAYER as DEFAULT_LAYER_KEY, LAYER_TABLE_DESCRIPTIONS as TABLE_DESCRIPTIONS_LAYER,
-  useLiveLayerModels,
+  UseLiveLayerModels, useLiveLayerModels,
 } from './useLiveLayerModels';
 
 /**
@@ -72,19 +72,49 @@ export interface LayerModelsPanelProps {
   providers: ProviderMeta[];
   value: Record<string, LayerModel>;
   onChange: (next: Record<string, LayerModel>) => void;
+  /**
+   * The shared model-list instance. Shared with the Providers tab, which
+   * edits the default row: two instances would each fetch their own lists
+   * and neither would notice the other's save. Created here when a host does
+   * not own one.
+   */
+  liveModels?: UseLiveLayerModels;
+  /**
+   * Takes the user to where the default pair is edited, when the host has
+   * somewhere to take them. Omitted by a host that shows both halves at
+   * once, where there is nowhere to go.
+   */
+  onEditDefault?: () => void;
+  /**
+   * True while the project has no stored default pair. An override cannot be
+   * written without one — the row would name an entry the server may not
+   * have, and the API requires a default row — so this panel offers no save
+   * and says where to start instead.
+   */
+  awaitingDefault?: boolean;
 }
 
 export function LayerModelsPanel({
   projectId, entries, savedEntries, savedGeneration = 0, discoveredModels,
-  providers, value, onChange,
+  providers, value, onChange, liveModels, onEditDefault, awaitingDefault,
 }: LayerModelsPanelProps) {
   const [layers, setLayers] = useState<LLMLayerDescriptor[] | null>(null);
   const [layersError, setLayersError] = useState<string | null>(null);
   const stored = savedEntries ?? entries;
+  // Created here only when the host does not own one. The hook treats an
+  // empty projectId as "nothing to load", so the unused instance costs no
+  // request — and calling it unconditionally keeps the hook order stable.
+  const ownLive = useLiveLayerModels({
+    projectId: liveModels ? '' : projectId,
+    entries,
+    savedEntries,
+    savedGeneration,
+    discoveredModels,
+  });
   const {
-    modelsFor, needsReload, loadModelsFor, reloadModelsFor, connectionUnsaved,
+    modelsFor, needsReload, loadModelsFor, reloadModelsFor,
     connectionKeyOf, selectModel, inheritAutofill, forgetAutofill, useAutoLoad,
-  } = useLiveLayerModels({ projectId, entries, savedEntries, savedGeneration, discoveredModels });
+  } = liveModels ?? ownLive;
 
   useEffect(() => {
     api.listLLMLayers()
@@ -316,23 +346,10 @@ export function LayerModelsPanel({
     );
   };
 
-  // Written explicitly rather than left to whatever was stored: the reserved
-  // entry is what the API requires on this row.
-  const writeDefaultRow = (next: LayerModel) => {
-    onChange({ ...value, [DEFAULT_LAYER]: { ...next, provider_id: DEFAULT_PROVIDER_ID } });
-  };
-
-  const setDefaultConfig = (key: string, raw: string | null) => {
-    const config = { ...(defaultRow.config || {}) };
-    if (raw === null) delete config[key];
-    else config[key] = raw;
-    writeDefaultRow({ ...defaultRow, config });
-  };
-
-  // The reserved entry, always: see the note on the Provider field below.
+  // The reserved entry, always: the API refuses a default row that names
+  // anything else.
   const defaultEntryId = DEFAULT_PROVIDER_ID;
   const defaultEntry = entries.find((e) => e.id === defaultEntryId);
-  const defaultMeta = providers.find((p) => p.id === defaultEntry?.provider) || null;
   // Exactly what the layer pickers show for this entry. Derived from the
   // same options rather than rebuilt, or the default row called it
   // "bedrock" while every override called it "default — bedrock".
@@ -343,18 +360,54 @@ export function LayerModelsPanel({
   return (
     <Stack gap="md">
       <Stack gap={2}>
-        <Text fw={600}>Models</Text>
+        <Text fw={600}>Per-layer models</Text>
         <Text size="xs" c="dimmed">
-          One model for everything, or a different one for any layer. Budgets,
-          reasoning and prompt caching follow the model you choose for that
-          layer.
+          A different model for any layer that wants one. Budgets, reasoning
+          and prompt caching follow the model you choose for that layer. The
+          default pair is set with its connection under <b>LLM Providers</b>.
         </Text>
       </Stack>
 
+      {/*
+        * An override cannot be written without a default pair: the row would
+        * name an entry the server may not have, and the API requires a
+        * default row. So this says where to start rather than offering
+        * controls whose save the server would refuse.
+        */}
+      {awaitingDefault && (
+        <Alert color="blue" icon={<IconAlertCircle size={16} />}>
+          <Stack gap="xs" align="flex-start">
+            <Text size="sm">
+              Choose a connection and a default model under <b>LLM Providers</b>
+              {' '}first. A layer can only be given its own model once the
+              project has a default to override.
+            </Text>
+            {onEditDefault && (
+              <Button size="xs" variant="light" onClick={onEditDefault}>
+                Go to LLM Providers
+              </Button>
+            )}
+          </Stack>
+        </Alert>
+      )}
+
+      {/*
+        * The DEFAULT pair is edited on the Providers tab, beside the
+        * connection it is chosen from and the entry the API requires it to
+        * name. Shown here read-only, because an override only reads in
+        * contrast to what it overrides.
+        */}
       <Card withBorder padding="md" radius="md">
-        <Stack gap="sm">
-          <Group justify="space-between">
-            <Text fw={500} size="sm">Default — used by every layer without its own</Text>
+        <Group justify="space-between" align="center" wrap="nowrap">
+          <Stack gap={0}>
+            <Text size="xs" c="dimmed">Default — used by every layer without its own</Text>
+            <Text size="sm" fw={500}>
+              {defaultRow.model
+                ? `${defaultEntryLabel} · ${defaultRow.model}`
+                : `${defaultEntryLabel} — no model chosen yet`}
+            </Text>
+          </Stack>
+          <Group gap="xs" wrap="nowrap">
             <Button
               size="xs"
               variant="light"
@@ -363,62 +416,13 @@ export function LayerModelsPanel({
             >
               Apply to all {overrideCount > 0 ? `(clears ${overrideCount})` : ''}
             </Button>
-          </Group>
-          {/*
-            * The default row always uses the reserved entry, so this is a
-            * label rather than a picker. The entry is a SLOT, not a
-            * pointer: the legacy mirror an older agent image reads copies
-            * this row's endpoint into project.llm while the credential it
-            * reads for that is fixed at llm-credentials, so a default row
-            * pointing elsewhere would send one entry's credential to
-            * another's endpoint — which is why the API refuses it. Offering
-            * the choice here only produced a selection that could not be
-            * saved.
-            */}
-          <Input.Wrapper
-            label="Provider"
-            description={entryOptions.length > 1
-              ? 'Every layer inherits this connection. Edit it under Providers, or give a layer its own row below.'
-              : 'Edit this connection under Providers.'}
-          >
-            {/*
-              * Text, not a field. This row cannot be repointed — the API
-              * refuses it — so a box that looks typeable, or a dropdown
-              * that looks openable, promises a choice that does not exist.
-              * The same option label the layer pickers use, so the one
-              * connection is not named two ways on one screen.
-              */}
-            <Text size="sm" fw={500} mt={4}>{defaultEntryLabel}</Text>
-          </Input.Wrapper>
-          <Stack gap={4}>
-            <LiveModelCombobox
-              providerMeta={defaultMeta}
-              liveModels={modelsFor(defaultEntryId)}
-              value={defaultRow.model || ''}
-              onChange={(val) => selectModel(
-                DEFAULT_LAYER, defaultRow, val, modelsFor(defaultEntryId),
-                writeDefaultRow,
-              )}
-            />
-            {needsReload(defaultEntryId) && defaultEntryId && (
-              <Button
-                variant="subtle"
-                size="compact-xs"
-                onClick={() => { void reloadModelsFor(defaultEntryId); }}
-              >
-                Reload models
+            {onEditDefault && (
+              <Button size="xs" variant="subtle" onClick={onEditDefault}>
+                Change under LLM Providers
               </Button>
             )}
-          </Stack>
-          <LayerModelFields
-            row={defaultRow}
-            meta={defaultMeta}
-            usingEndpoint={usingEndpoint(defaultRow)}
-            defaultRowConfig={defaultRow.config}
-            onConfigChange={setDefaultConfig}
-          />
-          <TestConnectionButton projectId={projectId} target="llm" label="Test default model" />
-        </Stack>
+          </Group>
+        </Group>
       </Card>
 
       <Accordion multiple defaultValue={['main']} variant="separated">

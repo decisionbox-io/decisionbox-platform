@@ -339,3 +339,216 @@ describe('useLLMConfig — entry-level model settings survive the round trip', (
     expect(hook.result.current.layerModels).toEqual(CONFIG.layer_models);
   });
 });
+
+// --- the two saves -----------------------------------------------------
+//
+// The dependency between the halves runs ONE WAY. Rows need entries: a row
+// naming an entry the server does not have is a write the API refuses. Entries
+// do not need rows — stampLLMConfigVersion puts the version back to 0 whenever
+// there are none. So the Providers tab, which now holds the default pair too,
+// saves a complete configuration; the per-layer tab saves rows alone.
+
+/** A loaded hook over a given config response. */
+async function loadedWith(cfg: Record<string, unknown>) {
+  (api.getProjectLLMConfig as jest.Mock).mockResolvedValue(cfg);
+  const hook = renderHook(() => useLLMConfig('p1'));
+  await waitFor(() => expect(hook.result.current.loading).toBe(false));
+  return hook;
+}
+
+const CONFIGURED = {
+  seeded: false,
+  configured: true,
+  revision: 7,
+  providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+  layer_models: {
+    default: { provider_id: 'default', model: 'opus' },
+    exploration: { provider_id: 'default', model: 'haiku' },
+  },
+};
+
+describe('useLLMConfig.saveModels', () => {
+  it('writes layer_models alone, never a connection', async () => {
+    const hook = await loadedWith(CONFIGURED);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+
+    expect(ok).toBe(true);
+    const body = (api.updateProject as jest.Mock).mock.calls[0][1];
+    expect(body.layer_models).toBeDefined();
+    // The half with the real dependency must never be the thing that
+    // introduces a connection — and this write cannot repoint one either,
+    // which is what the server's repoint guard refuses.
+    expect(body).not.toHaveProperty('llm_providers');
+    // No credential field on that tab, so nothing to write.
+    expect(api.setSecret).not.toHaveBeenCalled();
+  });
+
+  it('carries the revision the page loaded', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    await act(async () => { await hook.result.current.saveModels(); });
+    expect((api.updateProject as jest.Mock).mock.calls[0][1].if_llm_config_revision).toBe(7);
+  });
+
+  // An override of a pair nobody has saved is an override of nothing, and
+  // the API requires a default row.
+  it('refuses before the request when no default pair is stored', async () => {
+    const hook = await loadedWith({
+      seeded: true,
+      configured: false,
+      revision: 0,
+      providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+      seeded_layer_models: true,
+    });
+
+    expect(hook.result.current.hasStoredDefaultModel).toBe(false);
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+    expect(ok).toBe(false);
+    expect(api.updateProject).not.toHaveBeenCalled();
+  });
+
+  it('reports a rejected write rather than resolving true', async () => {
+    (api.updateProject as jest.Mock).mockRejectedValue(new Error('409 reload'));
+    const hook = await loadedWith(CONFIGURED);
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.saveModels(); });
+    expect(ok).toBe(false);
+  });
+});
+
+describe('useLLMConfig.save — the Providers tab writes a whole configuration', () => {
+  it('sends both halves and the revision in one request', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    await act(async () => { await hook.result.current.save(); });
+
+    const body = (api.updateProject as jest.Mock).mock.calls[0][1];
+    expect(body.llm_providers).toBeDefined();
+    expect(body.layer_models).toBeDefined();
+    expect(body.if_llm_config_revision).toBe(7);
+  });
+
+  // Invariant 2: materialiseEntrySettings moves an entry's model-scoped
+  // settings onto the rows at load and entriesFrom strips them from the
+  // entry, so the rows that received them must be written in the same
+  // request. They always are, which is what makes the strip safe.
+  it('never writes the connections without the rows that carry their settings', async () => {
+    const hook = await loadedWith({
+      seeded: false,
+      configured: true,
+      revision: 3,
+      providers: [{
+        id: 'default',
+        provider: 'bedrock',
+        config: { max_input_tokens: '8192', wire_override: 'openai-compat' },
+      }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+    });
+
+    await act(async () => { await hook.result.current.save(); });
+    const body = (api.updateProject as jest.Mock).mock.calls[0][1];
+    expect(body.layer_models.default.config.max_input_tokens).toBe('8192');
+    expect(body.layer_models.default.config.wire_override).toBe('openai-compat');
+    expect(body.llm_providers[0].config).not.toHaveProperty('max_input_tokens');
+    expect(body.llm_providers[0].config).not.toHaveProperty('wire_override');
+  });
+});
+
+describe('useLLMConfig.validationTab', () => {
+  // The reported bug: this message appeared beside a dead button on a tab
+  // with no model on it, naming neither the tab nor the reason. The pair is
+  // on that tab now, so the message asks for something in front of the user.
+  it('puts the missing default model on the Providers tab', async () => {
+    const hook = await loadedWith({
+      seeded: false, configured: false, revision: 0,
+      providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+      layer_models: {},
+    });
+    expect(hook.result.current.validationError).toMatch(/Pick a default model/);
+    expect(hook.result.current.validationTab).toBe('providers');
+  });
+
+  it('puts a missing override model on the per-layer tab', async () => {
+    const hook = await loadedWith({
+      seeded: false, configured: true, revision: 1,
+      providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+      layer_models: {
+        default: { provider_id: 'default', model: 'opus' },
+        exploration: { provider_id: 'default', model: '' },
+      },
+    });
+    expect(hook.result.current.validationError).toMatch(/Pick a model for "exploration"/);
+    expect(hook.result.current.validationTab).toBe('models');
+  });
+
+  it('puts a connection without a provider on the Providers tab', async () => {
+    const hook = await loadedWith({
+      seeded: false, configured: false, revision: 0,
+      providers: [], layer_models: {},
+    });
+    expect(hook.result.current.validationTab).toBe('providers');
+  });
+
+  it('is null once the configuration is valid', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    expect(hook.result.current.validationError).toBeNull();
+    expect(hook.result.current.validationTab).toBeNull();
+  });
+});
+
+describe('useLLMConfig — a seeded half is not a stored one', () => {
+  // The seed is derived and unreviewed, so an override written against it
+  // would be an override of something nobody chose.
+  it('does not count a seeded default pair as stored', async () => {
+    const hook = await loadedWith({
+      seeded: true, configured: false, revision: 0,
+      providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+      seeded_providers: false,
+      seeded_layer_models: true,
+    });
+    expect(hook.result.current.hasStoredDefaultModel).toBe(false);
+  });
+
+  it('counts a stored one', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    expect(hook.result.current.hasStoredDefaultModel).toBe(true);
+  });
+
+  // The Providers tab's save is what stores the pair, so the per-layer tab
+  // becomes usable without a reload.
+  it('becomes stored once the Providers tab saves', async () => {
+    const hook = await loadedWith({
+      seeded: true, configured: false, revision: 0,
+      providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+      seeded_layer_models: true,
+    });
+    expect(hook.result.current.hasStoredDefaultModel).toBe(false);
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.hasStoredDefaultModel).toBe(true);
+  });
+});
+
+describe('useLLMConfig — the revision moves with each write', () => {
+  it('takes the revision the server reports back', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 9 });
+    const hook = await loadedWith(CONFIGURED);
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.configRevision).toBe(9);
+
+    await act(async () => { await hook.result.current.saveModels(); });
+    expect((api.updateProject as jest.Mock).mock.calls[1][1].if_llm_config_revision).toBe(9);
+  });
+
+  // An older API build answers without the field; a second save must not
+  // then re-send the revision the first one superseded.
+  it('advances it even when the response omits it', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1' });
+    const hook = await loadedWith(CONFIGURED);
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.configRevision).toBe(8);
+  });
+});

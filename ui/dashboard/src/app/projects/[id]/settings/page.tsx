@@ -13,6 +13,8 @@ import Shell from '@/components/layout/AppShell';
 import WarehouseConfigPanel from '@/components/projects/WarehouseConfigPanel';
 import ProvidersPanel from '@/components/projects/ProvidersPanel';
 import { LLMProvidersPanel } from '@/components/projects/LLMProvidersPanel';
+import { LLMSaveBlockedAlert } from '@/components/projects/LLMSaveBlockedAlert';
+import { DEFAULT_LAYER } from '@/components/projects/LayerModelsPanel';
 import { LayerModelsPanel } from '@/components/projects/LayerModelsPanel';
 import { useLLMConfig } from '@/components/projects/useLLMConfig';
 import { api, Project } from '@/lib/api';
@@ -421,7 +423,12 @@ export default function ProjectSettingsPage() {
           <Tabs.Tab value="general">General</Tabs.Tab>
           <Tabs.Tab value="warehouse">Data Warehouse</Tabs.Tab>
           {!aiConfigManaged && <Tabs.Tab value="ai">LLM Providers</Tabs.Tab>}
-          {!aiConfigManaged && <Tabs.Tab value="models">Models</Tabs.Tab>}
+          {/*
+            * The value stays "models" so a ?tab=models link keeps working;
+            * only the label moves, because this tab no longer owns the
+            * default pair.
+            */}
+          {!aiConfigManaged && <Tabs.Tab value="models">Per-layer models</Tabs.Tab>}
           {profileSchema && <Tabs.Tab value="profile">Profile</Tabs.Tab>}
           <Tabs.Tab value="advanced">Advanced</Tabs.Tab>
         </Tabs.List>
@@ -460,9 +467,9 @@ export default function ProjectSettingsPage() {
               {llmConfigUnavailable ?? <>
               {llmConfig.seeded && (
                 <Alert color="blue" icon={<IconAlertCircle size={16} />} mb="sm">
-                  These values come from this project&apos;s current setup and are
-                  not saved yet. Review them — and the per-layer models under
-                  <b> Models</b> — then save.
+                  These values come from this project&apos;s current setup and
+                  are not saved yet. Review the connection and the default
+                  model below, then save.
                 </Alert>
               )}
               <LLMProvidersPanel
@@ -475,13 +482,28 @@ export default function ProjectSettingsPage() {
                 savedIds={llmConfig.savedIds}
                 savedEntries={llmConfig.savedEntries}
                 onModelsDiscovered={llmConfig.reportDiscoveredModels}
+                defaultModel={llmConfig.layerModels[DEFAULT_LAYER] ?? {}}
+                onDefaultModelChange={(next) => llmConfig.setLayerModels({
+                  ...llmConfig.layerModels, [DEFAULT_LAYER]: next,
+                })}
+                live={llmConfig.liveModels}
               />
               {llmConfig.validationError && (
-                <Alert color="yellow" icon={<IconAlertCircle size={16} />} mt="sm">
-                  {llmConfig.validationError}
-                </Alert>
+                <LLMSaveBlockedAlert
+                  message={llmConfig.validationError}
+                  owner={llmConfig.validationTab}
+                  current="providers"
+                  onGo={(tab) => setActiveTab(tab === 'models' ? 'models' : 'ai')}
+                />
               )}
               <Group justify="flex-end" mt="sm">
+                {/*
+                  * This tab holds the connections AND the default pair, so
+                  * its save writes a complete runnable configuration: the
+                  * entries, the layer rows and the typed credentials, in one
+                  * request. Which is what makes a credential typed here
+                  * storable at all.
+                  */}
                 <Button
                   onClick={() => { void llmConfig.save().then((ok) => { if (ok) refreshProject(); }); }}
                   loading={llmConfig.saving}
@@ -510,21 +532,35 @@ export default function ProjectSettingsPage() {
               providers={llmConfig.providers}
               value={llmConfig.layerModels}
               onChange={llmConfig.setLayerModels}
+              liveModels={llmConfig.liveModels}
+              onEditDefault={() => setActiveTab('ai')}
+              awaitingDefault={!llmConfig.hasStoredDefaultModel}
             />
-            {llmConfig.validationError && (
-              <Alert color="yellow" icon={<IconAlertCircle size={16} />} mt="sm">
-                {llmConfig.validationError}
-              </Alert>
+            {llmConfig.validationError && llmConfig.hasStoredDefaultModel && (
+              <LLMSaveBlockedAlert
+                message={llmConfig.validationError}
+                owner={llmConfig.validationTab}
+                current="models"
+                onGo={(tab) => setActiveTab(tab === 'models' ? 'models' : 'ai')}
+              />
             )}
-            <Group justify="flex-end" mt="sm">
-              <Button
-                onClick={() => { void llmConfig.save().then((ok) => { if (ok) refreshProject(); }); }}
-                loading={llmConfig.saving}
-                disabled={!!llmConfig.validationError}
-              >
-                Save LLM configuration
-              </Button>
-            </Group>
+            {/*
+              * No save control at all until the project has a stored default
+              * pair: this tab writes layer_models alone, and an override of a
+              * pair nobody has saved is an override of nothing. The panel
+              * says where to start instead.
+              */}
+            {llmConfig.hasStoredDefaultModel && (
+              <Group justify="flex-end" mt="sm">
+                <Button
+                  onClick={() => { void llmConfig.saveModels().then((ok) => { if (ok) refreshProject(); }); }}
+                  loading={llmConfig.savingModels}
+                  disabled={!!llmConfig.validationError}
+                >
+                  Save per-layer models
+                </Button>
+              </Group>
+            )}
             </>}
           </SettingsSection>
         </Tabs.Panel>

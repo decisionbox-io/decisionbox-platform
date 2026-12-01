@@ -17,10 +17,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import {
-  DEFAULT_LLM_PROVIDER_ID as DEFAULT_PROVIDER_ID,
-  LLMProviderEntry, LayerModel, LiveModel, api,
-} from '@/lib/api';
+import { LLMProviderEntry, LayerModel, LiveModel, api } from '@/lib/api';
 import { connectionKeyFor } from './LLMProvidersPanel';
 
 /** The reserved row every layer without one of its own inherits. */
