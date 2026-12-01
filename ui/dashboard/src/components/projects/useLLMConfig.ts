@@ -492,8 +492,14 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       //
       // The entry FORMS are not touched here: their typed key and their
       // isNew flag describe the credential, which is still pending.
-      setSavedIds(entries.map((e) => e.id));
-      setSavedEntries(entries);
+      //
+      // Nor is savedEntries/savedIds, for the same reason one step removed.
+      // Marking a connection stored is what permits the server-side model
+      // probe for it — and with a key still in flight that probe would send
+      // the PREVIOUS credential to the newly stored host. The save path is
+      // careful to make that window passive and one request long; actively
+      // probing inside it would undo that care. They move below, once the
+      // credential has landed.
       setSavedLayerModels(layerModels);
       setSeeded(false);
       setConfigured(true);
@@ -503,6 +509,14 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // carries a model-scoped setting.
       setEntrySettingsStored(false);
       onSaved?.(saved);
+
+      // The connections whose credential this save replaces, by connection
+      // key, so their discovered lists can be retired once it lands.
+      const rotated = entryForms
+        .filter((f) => f.apiKey)
+        .map((f) => entriesFrom([f])[0])
+        .filter(Boolean)
+        .map((e) => connectionKeyFor(e));
 
       try {
         await Promise.all(
@@ -521,14 +535,28 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         return false;
       }
       setEntryForms((prev) => prev.map((f) => ({ ...f, apiKey: '', isNew: false })));
-      // Moved HERE, after the credential has landed.
-      //
-      // This is the signal that invalidates every per-connection model list,
-      // and a credential is the one thing that changes what a connection can
-      // answer without changing its identity. Bumping it before the secret
-      // write meant the refetch it triggers went out with the OLD key and
-      // nothing re-fired afterwards, so a successful save left the picker
-      // showing the previous credential's models.
+
+      // The connection counts as stored only now, with its credential beside
+      // it — so the probe that this unlocks uses the key that belongs to the
+      // host it is probing.
+      setSavedIds(entries.map((e) => e.id));
+      setSavedEntries(entries);
+      // A list discovered with the PREVIOUS credential is not an answer about
+      // this connection any more, and the connection's identity has not
+      // changed, so nothing else would retire it: Reload could fetch a
+      // correct list and the stale discovery would still win.
+      if (rotated.length > 0) {
+        setDiscoveredModels((prev) => {
+          const next = { ...prev };
+          for (const key of rotated) delete next[key];
+          return next;
+        });
+      }
+      // The signal that invalidates every per-connection model list, bumped
+      // last: a credential is the one thing that changes what a connection
+      // answers without changing its identity, so bumping it before the
+      // secret write sent the refetch out with the old key and nothing
+      // re-fired afterwards.
       setSavedGeneration((n) => n + 1);
       // Best-effort, and deliberately NOT part of whether the save
       // succeeded: listing secrets needs admin, while editing the

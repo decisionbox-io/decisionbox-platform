@@ -4,6 +4,7 @@
 import '@testing-library/jest-dom';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useLLMConfig } from '@/components/projects/useLLMConfig';
+import { connectionKeyFor } from '@/components/projects/LLMProvidersPanel';
 
 // The save path writes two things that cannot be written atomically: the
 // project configuration, and the per-entry credentials. Which goes first
@@ -812,5 +813,78 @@ describe('useLLMConfig.save — a failed credential write leaves one story', () 
     });
     await act(async () => { await hook.result.current.save(); });
     expect(hook.result.current.entryForms[0].apiKey).toBe('');
+  });
+});
+
+// --- review round 8 ---------------------------------------------------
+
+describe('useLLMConfig.save — a connection is stored only once its key is', () => {
+  /** A save that repoints the default connection AND rotates its key. */
+  async function repointAndRotate(secretFails: boolean) {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 4 });
+    (api.setSecret as jest.Mock).mockImplementation(
+      () => (secretFails ? Promise.reject(new Error('403 forbidden')) : Promise.resolve({})),
+    );
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => (
+        f.id === 'default'
+          ? { ...f, provider: 'ollama', config: { base_url: 'http://new-host' }, apiKey: 'the-new-key' }
+          : f
+      )));
+    });
+    act(() => {
+      hook.result.current.setLayerModels({
+        default: { provider_id: 'default', model: 'llama3.1:8b' },
+      });
+    });
+    await act(async () => { await hook.result.current.save(); });
+    return hook;
+  }
+
+  // Marking it stored is what permits the server-side model probe, and with
+  // a key still in flight that probe would send the PREVIOUS credential to
+  // the newly stored host.
+  it('does not mark it stored when the credential write fails', async () => {
+    const hook = await repointAndRotate(true);
+    const stored = hook.result.current.savedEntries.find((e) => e.id === 'default');
+    expect(stored?.provider).toBe('bedrock');
+    // And so the per-layer tab will not write a row against it either.
+    expect(hook.result.current.modelsTabBlocked).toBe(true);
+    // The configuration itself IS saved, and says so.
+    expect(hook.result.current.configured).toBe(true);
+    expect(hook.result.current.configRevision).toBe(4);
+  });
+
+  it('marks it stored once the credential lands', async () => {
+    const hook = await repointAndRotate(false);
+    const stored = hook.result.current.savedEntries.find((e) => e.id === 'default');
+    expect(stored?.provider).toBe('ollama');
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
+  });
+
+  // A list discovered with the PREVIOUS credential is not an answer about
+  // this connection any more, and its identity has not changed — so nothing
+  // else would retire it, and Reload could fetch a correct list while the
+  // stale discovery still won.
+  it('retires a list discovered with the replaced credential', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 4 });
+    const hook = await loadedWith(CONFIGURED);
+    const key = Object.keys(hook.result.current.discoveredModels);
+    expect(key).toHaveLength(0);
+
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-new-key' })),
+      );
+    });
+    const connectionKey = connectionKeyFor(hook.result.current.entries[0]);
+    act(() => {
+      hook.result.current.reportDiscoveredModels(connectionKey, [{ id: 'what-the-old-key-saw' } as never]);
+    });
+    expect(hook.result.current.discoveredModels[connectionKey]).toHaveLength(1);
+
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.discoveredModels[connectionKey]).toBeUndefined();
   });
 });

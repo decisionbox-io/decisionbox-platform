@@ -47,7 +47,10 @@ func TestStartRun_RefusesAnUnconfiguredProjectAndNamesSettings(t *testing.T) {
 	// A scheduled run leaves this message in the schedule's last_error, and
 	// nobody is present to read a redirect there — so the message itself has
 	// to say where to go.
-	if !strings.Contains(body, "settings#models") {
+	// The LLM Providers tab: a project with nothing configured has no save
+	// control on the per-layer tab, so sending someone there would land them
+	// one tab away from the only thing they can do.
+	if !strings.Contains(body, "settings#ai") {
 		t.Errorf("conflict message %q must name the settings route", body)
 	}
 }
