@@ -27,19 +27,26 @@ jest.mock('@/components/ProviderCredentialsPhase', () => ({
         * The two inputs the real phase has, so a test can prove a card
         * still ACCEPTS a provider and a credential rather than merely
         * rendering. Labelled distinctly from the panel's own "Name".
+        *
+        * WRAPPED in their labels rather than linked by id: the panel
+        * renders one of these per card, and a shared id would point every
+        * card's label at the FIRST card's input, so a multi-card test
+        * could not reach the connection it meant.
         */}
-      <label htmlFor="mock-provider">mock provider</label>
-      <input
-        id="mock-provider"
-        value={value.provider}
-        onChange={(e) => onChange({ ...value, provider: e.currentTarget.value })}
-      />
-      <label htmlFor="mock-api-key">mock api key</label>
-      <input
-        id="mock-api-key"
-        value={value.apiKey}
-        onChange={(e) => onChange({ ...value, apiKey: e.currentTarget.value })}
-      />
+      <label>
+        mock provider
+        <input
+          value={value.provider}
+          onChange={(e) => onChange({ ...value, provider: e.currentTarget.value })}
+        />
+      </label>
+      <label>
+        mock api key
+        <input
+          value={value.apiKey}
+          onChange={(e) => onChange({ ...value, apiKey: e.currentTarget.value })}
+        />
+      </label>
       <button
         type="button"
         onClick={() => {
@@ -445,9 +452,15 @@ describe('LLMProvidersPanel — the reserved slot before it is saved', () => {
   // a secondary connection is named by the user and is removable while no
   // layer points at it.
   it('leaves a secondary entry added beside it nameable and removable', () => {
-    renderPanel([...blankSlot(), form({ id: '', isNew: true })]);
+    const onChange = renderPanel([...blankSlot(), form({ id: '', isNew: true })]);
     expect(screen.getAllByLabelText('Name')).toHaveLength(1);
     expect(screen.getByRole('button', { name: /^Remove/i })).toBeInTheDocument();
+    // And each card edits its OWN entry: the second card's provider input
+    // must reach the second form, not the reserved slot.
+    fireEvent.change(screen.getAllByLabelText('mock provider')[1], { target: { value: 'claude' } });
+    const next = onChange.mock.calls.at(-1)![0];
+    expect(next[0]).toMatchObject({ id: 'default', provider: '' });
+    expect(next[1]).toMatchObject({ provider: 'claude' });
   });
 
   // Taking the name field away must not take the card's REASON for existing
