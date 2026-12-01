@@ -33,7 +33,7 @@ function mine(rating: 'like' | 'dislike', comment = '') {
   return { id: 'fb-1', project_id: 'p1', discovery_id: 'd1', user_id: 'alice', target_type: 'insight' as const, target_id: 'i1', rating, comment, created_at: '2026-12-01T00:00:00Z' };
 }
 
-function mount(feedback: TargetFeedback | null, onUpdate?: (fb: TargetFeedback | null) => void) {
+function mount(feedback: TargetFeedback | null | undefined, onUpdate?: (fb: TargetFeedback | null) => void) {
   return render(
     <MantineProvider>
       <FeedbackButtons
@@ -54,6 +54,46 @@ const upThumb = () => screen.getByRole('button', { name: /^Useful/ });
 beforeEach(() => jest.clearAllMocks());
 
 describe('FeedbackButtons', () => {
+  it('renders without looping when the prop is absent', () => {
+    // feedbackMap[key] is `undefined` for an unrated finding, which is what
+    // every list page passes and what the run page passes for most rows.
+    // Normalising only one side of the prop-change comparison made it true on
+    // every render, so the state setters re-triggered rendering until React
+    // threw "Too many re-renders" and the page went blank.
+    mount(undefined);
+    expect(screen.getByRole('button', { name: 'Useful' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /You marked this/ })).not.toBeInTheDocument();
+  });
+
+  it('does not loop when an absent prop stays absent across a re-render', () => {
+    const { rerender } = mount(undefined);
+    for (let i = 0; i < 3; i++) {
+      rerender(
+        <MantineProvider>
+          <FeedbackButtons projectId="p1" discoveryId="d1" targetType="insight" targetId="i1"
+            feedback={undefined} />
+        </MantineProvider>
+      );
+    }
+    expect(screen.getByRole('button', { name: 'Useful' })).toBeInTheDocument();
+  });
+
+  it('follows the prop from absent to present and back', () => {
+    const { rerender } = mount(undefined);
+    const render = (fb: TargetFeedback | null | undefined) => rerender(
+      <MantineProvider>
+        <FeedbackButtons projectId="p1" discoveryId="d1" targetType="insight" targetId="i1"
+          feedback={fb} />
+      </MantineProvider>
+    );
+
+    render(target({ mine: mine('like'), likes: 1, dislikes: 0 }));
+    expect(screen.getByRole('button', { name: /You marked this useful/ })).toBeInTheDocument();
+
+    render(undefined);
+    expect(screen.queryByRole('button', { name: /You marked this/ })).not.toBeInTheDocument();
+  });
+
   it('fills NEITHER thumb when only other readers have rated the finding', () => {
     // The bug #606 is about, from the UI side: eight colleagues liking a
     // finding is not the same fact as you liking it, and the old component

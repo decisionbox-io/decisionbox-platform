@@ -10,6 +10,8 @@ interface FeedbackButtonsProps {
   discoveryId: string;
   targetType: FeedbackTargetType;
   targetId: string;
+  // Absent (undefined) for a finding nobody has rated, which is what every
+  // list page's feedbackMap lookup yields; null once a rating is withdrawn.
   feedback?: TargetFeedback | null;
   onUpdate?: (feedback: TargetFeedback | null) => void;
 }
@@ -28,7 +30,12 @@ interface FeedbackButtonsProps {
  */
 export default function FeedbackButtons({ projectId, discoveryId, targetType, targetId, feedback, onUpdate }: FeedbackButtonsProps) {
   const [current, setCurrent] = useState<TargetFeedback | null>(feedback || null);
-  const [lastProp, setLastProp] = useState<TargetFeedback | null>(feedback || null);
+  // Held EXACTLY as it arrives, undefined included. Normalising it to null
+  // here while the prop stays undefined makes the comparison below true on
+  // every render, and the setters then re-trigger rendering until React throws
+  // "Too many re-renders" — on the commonest input there is, since
+  // feedbackMap[key] is undefined for every finding nobody has rated yet.
+  const [lastProp, setLastProp] = useState<TargetFeedback | null | undefined>(feedback);
   const [showComment, setShowComment] = useState(false);
   const [comment, setComment] = useState('');
   const [loading, setLoading] = useState(false);
@@ -43,7 +50,7 @@ export default function FeedbackButtons({ projectId, discoveryId, targetType, ta
   // "a prop changed, reset the state derived from it", and it avoids the extra
   // render pass an effect would cost on every row.
   if (feedback !== lastProp) {
-    setLastProp(feedback || null);
+    setLastProp(feedback);
     setCurrent(feedback || null);
   }
 
