@@ -504,10 +504,17 @@ export default function ProjectSettingsPage() {
                   * request. Which is what makes a credential typed here
                   * storable at all.
                   */}
+                {/*
+                  * Disabled while EITHER tab is saving. Both carry the same
+                  * revision, so a second save sent before the first comes
+                  * back would be refused against a revision its own pending
+                  * save is about to move — and the message would tell the
+                  * user to reload because of something they did a moment ago.
+                  */}
                 <Button
                   onClick={() => { void llmConfig.save().then((ok) => { if (ok) refreshProject(); }); }}
                   loading={llmConfig.saving}
-                  disabled={!!llmConfig.validationError}
+                  disabled={!!llmConfig.validationError || llmConfig.savingModels}
                 >
                   Save LLM configuration
                 </Button>
@@ -575,7 +582,7 @@ export default function ProjectSettingsPage() {
                 <Button
                   onClick={() => { void llmConfig.saveModels().then((ok) => { if (ok) refreshProject(); }); }}
                   loading={llmConfig.savingModels}
-                  disabled={!!llmConfig.validationError || llmConfig.modelsTabBlocked}
+                  disabled={!!llmConfig.validationError || llmConfig.modelsTabBlocked || llmConfig.saving}
                 >
                   Save per-layer models
                 </Button>

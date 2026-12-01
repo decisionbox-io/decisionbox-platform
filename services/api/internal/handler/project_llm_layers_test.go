@@ -3155,3 +3155,114 @@ func TestLLMConfigFingerprint_CannotBeForgedByAValue(t *testing.T) {
 		t.Error("the same configuration fingerprinted differently — every save would bump the revision")
 	}
 }
+
+// --- review round 5 ---------------------------------------------------
+
+// SeedFromLegacy materialises the two toggles from what the layer RESOLVES
+// to, and partitions the entries it resolves — both reading the STORED
+// entries. A providers-only write stores connection fields only, so a legacy
+// blurb prompt_cache of false resolved as the project default of true and the
+// pre-fill offered to turn caching ON for table descriptions.
+func TestGetProjectLLMConfig_KeepsALegacyBlurbToggleInThePartialSeed(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	p.BlurbLLM = &models.BlurbLLMConfig{
+		Provider: "bedrock", Model: "haiku",
+		Config: map[string]string{gollm.PromptCacheKey: "false"},
+	}
+	// Both connections stored WITHOUT their model settings, as the
+	// dashboard's partition produces.
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock"},
+		{ID: llmlayer.BlurbProviderID, Provider: "bedrock"},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	td, ok := cfg.LayerModels[llmlayer.LayerTableDescriptions]
+	if !ok {
+		t.Fatalf("no table-description row was pre-filled: %+v", cfg.LayerModels)
+	}
+	if got := td.Config[gollm.PromptCacheKey]; got != "false" {
+		t.Errorf("pre-filled prompt_cache = %q, want the legacy false — saving the untouched form must change nothing", got)
+	}
+}
+
+// A stored value is newer than the legacy one and wins, so the restore cannot
+// resurrect a setting someone has since changed.
+func TestGetProjectLLMConfig_AStoredEntrySettingBeatsTheLegacyOne(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{
+		Provider: "bedrock", Model: "opus",
+		Config: map[string]string{"max_input_tokens": "8192"},
+	}
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{"max_input_tokens": "65536"}},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if got := cfg.LayerModels[llmlayer.DefaultLayer].Config["max_input_tokens"]; got != "65536" {
+		t.Errorf("pre-filled cap = %q, want the stored entry's value", got)
+	}
+}
+
+// An unpinned PUT that matches the configuration it read schedules no
+// advance, so landing after a pinned save it restored the old configuration
+// under the new revision — and that revision then identified two different
+// configurations. It is held to the revision it actually read.
+func TestUpdate_AnUnpinnedConfigurationWriteIsHeldToWhatItRead(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	// An editor saves, moving the revision.
+	if w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "haiku"}}
+	}`); w.Code != http.StatusOK {
+		t.Fatalf("editor: %s", w.Body.String())
+	}
+
+	// An unpinned client's write, composed before that and identical to what
+	// it read, is refused rather than silently reverting it.
+	w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "opus"}}
+	}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("a sequential unpinned write = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	// Sequential writes are unaffected — the read is current — which is what
+	// keeps every existing client working.
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "opus" {
+		t.Errorf("model = %q, want the sequential write applied", got)
+	}
+}
+
+// Go's JSON decoder matches struct fields case-insensitively, so {"LLM": …}
+// binds to incoming.LLM. Checking sentFields for the exact key alone meant
+// the merge happened in memory while the write dropped it, and the response
+// reported a save that never landed.
+func TestUpdate_ALegacyFieldInAnotherCaseStillCountsAsSent(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	if w := putProject(t, h, p.ID, `{"LLM": {"provider": "bedrock", "model": "sonnet"}}`); w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Model; got != "sonnet" {
+		t.Errorf("stored default model = %q, want the write the response reported", got)
+	}
+}

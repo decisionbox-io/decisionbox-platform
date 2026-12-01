@@ -528,8 +528,18 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// Which top-level fields the client actually sent — lets the datasource guard
 	// distinguish an explicit "warehouses":[] (a removal attempt) from an omitted
 	// field, since both decode to a zero-length slice.
+	//
+	// Keys are lower-cased to match how the decoder bound the body above: Go
+	// matches struct fields case-insensitively, so {"LLM": …} reaches
+	// incoming.LLM just as {"llm": …} does. Comparing the exact key meant a
+	// field in another case was merged in memory and then treated as absent
+	// by every guard that asks what was sent — including the one that decides
+	// whether the write may touch the configuration at all, so the response
+	// reported a save that never landed. Only presence is ever read from this
+	// map, so collapsing two spellings onto one key loses nothing.
 	var sentFields map[string]json.RawMessage
 	_ = json.Unmarshal(bodyBytes, &sentFields)
+	sentFields = canonicaliseSentFields(sentFields)
 	_, warehousesSent := sentFields["warehouses"]
 
 	// The configuration as STORED, before any merge below touches it. Both
@@ -736,7 +746,22 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// request named any LLM field at all.
 	llmSent := llmFieldSent(sentFields)
 	writeErr := h.repo.UpdateProjectWrite(r.Context(), id, existing, database.ProjectWriteOptions{
-		ExpectLLMConfigRevision:  llmBefore.pin,
+		// The expectation the CLIENT asserted, or — for a write that touches
+		// the configuration without asserting one — the revision this
+		// request read.
+		//
+		// A write composed from a read cannot be reconciled with what landed
+		// in between: an unpinned PUT that matches the configuration it read
+		// schedules no advance, so landing after a pinned save it restores
+		// the old configuration under the new revision, and that revision
+		// then identifies two different configurations. Pinning it to what
+		// the request actually saw makes the race a 409 instead of a silent
+		// revert — the contract domain_packs already has, where a write that
+		// lands in between is refused rather than overwritten.
+		//
+		// A client that sends its own pin keeps it, since that assertion may
+		// be older than this request's read and is the one it wants checked.
+		ExpectLLMConfigRevision:  llmWriteExpectation(llmBefore, llmSent, managedai.Enabled()),
 		AdvanceLLMConfigRevision: llmConfigAdvances(existing, llmBefore),
 		// A managed deployment is the exception: managedai.Apply replaces the
 		// configuration with the gateway preset on EVERY write, named or

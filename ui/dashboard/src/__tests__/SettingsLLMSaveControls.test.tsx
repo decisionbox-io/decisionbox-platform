@@ -122,6 +122,8 @@ beforeEach(() => {
   llmConfig.hasStoredDefaultModel = false;
   llmConfig.modelsTabBlocked = false;
   llmConfig.providersTabDirty = false;
+  llmConfig.saving = false;
+  llmConfig.savingModels = false;
   llmConfig.save = jest.fn().mockResolvedValue(true);
   llmConfig.saveModels = jest.fn().mockResolvedValue(true);
   (api.getProject as jest.Mock).mockResolvedValue({
@@ -318,5 +320,27 @@ describe('settings — an entry-level model setting names its own way out', () =
 
     expect(screen.getByText(/only the whole-configuration save can move onto the layers/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeDisabled();
+  });
+});
+
+// Both tabs carry the same revision, so a second save sent before the first
+// comes back would be refused against a revision its own pending save is
+// about to move — and the message would tell the user to reload because of
+// something they did a moment ago.
+describe('settings — one LLM save at a time', () => {
+  it('disables the Providers save while the per-layer one is in flight', async () => {
+    llmConfig.hasStoredDefaultModel = true;
+    llmConfig.savingModels = true;
+    await renderPage('LLM Providers');
+    expect(screen.getByRole('button', { name: 'Save LLM configuration' })).toBeDisabled();
+    llmConfig.savingModels = false;
+  });
+
+  it('disables the per-layer save while the Providers one is in flight', async () => {
+    llmConfig.hasStoredDefaultModel = true;
+    llmConfig.saving = true;
+    await renderPage('Per-layer models');
+    expect(screen.getByRole('button', { name: 'Save per-layer models' })).toBeDisabled();
+    llmConfig.saving = false;
   });
 });

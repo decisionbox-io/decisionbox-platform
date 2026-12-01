@@ -692,7 +692,20 @@ func seedProjectLLMConfig(project *models.Project, resp *projectLLMConfigRespons
 	if len(resp.Providers) > 0 && len(resp.LayerModels) > 0 {
 		return
 	}
-	entries, rows := project.LLMLayerConfig().SeedFromLegacy()
+	// Derived from a configuration whose entries still carry the legacy
+	// model-scoped settings.
+	//
+	// SeedFromLegacy partitions the entries it resolves and materialises the
+	// two toggles from what the layer RESOLVES to — both of which read the
+	// stored entries. A providers-only write stores connection fields only,
+	// so a legacy blurb_llm.config.prompt_cache of false resolved as the
+	// project default of true and the pre-fill offered to turn caching ON for
+	// table descriptions. Restoring the settings before the derivation lets
+	// the partition and the resolution both see them, instead of putting them
+	// back afterwards and racing the toggles.
+	derive := project.LLMLayerConfig()
+	derive.Providers = withLegacyModelConfig(derive.Providers, project)
+	entries, rows := derive.SeedFromLegacy()
 
 	if len(resp.Providers) == 0 && len(entries) > 0 {
 		// Unstripped when the ROWS are stored. SeedFromLegacy partitions the
@@ -736,39 +749,51 @@ func sameConnection(a, b llmlayer.ProviderEntry) bool {
 		llmlayer.ConfigKey(gollm.ProviderConfig(llmlayer.ConnectionConfig(b.Config)))
 }
 
-// withLegacyModelSettings restores the model-scoped settings the legacy
-// config still carries and the derived row lost.
+// withLegacyModelConfig restores onto each stored entry the model-scoped
+// settings the legacy fields still carry for the same connection.
 //
-// SeedFromLegacy takes a row's model-scoped half from the entries it resolves,
-// which are the STORED ones when there are any — so a providers-only write
-// that kept the connection but stored only connection fields left
-// project.llm.config holding a token cap or a wire override that the pre-fill
-// then dropped. Saving that pre-fill would change what a layer is budgeted
-// for, or stop a custom deployment being dispatchable at all.
+// A providers-only write stores an entry's connection fields only — the
+// dashboard's partition strips the rest — while project.llm.config and
+// project.blurb_llm.config keep what was there before. Those settings are
+// still LIVE: the resolver merges an entry's config under every row on it. So
+// deriving a pre-fill from the stored entries alone dropped a token cap or a
+// wire override, and resolved a toggle to the project default instead of the
+// value the slot actually ran with.
 //
-// Only where the row says nothing itself: a value on the row is the operator's
-// own and wins, as it does at run time.
-func withLegacyModelSettings(
-	row llmlayer.LayerModel,
-	legacyEntry llmlayer.ProviderEntry,
-	project *models.Project,
-) llmlayer.LayerModel {
-	source := llmlayer.ModelConfig(legacyEntry.Config)
-	if llmlayer.NormalizeProviderID(row.ProviderID) == llmlayer.DefaultProviderID {
-		source = llmlayer.ModelConfig(project.LLM.Config)
+// Only where the entry says nothing itself, and only for a connection the
+// legacy fields describe: a stored value is newer and wins.
+func withLegacyModelConfig(entries []llmlayer.ProviderEntry, project *models.Project) []llmlayer.ProviderEntry {
+	if len(entries) == 0 {
+		return entries
 	}
-	if len(source) == 0 {
-		return row
+	legacy := map[string]map[string]string{
+		llmlayer.DefaultProviderID: llmlayer.ModelConfig(project.LLM.Config),
 	}
-	cfg := make(map[string]string, len(source)+len(row.Config))
-	for k, v := range source {
-		cfg[k] = v
+	legacyProvider := map[string]string{
+		llmlayer.DefaultProviderID: project.LLM.Provider,
 	}
-	for k, v := range row.Config {
-		cfg[k] = v
+	if b := project.BlurbLLM; b != nil {
+		legacy[llmlayer.BlurbProviderID] = llmlayer.ModelConfig(b.Config)
+		legacyProvider[llmlayer.BlurbProviderID] = b.Provider
 	}
-	row.Config = cfg
-	return row
+
+	out := make([]llmlayer.ProviderEntry, 0, len(entries))
+	for _, e := range entries {
+		id := llmlayer.NormalizeProviderID(e.ID)
+		source := legacy[id]
+		if len(source) > 0 && strings.TrimSpace(legacyProvider[id]) == strings.TrimSpace(e.Provider) {
+			cfg := make(map[string]string, len(source)+len(e.Config))
+			for k, v := range source {
+				cfg[k] = v
+			}
+			for k, v := range e.Config {
+				cfg[k] = v
+			}
+			e.Config = cfg
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // seedableRows keeps the derived rows whose model was chosen for the
@@ -819,7 +844,7 @@ func seedableRows(
 		if !sameConnection(entry, was) {
 			continue
 		}
-		out[key] = withLegacyModelSettings(lm, was, project)
+		out[key] = lm
 	}
 	// A row set without the default row is not a configuration the settings
 	// page can show, and validation requires that row — so an incomplete
@@ -1205,6 +1230,9 @@ type llmPreMergeState struct {
 	// the expectation the write enforces cannot disagree about what was
 	// sent.
 	pin *int
+	// revision is what this request actually READ, which is what an
+	// unpinned configuration write is held to.
+	revision int
 }
 
 func captureLLMPreMergeState(p *models.Project, pin *int) llmPreMergeState {
@@ -1212,7 +1240,32 @@ func captureLLMPreMergeState(p *models.Project, pin *int) llmPreMergeState {
 		fingerprint: llmConfigFingerprint(p),
 		entries:     p.EffectiveLLMProviders(),
 		pin:         pin,
+		revision:    p.LLMConfigRevision,
 	}
+}
+
+// llmWriteExpectation is the revision the WRITE must still find stored.
+//
+// The client's assertion when it made one — it may be older than this
+// request's own read, and it is the one the client wants checked. Otherwise
+// the revision this request read, but only for a write that touches the
+// configuration: that is what stops an unpinned write landing on a
+// configuration it never saw and reverting it under a revision someone else
+// is holding.
+//
+// Nothing for a write that names no LLM field, since it no longer writes one;
+// and nothing in managed mode, where the gateway preset is authoritative on
+// every write and a refusal would block an unrelated edit over a
+// configuration no user owns.
+func llmWriteExpectation(before llmPreMergeState, llmSent, managed bool) *int {
+	if before.pin != nil {
+		return before.pin
+	}
+	if !llmSent || managed {
+		return nil
+	}
+	read := before.revision
+	return &read
 }
 
 // llmConfigAdvances reports whether the write should advance the revision.
@@ -1249,6 +1302,22 @@ func llmFieldSent(sentFields map[string]json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+// canonicaliseSentFields lower-cases the keys of the "what did the client
+// send" map, so every guard that reads it agrees with the decoder that bound
+// the body. See the note at the call site.
+func canonicaliseSentFields(sent map[string]json.RawMessage) map[string]json.RawMessage {
+	out := make(map[string]json.RawMessage, len(sent))
+	for k, v := range sent {
+		lower := strings.ToLower(k)
+		// An exact-case key wins, as it does in the decoder.
+		if _, taken := out[lower]; taken && lower != k {
+			continue
+		}
+		out[lower] = v
+	}
+	return out
 }
 
 // llmConfigFingerprint renders the two halves of a project's per-layer
