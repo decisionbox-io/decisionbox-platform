@@ -39,6 +39,9 @@ export default function FeedbackButtons({ projectId, discoveryId, targetType, ta
   const [showComment, setShowComment] = useState(false);
   const [comment, setComment] = useState('');
   const [loading, setLoading] = useState(false);
+  // Set once a write of ours has come back. After that the local state is the
+  // newer truth and an arriving prop is ignored — see the sync below.
+  const [written, setWritten] = useState(false);
 
   // The component holds the rating locally so a click shows immediately on the
   // pages that pass no onUpdate — but the prop can arrive AFTER the first
@@ -51,7 +54,17 @@ export default function FeedbackButtons({ projectId, discoveryId, targetType, ta
   // render pass an effect would cost on every row.
   if (feedback !== lastProp) {
     setLastProp(feedback);
-    setCurrent(feedback || null);
+    // Not after one of our own writes has landed. The project insight and
+    // recommendation lists render before their per-run feedback requests
+    // finish, so a reader who votes quickly can have the response to an
+    // EARLIER GET arrive afterwards — and taking it would put the stale
+    // snapshot back: the thumb unfills, the totals go backwards, and the next
+    // click submits again instead of withdrawing. Our write's response is the
+    // server's answer to the later request, so it wins.
+    //
+    // lastProp is still recorded either way, or this comparison stays true and
+    // re-renders forever.
+    if (!written) setCurrent(feedback || null);
   }
 
   const mine = current?.mine?.rating ?? null;
@@ -60,6 +73,7 @@ export default function FeedbackButtons({ projectId, discoveryId, targetType, ta
 
   const apply = (result: TargetFeedback) => {
     setCurrent(result);
+    setWritten(true);
     onUpdate?.(result);
   };
 

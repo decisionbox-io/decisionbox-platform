@@ -210,3 +210,62 @@ describe('FeedbackButtons', () => {
     expect(screen.getByLabelText('2 found this useful')).toBeInTheDocument();
   });
 });
+
+// --- a completed vote outlives a late fetch ---
+
+describe('FeedbackButtons and a late feedback fetch', () => {
+  const render = (rerender: (ui: React.ReactElement) => void, fb: TargetFeedback | null | undefined) =>
+    rerender(
+      <MantineProvider>
+        <FeedbackButtons projectId="p1" discoveryId="d1" targetType="insight" targetId="i1"
+          feedback={fb} />
+      </MantineProvider>
+    );
+
+  it('keeps your vote when the response to an earlier GET arrives after it', async () => {
+    // The project lists render rows before their per-run feedback requests
+    // finish, so a reader who votes quickly gets the older snapshot
+    // afterwards. Taking it would unfill the thumb, walk the totals backwards,
+    // and make the next click submit again instead of withdrawing.
+    const user = userEvent.setup();
+    mockedApi.submitFeedback.mockResolvedValue(
+      target({ mine: mine('like'), likes: 9, dislikes: 1 })
+    );
+
+    const { rerender } = mount(undefined);
+    await user.click(screen.getByRole('button', { name: /^Useful/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /You marked this useful/ })).toBeInTheDocument()
+    );
+
+    // The in-flight GET lands now, with the state from before the vote.
+    render(rerender, target({ mine: null, likes: 8, dislikes: 1 }));
+
+    expect(screen.getByRole('button', { name: /You marked this useful/ })).toBeInTheDocument();
+    expect(screen.getByLabelText('9 found this useful')).toBeInTheDocument();
+  });
+
+  it('keeps a withdrawal when a late fetch still shows the rating', async () => {
+    const user = userEvent.setup();
+    mockedApi.withdrawFeedback.mockResolvedValue(
+      target({ mine: null, likes: 7, dislikes: 0 })
+    );
+
+    const { rerender } = mount(target({ mine: mine('like'), likes: 8, dislikes: 0 }));
+    await user.click(screen.getByRole('button', { name: /You marked this useful/ }));
+    await waitFor(() => expect(mockedApi.withdrawFeedback).toHaveBeenCalled());
+
+    render(rerender, target({ mine: mine('like'), likes: 8, dislikes: 0 }));
+
+    expect(screen.queryByRole('button', { name: /You marked this/ })).not.toBeInTheDocument();
+    expect(screen.getByLabelText('7 found this useful')).toBeInTheDocument();
+  });
+
+  it('still follows the prop before any vote of yours', () => {
+    const { rerender } = mount(undefined);
+    render(rerender, target({ mine: null, likes: 4, dislikes: 0 }));
+    expect(screen.getByLabelText('4 found this useful')).toBeInTheDocument();
+    render(rerender, target({ mine: null, likes: 5, dislikes: 0 }));
+    expect(screen.getByLabelText('5 found this useful')).toBeInTheDocument();
+  });
+});
