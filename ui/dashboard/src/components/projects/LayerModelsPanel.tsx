@@ -396,7 +396,13 @@ export function LayerModelsPanel({
         * connection it is chosen from and the entry the API requires it to
         * name. Shown here read-only, because an override only reads in
         * contrast to what it overrides.
+        *
+        * Withheld while there is no pair to contrast with: the notice above
+        * already says where to go, and a summary reading "no model chosen
+        * yet" beside a second button to the same tab is one control too many
+        * for a screen that cannot be used yet.
         */}
+      {!awaitingDefault && (
       <Card withBorder padding="md" radius="md">
         <Group justify="space-between" align="center" wrap="nowrap">
           <Stack gap={0}>
@@ -424,6 +430,7 @@ export function LayerModelsPanel({
           </Group>
         </Group>
       </Card>
+      )}
 
       <Accordion multiple defaultValue={['main']} variant="separated">
         {groups.map((group) => {

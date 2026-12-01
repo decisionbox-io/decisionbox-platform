@@ -296,6 +296,18 @@ export function LLMProvidersPanel({
         // word was complete, while duplicate-id validation blocked the save,
         // leaving a reload as the only way out and every other edit lost.
         const isDefault = form.id === DEFAULT_LLM_PROVIDER_ID && !form.isNew;
+        // The entry that OWNS the default row: the id alone, saved or not.
+        //
+        // Not `isDefault`, which also asks that the entry has been saved —
+        // and on a project with no stored configuration the reserved slot
+        // entryFormsFrom unshifts is `isNew`, which is precisely the project
+        // whose credential had nowhere to go. Gating the default pair on
+        // `isDefault` would hide it on the only case that matters.
+        //
+        // No form can hold this id by accident: the only two things that
+        // produce one are entryFormsFrom (the slot itself) and
+        // llmProviderIdFromName, which keeps every reserved id out of reach.
+        const ownsDefaultRow = form.id === DEFAULT_LLM_PROVIDER_ID;
         const secretKey = llmProviderSecretKey(form.id);
         const savedSecret = secrets.find((s) => s.key === secretKey);
         const idInvalid = !isValidLLMProviderId(form.id);
@@ -474,7 +486,7 @@ export function LLMProvidersPanel({
                 * which is also the order that makes the discovered list
                 * available to the picker.
                 */}
-              {isDefault && defaultModel && onDefaultModelChange && live && (
+              {ownsDefaultRow && defaultModel && onDefaultModelChange && live && (
                 <>
                   <Divider />
                   <DefaultLayerModel
