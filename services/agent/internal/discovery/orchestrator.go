@@ -4220,6 +4220,7 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 	// stable across runs that read the same rows back in a different order.
 	type agg struct {
 		name         string
+		resolved     bool
 		likes        int
 		dislikes     int
 		comments     []string
@@ -4233,11 +4234,12 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 		key := fb.DiscoveryID + ":" + fb.TargetType + ":" + fb.TargetID
 		a := byTarget[key]
 		if a == nil {
-			name := nameByKey[key]
-			if name == "" {
+			name, resolved := nameByKey[key]
+			if !resolved || name == "" {
 				name = fb.TargetType + " #" + fb.TargetID
+				resolved = false
 			}
-			a = &agg{name: name, seen: map[string]bool{}}
+			a = &agg{name: name, resolved: resolved, seen: map[string]bool{}}
 			byTarget[key] = a
 			order = append(order, key)
 		}
@@ -4254,15 +4256,38 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 		// FIXED context in the previous-context frame (the budget's refit
 		// drops prior findings, not this), so unbounded here means a prompt
 		// that overflows on a well-read project.
-		if fb.Comment != "" && !a.seen[fb.Comment] && a.commentChars < maxFeedbackCommentChars {
+		if fb.Comment != "" && !a.seen[fb.Comment] {
 			a.seen[fb.Comment] = true
-			a.comments = append(a.comments, fb.Comment)
-			a.commentChars += utf8.RuneCountInString(fb.Comment)
+			a.comments, a.commentChars = appendBoundedReason(a.comments, a.commentChars, fb.Comment)
+		}
+	}
+
+	// Findings whose target resolved to a real insight or recommendation come
+	// first, so the cap below can only ever drop rows that name nothing. A
+	// rating can be left on any target id the API accepted, and the API cannot
+	// tell a fabricated one from a legitimate one it cannot see (an
+	// exploration step lives in its own collection, and an older row is keyed
+	// by list index) — so the defence belongs here, where what a target
+	// resolves to IS known.
+	resolved := make([]string, 0, len(order))
+	unresolved := make([]string, 0)
+	for _, key := range order {
+		if byTarget[key].resolved {
+			resolved = append(resolved, key)
+		} else {
+			unresolved = append(unresolved, key)
 		}
 	}
 
 	summaries := make([]models.FeedbackSummary, 0, len(order))
-	for _, key := range order {
+	for _, key := range append(resolved, unresolved...) {
+		// Capped like the insight and recommendation summaries beside it: this
+		// block is FIXED context in the previous-context frame, and the number
+		// of rated targets is bounded only by how many target ids have been
+		// written, which is not the agent's to control.
+		if len(summaries) >= maxFeedbackSummaries {
+			break
+		}
 		a := byTarget[key]
 		rating := feedbackRatingLike
 		if a.dislikes > a.likes {
@@ -4271,12 +4296,41 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 		summaries = append(summaries, models.FeedbackSummary{
 			InsightName: a.name,
 			Rating:      rating,
-			Comment:     strings.Join(a.comments, "; "),
+			Comment:     strings.Join(a.comments, feedbackReasonSep),
 			Likes:       a.likes,
 			Dislikes:    a.dislikes,
 		})
 	}
 	return summaries
+}
+
+// appendBoundedReason adds one reader's reason to a finding's reasons,
+// TRUNCATED to whatever the per-finding budget still allows, and returns the
+// new joined length.
+//
+// Truncating the appended text, not just refusing to start a new reason, is
+// the difference that matters: feedback written before this release had no
+// length limit at all, so a single historical comment can be arbitrarily long
+// and a budget that only checks the total BEFORE appending lets the first one
+// through whole.
+func appendBoundedReason(reasons []string, used int, reason string) ([]string, int) {
+	remaining := maxFeedbackCommentChars - used
+	if len(reasons) > 0 {
+		remaining -= utf8.RuneCountInString(feedbackReasonSep)
+	}
+	if remaining <= 0 {
+		return reasons, used
+	}
+
+	runes := []rune(reason)
+	if len(runes) > remaining {
+		reason = string(runes[:remaining])
+	}
+	reasons = append(reasons, reason)
+	// used is the length of the joined result in CHARACTERS, separators
+	// included — len() would measure the UTF-8 encoding and make the budget
+	// three times tighter for a language that needs three bytes a character.
+	return reasons, utf8.RuneCountInString(strings.Join(reasons, feedbackReasonSep))
 }
 
 // renderFeedbackTally says how strong a finding's feedback signal is, in words
@@ -4310,6 +4364,14 @@ func renderFeedbackTally(f models.FeedbackSummary) string {
 // prompt is being told why readers objected, and the first few distinct
 // reasons say that as well as ten do.
 const maxFeedbackCommentChars = 500
+
+// feedbackReasonSep joins one finding's reasons.
+const feedbackReasonSep = "; "
+
+// maxFeedbackSummaries bounds how many rated findings reach the prompt, the
+// way the insight and recommendation summaries beside it are bounded. Without
+// it the block grows with the number of distinct target ids anyone has rated.
+const maxFeedbackSummaries = 30
 
 // The two ratings a reader can give a finding, as the API stores them.
 // Duplicated as constants here rather than spelled inline: the agent reads the

@@ -306,3 +306,100 @@ func TestBuildFeedbackSummaries_ShortReasonsAllSurvive(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildFeedbackSummaries_TruncatesOneHugeHistoricalComment(t *testing.T) {
+	// Feedback written before the API bounded comments has no length limit at
+	// all, so a budget that only checks the total BEFORE appending lets the
+	// first comment through whole. This text is fixed prompt context.
+	got := buildFeedbackSummaries(feedbackTestDiscoveries(), []database.FeedbackEntry{
+		{
+			DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a",
+			Rating: "dislike", Comment: strings.Repeat("x", 600_000),
+		},
+	})
+	if len(got) != 1 {
+		t.Fatalf("summaries = %d, want 1", len(got))
+	}
+	if n := utf8.RuneCountInString(got[0].Comment); n > maxFeedbackCommentChars {
+		t.Errorf("one historical comment contributed %d characters; the budget is %d", n, maxFeedbackCommentChars)
+	}
+	if got[0].Comment == "" {
+		t.Error("the whole reason was dropped; it should be truncated, not lost")
+	}
+	if got[0].Dislikes != 1 {
+		t.Errorf("dislikes = %d, want 1", got[0].Dislikes)
+	}
+}
+
+func TestAppendBoundedReason_NeverExceedsTheBudget(t *testing.T) {
+	// Separators count too, so appending always has to be measured against
+	// the joined result rather than the sum of the parts.
+	var reasons []string
+	used := 0
+	for i := 0; i < 50; i++ {
+		reasons, used = appendBoundedReason(reasons, used, strings.Repeat("y", 80))
+		joined := strings.Join(reasons, feedbackReasonSep)
+		if n := utf8.RuneCountInString(joined); n > maxFeedbackCommentChars {
+			t.Fatalf("after %d reasons the joined text is %d characters; the budget is %d",
+				i+1, n, maxFeedbackCommentChars)
+		}
+		if used != utf8.RuneCountInString(joined) {
+			t.Fatalf("tracked length %d != joined length %d", used, utf8.RuneCountInString(joined))
+		}
+	}
+	if len(reasons) == 0 {
+		t.Error("no reason survived")
+	}
+}
+
+func TestAppendBoundedReason_TruncatesOnACharacterBoundary(t *testing.T) {
+	// Truncating bytes would split a multibyte character and put a replacement
+	// character into the prompt.
+	reasons, used := appendBoundedReason(nil, 0, strings.Repeat("字", maxFeedbackCommentChars*2))
+	joined := strings.Join(reasons, feedbackReasonSep)
+	if utf8.RuneCountInString(joined) != maxFeedbackCommentChars {
+		t.Errorf("kept %d characters, want %d", utf8.RuneCountInString(joined), maxFeedbackCommentChars)
+	}
+	if !utf8.ValidString(joined) {
+		t.Error("truncation split a character")
+	}
+	if used != maxFeedbackCommentChars {
+		t.Errorf("tracked length = %d, want %d", used, maxFeedbackCommentChars)
+	}
+}
+
+func TestBuildFeedbackSummaries_CapsTheBlockAndKeepsRealFindingsFirst(t *testing.T) {
+	// A rating can be left on any target id the API accepted. The prompt block
+	// is fixed context, so it is bounded — and a target that names nothing may
+	// never push out one that names a real finding.
+	entries := []database.FeedbackEntry{
+		// The two real findings, deliberately last in the input order.
+		{DiscoveryID: "disc-1", TargetType: "insight", TargetID: "ins-a", Rating: "like"},
+		{DiscoveryID: "disc-1", TargetType: "recommendation", TargetID: "rec-high", Rating: "dislike"},
+	}
+	fabricated := make([]database.FeedbackEntry, 0, 200)
+	for i := 0; i < 200; i++ {
+		fabricated = append(fabricated, database.FeedbackEntry{
+			DiscoveryID: "disc-1", TargetType: "insight",
+			TargetID: fmt.Sprintf("made-up-%03d", i), Rating: "dislike",
+		})
+	}
+	got := buildFeedbackSummaries(feedbackTestDiscoveries(), append(fabricated, entries...))
+
+	if len(got) > maxFeedbackSummaries {
+		t.Fatalf("summaries = %d, want at most %d", len(got), maxFeedbackSummaries)
+	}
+	names := make(map[string]bool, len(got))
+	for _, s := range got {
+		names[s.InsightName] = true
+	}
+	for _, want := range []string{"Insight A", "Fix delivery delays"} {
+		if !names[want] {
+			t.Errorf("%q was pushed out of the prompt by targets that name nothing", want)
+		}
+	}
+	// The real findings sort first, so they are the first entries.
+	if got[0].InsightName != "Insight A" || got[1].InsightName != "Fix delivery delays" {
+		t.Errorf("order = %q, %q — resolved findings should lead", got[0].InsightName, got[1].InsightName)
+	}
+}
