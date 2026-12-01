@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Dashboard: Next.js 16.4.2 → 16.4.5.** This fixes three advisories that affect 16.0–16.4.4: GHSA-mfr8-8qww-v76h and GHSA-vc7v-qv4w-wrv8 (`use cache` results leaking across root params) and GHSA-7qx7-33qx-rqx2 (SVG rejection bypass in image optimisation). The dashboard was not exploitable as configured: it has no `use cache` functions, and the image optimiser serves only the bundled logo, with no remote image patterns. The practical effect was on local builds. `next build` stops with `SecurityFatalError` on an affected version when it detects an AI coding agent in the environment, so agent-driven builds of the dashboard failed. CI and Docker builds were not affected. `npm audit --omit=dev` is clean.
+
 ## [0.43.0] - 2026-11-30
 
 ### Added
