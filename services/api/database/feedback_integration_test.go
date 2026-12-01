@@ -591,3 +591,62 @@ func hasIndexNamed(t *testing.T, ctx context.Context, col *mongo.Collection, nam
 	}
 	return false
 }
+
+// --- invariants ---
+
+func TestInteg_Feedback_UpsertRefusesARowWithNoAuthor(t *testing.T) {
+	// A row with no author is one nobody can claim or withdraw, and one that
+	// cannot be told apart from the pre-#606 rows the startup backfill exists
+	// to retire. It must not be writable.
+	ctx := context.Background()
+	repo := NewFeedbackRepository(testDB)
+
+	_, err := repo.Upsert(ctx, fbRating("disc-noauthor", "", "insight", "i-1", models.RatingLike, ""))
+	if err == nil {
+		t.Fatal("Upsert with no author returned nil, want an error")
+	}
+	n, cErr := testDB.Collection("feedback").CountDocuments(ctx, bson.M{"discovery_id": "disc-noauthor"})
+	if cErr != nil {
+		t.Fatalf("count: %v", cErr)
+	}
+	if n != 0 {
+		t.Errorf("rows = %d, want 0 — the refused write must not have landed", n)
+	}
+}
+
+func TestInteg_Feedback_IndexKeyEqualsAcceptsEveryDirectionSpelling(t *testing.T) {
+	// bson.D holds `any`, so a direction can arrive as int, int32, int64 or
+	// float64. Comparing it wrongly leaves a legacy UNIQUE index in place and
+	// makes the new key unreachable — the worst failure this change has.
+	ctx := context.Background()
+	col := testDB.Collection("feedback_direction_scratch")
+	t.Cleanup(func() { _ = col.Drop(ctx) })
+	_ = col.Drop(ctx)
+
+	if _, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: legacyFeedbackTargetKey}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	spellings := []bson.D{
+		{{Key: "discovery_id", Value: 1}, {Key: "target_type", Value: 1}, {Key: "target_id", Value: 1}},
+		{{Key: "discovery_id", Value: int32(1)}, {Key: "target_type", Value: int32(1)}, {Key: "target_id", Value: int32(1)}},
+		{{Key: "discovery_id", Value: int64(1)}, {Key: "target_type", Value: int64(1)}, {Key: "target_id", Value: int64(1)}},
+		{{Key: "discovery_id", Value: float64(1)}, {Key: "target_type", Value: float64(1)}, {Key: "target_id", Value: float64(1)}},
+	}
+	for i, key := range spellings {
+		if indexNameForKey(t, ctx, col, key) == "" {
+			t.Errorf("spelling %d did not match the index it describes", i)
+		}
+	}
+
+	// A different key, and a different ORDER of the same fields, must not match.
+	for _, key := range []bson.D{
+		{{Key: "discovery_id", Value: 1}, {Key: "target_type", Value: 1}},
+		{{Key: "target_type", Value: 1}, {Key: "discovery_id", Value: 1}, {Key: "target_id", Value: 1}},
+		{{Key: "discovery_id", Value: -1}, {Key: "target_type", Value: 1}, {Key: "target_id", Value: 1}},
+	} {
+		if n := indexNameForKey(t, ctx, col, key); n != "" {
+			t.Errorf("key %v matched index %q, want no match", key, n)
+		}
+	}
+}

@@ -646,12 +646,35 @@ func indexKeyEquals(stored bson.Raw, want bson.D) bool {
 		if !ok {
 			return false
 		}
-		wantDir, ok := want[i].Value.(int)
-		if !ok || got != int64(wantDir) {
+		wantDir, ok := indexDirection(want[i].Value)
+		if !ok || got != wantDir {
 			return false
 		}
 	}
 	return true
+}
+
+// indexDirection normalises an index key's direction to int64.
+//
+// bson.D holds `any`, so a key written `{Key: "x", Value: 1}` is an int while
+// the same direction written by another hand can be an int32, int64 or float64.
+// A type switch rather than a single assertion because the cost of getting
+// this wrong is the worst failure this change has: a direction that does not
+// compare equal means a legacy UNIQUE index is silently left in place, and the
+// new key becomes unreachable.
+func indexDirection(v any) (int64, bool) {
+	switch d := v.(type) {
+	case int:
+		return int64(d), true
+	case int32:
+		return int64(d), true
+	case int64:
+		return d, true
+	case float64:
+		return int64(d), true
+	default:
+		return 0, false
+	}
 }
 
 // Mongo error codes that mean "there was nothing to drop", which on a fresh

@@ -48,6 +48,14 @@ func ownerKey(discoveryID, userID, targetType, targetID string) bson.M {
 // principal and answers 401 when there isn't one. An empty author would write
 // a row no reader can own.
 func (r *FeedbackRepository) Upsert(ctx context.Context, fb *models.Feedback) (*models.TargetFeedback, error) {
+	if fb.UserID == "" {
+		// Refused rather than written: a row with no author is one nobody can
+		// claim, withdraw or be told apart from the pre-#606 rows the startup
+		// backfill exists to retire. The handler resolves the author from the
+		// authenticated principal and answers 401 when there isn't one, so
+		// reaching here means a caller skipped that.
+		return nil, fmt.Errorf("upsert feedback: no author")
+	}
 	filter := ownerKey(fb.DiscoveryID, fb.UserID, fb.TargetType, fb.TargetID)
 	update := bson.M{
 		"$set": bson.M{
