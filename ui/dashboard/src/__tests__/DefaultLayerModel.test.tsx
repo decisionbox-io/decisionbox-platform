@@ -321,3 +321,31 @@ describe('DefaultLayerModel — the connection test', () => {
     expect(screen.queryByRole('button', { name: 'Test default model' })).not.toBeInTheDocument();
   });
 });
+
+// A replacement credential typed without touching the connection leaves it
+// SAVED, so the fetched list still described what the old key could reach. A
+// key with narrower access showed models the project could no longer use, and
+// a broader one hid models it now could.
+describe('DefaultLayerModel — a checked credential beats a fetched list', () => {
+  it('shows what Check connection found for this connection', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
+      models: [{ id: 'what-the-old-key-reached', name: 'Old' } as never],
+    });
+    renderCard({
+      // The connection is unchanged — stored and edited are the same — so
+      // nothing marks it unsaved.
+      discoveredModels: { [connectionKeyFor(ENTRY)]: LIVE },
+    });
+    const picker = await screen.findByLabelText('Model');
+    await waitFor(() => expect(picker.getAttribute('data-models')).toBe('big-200k,small-8k'));
+  });
+
+  it('falls back to the fetched list when nothing has been checked', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
+      models: [{ id: 'from-the-server', name: 'Server' } as never],
+    });
+    renderCard();
+    const picker = await screen.findByLabelText('Model');
+    await waitFor(() => expect(picker.getAttribute('data-models')).toBe('from-the-server'));
+  });
+});

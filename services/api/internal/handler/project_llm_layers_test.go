@@ -3266,3 +3266,46 @@ func TestUpdate_ALegacyFieldInAnotherCaseStillCountsAsSent(t *testing.T) {
 		t.Errorf("stored default model = %q, want the write the response reported", got)
 	}
 }
+
+// --- review round 6 ---------------------------------------------------
+
+// The default row's toggles come from what the layer RESOLVES to, which
+// merges the entry's config over the project-level fields. SeedFromLegacy
+// reads only the latter, so a stored default entry carrying prompt_cache=false
+// was pre-filled as true and saving the untouched form turned caching on.
+func TestGetProjectLLMConfig_KeepsAStoredEntryToggleInTheSeededDefaultRow(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{gollm.PromptCacheKey: "false"}},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if got := cfg.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; got != "false" {
+		t.Errorf("pre-filled prompt_cache = %q, want the stored entry's false — saving the untouched form must change nothing", got)
+	}
+}
+
+// Only one spelling can be honoured, and with no canonical one among them the
+// winner is whichever Go's map iteration reached first — so the same request
+// could save or conflict from one call to the next.
+func TestUpdate_RefusesTwoSpellingsOfThePrecondition(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	w := putProject(t, h, p.ID, `{
+	  "If_LLM_Config_Revision": 0,
+	  "IF_LLM_CONFIG_REVISION": 99,
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "sonnet"}}
+	}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+	}
+}

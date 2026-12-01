@@ -724,6 +724,16 @@ func seedProjectLLMConfig(project *models.Project, resp *projectLLMConfigRespons
 	}
 	if len(resp.LayerModels) == 0 && len(rows) > 0 {
 		if kept := seedableRows(project, resp.Providers, rows); len(kept) > 0 {
+			// The default row's two toggles come from what the layer
+			// RESOLVES to, which merges the entry's config over the
+			// project-level fields. SeedFromLegacy reads only the latter, so
+			// a stored default entry carrying prompt_cache=false was
+			// pre-filled as true and saving the untouched form turned
+			// caching back on.
+			if row, ok := kept[llmlayer.DefaultLayer]; ok {
+				row.Config = resolvedRowConfig(project, llmlayer.DefaultLayer, row)
+				kept[llmlayer.DefaultLayer] = row
+			}
 			resp.LayerModels = kept
 			resp.SeededLayerModels = true
 		}
@@ -1318,6 +1328,26 @@ func canonicaliseSentFields(sent map[string]json.RawMessage) map[string]json.Raw
 		out[lower] = v
 	}
 	return out
+}
+
+// ambiguousLLMConfigRevisionPin reports a body that spells the precondition
+// more than one way.
+//
+// Only one can be honoured, and with no canonical spelling among them the
+// winner is whichever Go's map iteration reached first — so the same request
+// could save or conflict from one call to the next. A client asking for a
+// conditional write deserves a refusal it can read rather than a coin toss.
+func ambiguousLLMConfigRevisionPin(raw map[string]json.RawMessage) string {
+	seen := 0
+	for k := range raw {
+		if strings.ToLower(k) == "if_llm_config_revision" {
+			seen++
+		}
+	}
+	if seen > 1 {
+		return "if_llm_config_revision: sent more than once — use exactly that spelling, once"
+	}
+	return ""
 }
 
 // llmConfigFingerprint renders the two halves of a project's per-layer

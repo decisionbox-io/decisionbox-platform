@@ -186,11 +186,19 @@ func backfillLLMLayers(ctx context.Context, col *mongo.Collection, projectID str
 		// fields risks a re-probe or a mismatch for no benefit. The other
 		// fields need no migration regardless: managedai has written them on
 		// every project write since long before per-layer models.
-		if _, uerr := col.UpdateOne(ctx, bson.M{"_id": p.ID}, bson.M{"$set": bson.M{
-			"llm_providers":      preset.LLMProviders,
-			"layer_models":       preset.LayerModels,
-			"llm_config_version": preset.LLMConfigVersion,
-		}}); uerr != nil {
+		if _, uerr := col.UpdateOne(ctx, bson.M{"_id": p.ID}, bson.M{
+			"$set": bson.M{
+				"llm_providers":      preset.LLMProviders,
+				"layer_models":       preset.LayerModels,
+				"llm_config_version": preset.LLMConfigVersion,
+			},
+			// This write CHANGES the configuration, so it has to move the
+			// conditional-write revision with it. Without that, a client that
+			// read the configuration before the backfill could still pass a
+			// precondition afterwards and write over the migration with a
+			// pin the server had every reason to accept.
+			"$inc": bson.M{"llm_config_revision": 1},
+		}); uerr != nil {
 			return counts, fmt.Errorf("stamp project %s: %w", p.ID.Hex(), uerr)
 		}
 	}

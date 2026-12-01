@@ -478,28 +478,50 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         // without the pin a stale tab replaces an override it never saw.
         if_llm_config_revision: configRevision,
       });
-      // Recorded HERE, before the credentials, because the configuration has
-      // already landed and the server's revision has already moved. Leaving
-      // it until after the secret writes meant a failed credential write —
-      // which is the one failure this screen exists to recover from — left
-      // the form holding a revision the server had passed, so pressing Save
-      // again got a 409 telling the user to reload, and the reload threw the
-      // credential away.
-      setConfigRevision(nextRevision(saved, configRevision));
-      setHasStoredDefaultModel(Boolean(layerModels[DEFAULT_LAYER]));
-      setSavedLayerModels(layerModels);
-      // The combined save is what strips the entries, so after it no entry
-      // carries a model-scoped setting.
-      setEntrySettingsStored(false);
-      await Promise.all(
-        pendingCredentialWrites(entryForms).map(({ key, value }) => api.setSecret(projectId, key, value)),
-      );
-      setEntryForms((prev) => prev.map((f) => ({ ...f, apiKey: '', isNew: false })));
+      // EVERYTHING about the configuration is recorded here, the moment the
+      // PUT succeeds and before the credentials go out.
+      //
+      // The credential is a separate write and it can fail — which is the
+      // one failure this screen exists to recover from. Recording half of
+      // this afterwards left the two tabs disagreeing about the same
+      // project: the per-layer tab saw a stored default pair while the
+      // Providers tab still called the configuration an unsaved seed, and
+      // the form held a revision the server had already passed, so pressing
+      // Save again got a 409 telling the user to reload — and the reload
+      // threw away the credential that had not been written yet.
+      //
+      // The entry FORMS are not touched here: their typed key and their
+      // isNew flag describe the credential, which is still pending.
       setSavedIds(entries.map((e) => e.id));
       setSavedEntries(entries);
+      setSavedLayerModels(layerModels);
       setSavedGeneration((n) => n + 1);
       setSeeded(false);
       setConfigured(true);
+      setConfigRevision(nextRevision(saved, configRevision));
+      setHasStoredDefaultModel(Boolean(layerModels[DEFAULT_LAYER]));
+      // The combined save is what strips the entries, so after it no entry
+      // carries a model-scoped setting.
+      setEntrySettingsStored(false);
+      onSaved?.(saved);
+
+      try {
+        await Promise.all(
+          pendingCredentialWrites(entryForms).map(({ key, value }) => api.setSecret(projectId, key, value)),
+        );
+      } catch (e: unknown) {
+        // The configuration IS saved; only the credential is not. Saying
+        // which is the difference between "press Save again" and "everything
+        // you typed is gone" — and the typed key is kept, so the retry is a
+        // retry rather than a re-type.
+        notifications.show({
+          title: 'Configuration saved, credential not',
+          message: `${(e as Error).message} — the connection and models are stored. Press Save again to store the credential.`,
+          color: 'orange',
+        });
+        return false;
+      }
+      setEntryForms((prev) => prev.map((f) => ({ ...f, apiKey: '', isNew: false })));
       // Best-effort, and deliberately NOT part of whether the save
       // succeeded: listing secrets needs admin, while editing the
       // configuration does not. A member's valid save would otherwise be
@@ -511,7 +533,6 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         /* the "credentials saved" badge stays as it was */
       }
       notifications.show({ title: 'Saved', message: 'LLM configuration updated', color: 'green' });
-      onSaved?.(saved);
       return true;
     } catch (e: unknown) {
       notifications.show({ title: 'Error', message: (e as Error).message, color: 'red' });

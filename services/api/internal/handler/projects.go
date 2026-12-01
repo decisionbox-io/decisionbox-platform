@@ -537,9 +537,13 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// whether the write may touch the configuration at all, so the response
 	// reported a save that never landed. Only presence is ever read from this
 	// map, so collapsing two spellings onto one key loses nothing.
-	var sentFields map[string]json.RawMessage
-	_ = json.Unmarshal(bodyBytes, &sentFields)
-	sentFields = canonicaliseSentFields(sentFields)
+	var rawSentFields map[string]json.RawMessage
+	_ = json.Unmarshal(bodyBytes, &rawSentFields)
+	if msg := ambiguousLLMConfigRevisionPin(rawSentFields); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	sentFields := canonicaliseSentFields(rawSentFields)
 	_, warehousesSent := sentFields["warehouses"]
 
 	// The configuration as STORED, before any merge below touches it. Both

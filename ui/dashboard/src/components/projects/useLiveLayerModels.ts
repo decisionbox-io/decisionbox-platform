@@ -230,6 +230,18 @@ export function useLiveLayerModels({
    */
   const modelsFor = (entryId: string, layer = DEFAULT_LAYER) => {
     if (connectionUnsaved(entryId)) return discoveredModels?.[editedConnectionKey(entryId)] ?? null;
+    // A list the check discovered for THIS connection wins over one fetched
+    // for it earlier, because the check is the newer answer — and for a
+    // replacement credential it is the only correct one. Typing a new key
+    // without touching the connection leaves it saved, so the fetched list
+    // still described what the OLD key could reach; a key with narrower
+    // access showed models the project could no longer use, and a broader
+    // one hid models it now could.
+    //
+    // Keyed by the connection either way, so a list discovered before an
+    // edit is not offered after it.
+    const discovered = discoveredModels?.[editedConnectionKey(entryId)];
+    if (discovered) return discovered;
     return liveByEntry[cacheKeyFor(entryId, layer)] ?? null;
   };
 

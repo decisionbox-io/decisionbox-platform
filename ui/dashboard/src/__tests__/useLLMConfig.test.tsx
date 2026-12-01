@@ -762,3 +762,55 @@ describe('useLLMConfig.saveModels — the DEFAULT ROW is the other tab\'s too', 
     expect(hook.result.current.modelsTabBlocked).toBe(false);
   });
 });
+
+// --- review round 6 ---------------------------------------------------
+
+describe('useLLMConfig.save — a failed credential write leaves one story', () => {
+  // Recording half of the saved state after the secret writes left the two
+  // tabs disagreeing about the same project, and the form holding a revision
+  // the server had already passed.
+  it('records the whole configuration as stored, and says what failed', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 9 });
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const hook = await loadedWith({
+      seeded: true,
+      configured: false,
+      revision: 0,
+      providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+      seeded_providers: true,
+      seeded_layer_models: true,
+    });
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-key' })),
+      );
+    });
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+
+    // The save reports failure, because the credential is not stored...
+    expect(ok).toBe(false);
+    // ...but the configuration IS, and every part of the hook agrees.
+    expect(hook.result.current.configured).toBe(true);
+    expect(hook.result.current.seeded).toBe(false);
+    expect(hook.result.current.savedIds).toContain('default');
+    expect(hook.result.current.hasStoredDefaultModel).toBe(true);
+    expect(hook.result.current.configRevision).toBe(9);
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
+    // And the typed key is kept, so pressing Save again is a retry.
+    expect(hook.result.current.entryForms[0].apiKey).toBe('the-key');
+  });
+
+  it('clears the typed key only once the credential is stored', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-key' })),
+      );
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.entryForms[0].apiKey).toBe('');
+  });
+});
