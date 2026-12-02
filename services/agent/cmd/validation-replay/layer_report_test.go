@@ -39,7 +39,7 @@ func TestReplayLayerReportNamesTheHalfThatRan(t *testing.T) {
 	if got.ProviderID != "bedrock-reasoning" || got.Provider != "bedrock" || got.Model != "us.anthropic.claude-opus-5-5" {
 		t.Errorf("entry/provider/model = %q/%q/%q, want the refuter layer's own", got.ProviderID, got.Provider, got.Model)
 	}
-	if !got.Ran || !got.ClientReasoningOptIn {
+	if !got.Ran || got.ClientReasoningOptIn == nil || !*got.ClientReasoningOptIn {
 		t.Errorf("ran=%v client_reasoning_opt_in=%v, want both true", got.Ran, got.ClientReasoningOptIn)
 	}
 	if got.OutputCapSource != capSourceCatalog {
@@ -94,7 +94,7 @@ func TestReplayLayerReportIdentifiesAnEndpoint(t *testing.T) {
 func TestReplayLayerReportReportsTheEffectiveOptIn(t *testing.T) {
 	cfg := resolvedConfig(t, 0)
 	got := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Model: "an-alias"}, cfg.Verifier, true, true, capSourceNone)
-	if !got.ClientReasoningOptIn {
+	if got.ClientReasoningOptIn == nil || !*got.ClientReasoningOptIn {
 		t.Error("a layer whose client was set to reason must say so")
 	}
 	if got.ConfiguredOutputBoundBy != "operator" {
@@ -119,6 +119,32 @@ func TestReplayLayerReportMarksAHalfThatDidNotRun(t *testing.T) {
 	}
 	if got.MaxOutputTokens == 0 {
 		t.Error("the resolved budget is still reported for a half that did not run")
+	}
+	// There was no client to ask, so the report must not claim a request was
+	// made — in either direction. The field is absent, not false.
+	if got.ClientReasoningOptIn != nil {
+		t.Errorf("client_reasoning_opt_in = %v for a half with no client; want absent", *got.ClientReasoningOptIn)
+	}
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(b), "client_reasoning_opt_in") {
+		t.Errorf("the key is on the wire for a half that never ran: %s", b)
+	}
+}
+
+// A layer override below the model's cap is what binds, so it is what the
+// report must name — not the catalogue of a model that would have allowed
+// more.
+func TestReplayLayerReportAttributesALayerOverride(t *testing.T) {
+	cfg := resolvedConfig(t, 2048)
+	got := replayLayerReport(llmlayer.LayerSpec{Provider: "bedrock", Model: "m"}, cfg.Refuter, true, false, capSourceLayerOverride)
+	if got.OutputCapSource != capSourceLayerOverride {
+		t.Errorf("output_cap_source = %q, want %q", got.OutputCapSource, capSourceLayerOverride)
+	}
+	if got.ConfiguredOutputBoundBy != "model" {
+		t.Errorf("configured_output_bound_by = %q; the clamped cap is still what bounded the ceiling", got.ConfiguredOutputBoundBy)
 	}
 }
 
@@ -151,13 +177,13 @@ func TestMVPReportFilesEachLayerUnderItsOwnKey(t *testing.T) {
 		DiscoveryID: "d",
 		VerifierLayer: LayerReport{
 			ProviderID: "entry-v", Provider: "bedrock", Model: "verifier-model",
-			Ran: true, ClientReasoningOptIn: true, OutputCapSource: capSourceCatalog,
+			Ran: true, ClientReasoningOptIn: boolPtr(true), OutputCapSource: capSourceCatalog,
 			TokenCap: 30000, MaxOutputTokens: 7500, MinOutputTokens: 4000,
 			MaxRounds: 8, ConfiguredOutputBoundBy: "envelope",
 		},
 		RefuterLayer: LayerReport{
 			ProviderID: "entry-r", Provider: "vertex-ai", EndpointID: "ep-9",
-			Ran: false, ClientReasoningOptIn: false, OutputCapSource: capSourceNone,
+			Ran: false, OutputCapSource: capSourceNone,
 			TokenCap: 20000, MaxOutputTokens: 3000, MinOutputTokens: 3000,
 			MaxRounds: 6, ConfiguredOutputBoundBy: "operator",
 		},
@@ -218,6 +244,10 @@ func TestMVPReportFilesEachLayerUnderItsOwnKey(t *testing.T) {
 			t.Errorf("%s.output_cap_source = %v, want %q", key, got["output_cap_source"], want.capSrc)
 		}
 	}
+	// A half that never ran carries no opt-in key at all.
+	if _, present := wire["refuter_layer"]["client_reasoning_opt_in"]; present {
+		t.Error("refuter_layer carries client_reasoning_opt_in for a half that never ran")
+	}
 	// The old field names must be gone from the wire, not merely renamed in Go:
 	// a reader following the previous shape would silently see nothing.
 	for _, gone := range []string{"reasoning", "budget_resolved", "output_bound_by"} {
@@ -241,3 +271,6 @@ func TestValidReplayMode(t *testing.T) {
 		}
 	}
 }
+
+// boolPtr is the fixture helper for the optional opt-in field.
+func boolPtr(b bool) *bool { return &b }

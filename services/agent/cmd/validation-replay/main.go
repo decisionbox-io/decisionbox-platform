@@ -428,7 +428,25 @@ func replayModelCaps(ctx context.Context, p *countingProvider, spec llmlayer.Lay
 		base = live
 		source = capSourceLive
 	}
-	return gollm.ClampMaxTokens(base, gollm.MaxOutputOverride(gollm.ProviderConfig(spec.Config))), liveReasoning, source
+	// The layer's own max_output_tokens override clamps whatever the lookup
+	// found, and when it is the smaller number IT is what binds — so it is
+	// what the report must name. Attributing a 2,048-token ceiling to the
+	// catalogue of a model that allows 64,000 sends an operator to the model
+	// picker when the one thing that would move it is the override they set.
+	out := gollm.ClampMaxTokens(base, gollm.MaxOutputOverride(gollm.ProviderConfig(spec.Config)))
+	if out < base {
+		source = capSourceLayerOverride
+	}
+	return out, liveReasoning, source
+}
+
+// optInFor returns the reasoning opt-in only when a client existed to carry
+// it, so a layer that never ran reports no request rather than a false one.
+func optInFor(ran, optIn bool) *bool {
+	if !ran {
+		return nil
+	}
+	return &optIn
 }
 
 // catalogedModel reports whether the registry has an entry for this exact
@@ -452,6 +470,7 @@ const (
 	capSourceLive           = "live_metadata"
 	capSourceCatalog        = "catalog"
 	capSourceGenericDefault = "generic_default"
+	capSourceLayerOverride  = "layer_max_output_tokens"
 	capSourceNone           = "not_resolved"
 )
 
@@ -873,6 +892,11 @@ type LayerReport struct {
 	// reasoning effort — the layer's setting, widened by live detection
 	// exactly as production widens it.
 	//
+	// Omitted entirely for a half with no client: there was nothing to ask,
+	// and `true` beside `ran: false` would report a request that was never
+	// made. A pointer rather than a bool, so absent and false stay distinct
+	// on the wire.
+	//
 	// It is deliberately not called `reasoning`, because false does NOT mean
 	// the request did no reasoning. On the Anthropic wire an empty effort is
 	// resolved to the deployment default by anthropicwire.OutputConfig, so a
@@ -880,7 +904,7 @@ type LayerReport struct {
 	// thinking inside output_tokens. A field named `reasoning: false` beside a
 	// verdict truncated by reasoning tokens would send a reader looking in
 	// precisely the wrong place.
-	ClientReasoningOptIn bool `json:"client_reasoning_opt_in"`
+	ClientReasoningOptIn *bool `json:"client_reasoning_opt_in,omitempty"`
 	// TokenCap is the half's whole envelope; MaxOutputTokens the per-round
 	// output ceiling resolved from the model and bounded by that envelope;
 	// MinOutputTokens what each round reserves out of it for the forced
@@ -921,7 +945,7 @@ func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, o
 		Model:                   spec.Model,
 		EndpointID:              strings.TrimSpace(spec.Config[llmlayer.EndpointIDConfigKey]),
 		Ran:                     ran,
-		ClientReasoningOptIn:    optIn,
+		ClientReasoningOptIn:    optInFor(ran, optIn),
 		TokenCap:                mode.TokenCap,
 		MaxOutputTokens:         mode.MaxOutputTokens,
 		MinOutputTokens:         mode.MinOutputTokens,

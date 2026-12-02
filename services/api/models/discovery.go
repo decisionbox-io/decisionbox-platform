@@ -318,16 +318,6 @@ type ValidationLogEntry struct {
 	// ValidationResult so the dashboard can attribute each validation-log row.
 	WarehouseID string `bson:"warehouse_id,omitempty" json:"warehouse_id,omitempty"`
 
-	// RunID is the discovery run that produced this row, and EMPTY for a row
-	// written by on-demand (manual or scheduled) revalidation of one document.
-	//
-	// The agent has always written it; it was simply not decoded here. It is
-	// the only thing that separates a run's own verdicts from later ones on
-	// the same discovery, which matters to anything reasoning about what a
-	// phase actually saw: Phase 5's input was this run's insight verdicts, so
-	// a diagnostic that pools a successful manual rerun with them reports the
-	// run's refuter as healthier than it was.
-	RunID string `bson:"run_id,omitempty" json:"run_id,omitempty"`
 
 	// --- new-shape fields ---
 

@@ -189,6 +189,27 @@ func TestCombineNilRefuterDisabled(t *testing.T) {
 // silently either.
 func TestCombineMatrixCount(t *testing.T) {
 	known := KnownStatuses()
+	// Duplicates first. Both slices come from KnownStatuses(), so a length
+	// comparison and a membership check both pass if a status is REPLACED by
+	// a second copy of another — the matrix then repeats cells while IsKnown
+	// quietly stops accepting a defined status, which is the same silent
+	// shrink this guard exists to prevent.
+	seen := make(map[Status]bool, len(known))
+	for _, s := range known {
+		if seen[s] {
+			t.Fatalf("KnownStatuses contains %q twice; a duplicate hides a status it replaced", s)
+		}
+		seen[s] = true
+	}
+	for _, s := range []Status{
+		StatusConfirmed, StatusSupported, StatusRejected, StatusPartial,
+		StatusUnverifiable, StatusValidationDisabled, StatusSkippedBudgetCap,
+		StatusSkippedDuplicate,
+	} {
+		if !seen[s] {
+			t.Fatalf("%q is a defined Status that IsKnown no longer accepts", s)
+		}
+	}
 	if len(allStatuses) != len(known) {
 		t.Fatalf("the matrix walks %d statuses but IsKnown accepts %d; every status the finaliser can preserve reaches Combine()",
 			len(allStatuses), len(known))
