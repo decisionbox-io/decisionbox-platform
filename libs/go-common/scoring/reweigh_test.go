@@ -53,19 +53,19 @@ func reweighCorpus() []reweighCase {
 }
 
 // alternativeConfigs are the configurations a document is re-weighed under:
-// every way the layers can disagree with what it was scored with.
+// every way the two layers can disagree with what it was scored with.
 func alternativeConfigs() map[string]Config {
-	build := func(deployment, project map[string]float64) Config {
+	build := func(project map[string]float64) Config {
 		cfg := DefaultConfig()
-		cfg.Severity = ResolveSeverity(cfg.Severity, v3Taxonomy(), deployment, project)
+		cfg.Severity = ResolveSeverity(cfg.Severity, v3Taxonomy(), project)
 		return cfg
 	}
 	return map[string]Config{
 		"the shipped calibration, unweighted": DefaultConfig(),
-		"the pack alone":                      build(nil, nil),
-		"a deployment raising compliance":     build(map[string]float64{"compliance": 3, "data_quality": 0.5}, nil),
-		"a deployment lowering everything":    build(map[string]float64{"compliance": 0.2, "revenue_leak": 0.2, "engagement": 0.2, "data_quality": 0.2}, nil),
-		"a project overruling the deployment": build(map[string]float64{"compliance": 3}, map[string]float64{"compliance": 0.5, "fraud": 2}),
+		"the pack alone":                      build(nil),
+		"a project raising compliance":        build(map[string]float64{"compliance": 3, "data_quality": 0.5}),
+		"a project lowering everything":       build(map[string]float64{"compliance": 0.2, "revenue_leak": 0.2, "engagement": 0.2, "data_quality": 0.2}),
+		"a project overruling the pack":       build(map[string]float64{"compliance": 0.5, "fraud": 2}),
 	}
 }
 
@@ -112,7 +112,7 @@ func TestReweighOnlyMovesTheWeightedHalf(t *testing.T) {
 	stored := scoreArea(cfg, 1.2, []string{"compliance"}, nil)
 
 	heavy := DefaultConfig()
-	heavy.Severity = ResolveSeverity(heavy.Severity, nil, map[string]float64{"compliance": 3}, nil)
+	heavy.Severity = ResolveSeverity(heavy.Severity, nil, map[string]float64{"compliance": 3})
 	got, ok := Reweigh(stored, gomodels.RunAreaRisk{RiskCategories: []string{"compliance"}}, heavy)
 	if !ok {
 		t.Fatal("not re-weighable")
@@ -172,7 +172,7 @@ func TestReweighDoesNotWriteIntoThePrior(t *testing.T) {
 	before := fmt.Sprintf("%+v %+v %+v %v", stored, *stored.SeverityDriver, *stored.WeightSource, stored.RiskFlags)
 
 	heavy := DefaultConfig()
-	heavy.Severity = ResolveSeverity(heavy.Severity, nil, map[string]float64{"security": 2}, nil)
+	heavy.Severity = ResolveSeverity(heavy.Severity, nil, map[string]float64{"security": 2})
 	if _, ok := Reweigh(stored, gomodels.RunAreaRisk{RiskCategories: []string{"security"}}, heavy); !ok {
 		t.Fatal("not re-weighable")
 	}

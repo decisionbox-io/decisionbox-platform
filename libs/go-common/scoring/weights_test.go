@@ -29,7 +29,7 @@ func weightedConfig(projectWeights map[string]float64) Config {
 		{ID: "compliance", Label: "Compliance", Weight: 3.0},
 		{ID: "revenue_leak", Label: "Revenue leakage", Weight: 2.0},
 		{ID: "engagement", Label: "Engagement", Weight: 1.0},
-	}, nil, projectWeights)
+	}, projectWeights)
 	return cfg
 }
 
@@ -191,7 +191,7 @@ func TestAProjectWeightWinsOverThePacksDeclaredOne(t *testing.T) {
 // declare a taxonomy at all.
 func TestAProjectMayWeightACategoryNoPackDeclares(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.Severity = ResolveSeverity(cfg.Severity, nil, nil, map[string]float64{"compliance": 3.0})
+	cfg.Severity = ResolveSeverity(cfg.Severity, nil, map[string]float64{"compliance": 3.0})
 
 	got := scoreArea(cfg, 1.2, []string{"compliance"}, nil)
 	if got.AreaWeight != 3.0 {
@@ -318,7 +318,7 @@ func TestAnIllegalWeightIsTreatedAsUnstated(t *testing.T) {
 			cfg := DefaultConfig()
 			cfg.Severity = ResolveSeverity(cfg.Severity, []gomodels.RiskCategory{
 				{ID: "compliance", Label: "Compliance", Weight: w},
-			}, nil, nil)
+			}, nil)
 			got := scoreArea(cfg, 24.66, []string{"compliance"}, nil)
 			if got.AreaWeight != 1.0 || got.WeightSource.Kind != gomodels.WeightSourceDefault {
 				t.Errorf("category weight %v: weight %v from %q, want 1.0 from the default",
@@ -349,7 +349,7 @@ func TestResolveSeverityLeavesNothingBehindWhenThereIsNothingToResolve(t *testin
 		{name: "a project weight with no id", project: map[string]float64{"": 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ResolveSeverity(base, tc.taxonomy, nil, tc.project)
+			got := ResolveSeverity(base, tc.taxonomy, tc.project)
 			if got.CategoryWeights != nil {
 				t.Errorf("CategoryWeights = %v, want nil", got.CategoryWeights)
 			}
@@ -366,7 +366,7 @@ func TestResolveSeverityDoesNotWriteIntoItsInput(t *testing.T) {
 
 	got := ResolveSeverity(base, []gomodels.RiskCategory{
 		{ID: "compliance", Label: "Compliance", Weight: 3.0},
-	}, nil, nil)
+	}, nil)
 
 	if len(base.CategoryWeights) != 1 || base.CategoryWeights["existing"] != 2.0 {
 		t.Errorf("the input's map was modified: %v", base.CategoryWeights)
@@ -431,7 +431,7 @@ func TestRiskFlagsAreAreaDerivedDeterministicAndMultiTag(t *testing.T) {
 // still land.
 func TestTheGlobalSetIsAvailableToAPackWithNoTaxonomy(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.Severity = ResolveSeverity(cfg.Severity, nil, nil, nil)
+	cfg.Severity = ResolveSeverity(cfg.Severity, nil, nil)
 	if cfg.Severity.CategoryWeights != nil {
 		t.Fatalf("CategoryWeights = %v, want nil for a pack with no taxonomy", cfg.Severity.CategoryWeights)
 	}
@@ -542,7 +542,7 @@ func TestRescoreConfidenceStillFreezesTheSeverityAxis(t *testing.T) {
 	// Today's configuration weights compliance at 1.0 instead, and the area
 	// now maps to nothing.
 	cfg := DefaultConfig()
-	cfg.Severity = ResolveSeverity(cfg.Severity, nil, nil, map[string]float64{"compliance": 1.0})
+	cfg.Severity = ResolveSeverity(cfg.Severity, nil, map[string]float64{"compliance": 1.0})
 	got := RescoreConfidence(prior, Input{Verdict: valmodels.StatusConfirmed, Config: cfg})
 
 	if got.AreaWeight != 3.0 {
@@ -566,9 +566,9 @@ func TestRescoreConfidenceStillFreezesTheSeverityAxis(t *testing.T) {
 	}
 }
 
-// TestResolveSeverityAppliesTheLayersMostSpecificLast -- the deployment-wide
-// layer sits between the pack and the project, per category id, and an
-// illegal weight at any layer leaves the layer below it standing.
+// TestResolveSeverityAppliesTheLayersMostSpecificLast -- the project's own
+// weights sit over the pack's taxonomy, per category id, and an illegal weight
+// at either layer leaves the layer below it standing.
 func TestResolveSeverityAppliesTheLayersMostSpecificLast(t *testing.T) {
 	taxonomy := []gomodels.RiskCategory{
 		{ID: "compliance", Label: "Compliance", Weight: 1.0},
@@ -577,33 +577,24 @@ func TestResolveSeverityAppliesTheLayersMostSpecificLast(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		deployment map[string]float64
-		project    map[string]float64
-		id         string
-		want       float64
-		absent     bool
+		name    string
+		project map[string]float64
+		id      string
+		want    float64
+		absent  bool
 	}{
 		{name: "the pack alone", id: "compliance", want: 1.0},
-		{name: "the deployment over the pack", deployment: map[string]float64{"compliance": 3}, id: "compliance", want: 3},
-		{name: "the project over the deployment",
-			deployment: map[string]float64{"compliance": 3}, project: map[string]float64{"compliance": 0.5},
-			id: "compliance", want: 0.5},
-		{name: "the project over the pack with no deployment layer", project: map[string]float64{"compliance": 2}, id: "compliance", want: 2},
-		{name: "a deployment weight for one id leaves another to the pack",
-			deployment: map[string]float64{"compliance": 3}, id: "revenue_leak", want: 2.0},
-		{name: "a project weight for one id leaves another to the deployment",
-			deployment: map[string]float64{"compliance": 3, "engagement": 2.5}, project: map[string]float64{"compliance": 1},
-			id: "engagement", want: 2.5},
-		{name: "a global id only the deployment weights", deployment: map[string]float64{"data_quality": 2}, id: "data_quality", want: 2},
-		{name: "an illegal deployment weight leaves the pack's", deployment: map[string]float64{"compliance": 0}, id: "compliance", want: 1.0},
-		{name: "an illegal project weight leaves the deployment's",
-			deployment: map[string]float64{"compliance": 3}, project: map[string]float64{"compliance": 4},
-			id: "compliance", want: 3},
+		{name: "the project over the pack", project: map[string]float64{"compliance": 0.5}, id: "compliance", want: 0.5},
+		{name: "a project weight for one id leaves another to the pack",
+			project: map[string]float64{"compliance": 3}, id: "revenue_leak", want: 2.0},
+		{name: "a global id only the project weights", project: map[string]float64{"data_quality": 2}, id: "data_quality", want: 2},
+		{name: "an illegal project weight leaves the pack's", project: map[string]float64{"compliance": 4}, id: "compliance", want: 1.0},
+		{name: "an illegal pack weight with no project weight leaves the id unweighted",
+			project: nil, id: "no_such_category", absent: true},
 		{name: "an id nobody weights", id: "security", absent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ResolveSeverity(DefaultConfig().Severity, taxonomy, tc.deployment, tc.project).CategoryWeights
+			got := ResolveSeverity(DefaultConfig().Severity, taxonomy, tc.project).CategoryWeights
 			w, ok := got[tc.id]
 			if tc.absent {
 				if ok {
@@ -618,29 +609,32 @@ func TestResolveSeverityAppliesTheLayersMostSpecificLast(t *testing.T) {
 	}
 }
 
-// TestADeploymentWeightMovesABand -- the layer is not inert: a deployment
-// that weights compliance at 3 turns a low-share compliance finding high,
-// and a project that weights it back to 1 turns it low again.
-func TestADeploymentWeightMovesABand(t *testing.T) {
+// TestAProjectWeightMovesABand -- the layer is not inert: a project that
+// weights compliance at 3 turns a low-share compliance finding high, and
+// clearing the weight turns it low again.
+func TestAProjectWeightMovesABand(t *testing.T) {
 	taxonomy := []gomodels.RiskCategory{{ID: "compliance", Label: "Compliance", Weight: 1.0}}
 
-	score := func(deployment, project map[string]float64) gomodels.Scoring {
+	score := func(project map[string]float64) gomodels.Scoring {
 		cfg := DefaultConfig()
-		cfg.Severity = ResolveSeverity(cfg.Severity, taxonomy, deployment, project)
+		cfg.Severity = ResolveSeverity(cfg.Severity, taxonomy, project)
 		return scoreArea(cfg, 1.2, []string{"compliance"}, nil)
 	}
 
-	if got := score(nil, nil); got.SeverityBand != gomodels.SeverityBandLow {
+	if got := score(nil); got.SeverityBand != gomodels.SeverityBandLow {
 		t.Fatalf("pack alone: band %q, want low", got.SeverityBand)
 	}
-	weighted := score(map[string]float64{"compliance": 3}, nil)
+	weighted := score(map[string]float64{"compliance": 3})
 	if weighted.SeverityBand != gomodels.SeverityBandHigh || weighted.SeverityScore != 0.75 {
-		t.Errorf("deployment ×3: %s at %v, want high at 0.75", weighted.SeverityBand, weighted.SeverityScore)
+		t.Errorf("project ×3: %s at %v, want high at 0.75", weighted.SeverityBand, weighted.SeverityScore)
 	}
 	if weighted.PriorityTier != gomodels.PriorityTierCritical {
-		t.Errorf("deployment ×3: tier %q, want critical", weighted.PriorityTier)
+		t.Errorf("project ×3: tier %q, want critical", weighted.PriorityTier)
 	}
-	if got := score(map[string]float64{"compliance": 3}, map[string]float64{"compliance": 1}); got.SeverityBand != gomodels.SeverityBandLow {
-		t.Errorf("project ×1 over deployment ×3: band %q, want low", got.SeverityBand)
+	// Clearing the weight returns the finding to the pack's own 1.0, which is
+	// the edit the settings page calls "clear" and the only way back now that
+	// no layer sits between the pack and the project.
+	if got := score(map[string]float64{}); got.SeverityBand != gomodels.SeverityBandLow {
+		t.Errorf("weight cleared: band %q, want low", got.SeverityBand)
 	}
 }

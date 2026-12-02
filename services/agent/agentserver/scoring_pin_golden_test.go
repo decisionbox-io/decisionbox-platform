@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	gomodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
@@ -54,7 +53,7 @@ func renderPinGolden(t *testing.T) string {
 	t.Helper()
 	var b strings.Builder
 	for _, c := range pinGoldenProjects() {
-		raw, err := json.MarshalIndent(pinGoldenResolve(c.project), "", "  ")
+		raw, err := json.MarshalIndent(resolveRunScoringConfig(c.project), "", "  ")
 		if err != nil {
 			t.Fatalf("%s: marshal: %v", c.name, err)
 		}
@@ -82,9 +81,4 @@ func TestTheRunPinIsUnchangedForAV3Configuration(t *testing.T) {
 	}
 	t.Errorf("the pinned scoring configuration changed for a v3 project.\n"+
 		"Compare %s with %s. If the change is deliberate, re-capture the golden and say so on the PR.", golden, actual)
-}
-
-// pinGoldenResolve is the resolution a v3 run made: the project alone.
-func pinGoldenResolve(p *models.Project) gomodels.RunScoringConfig {
-	return resolveRunScoringConfig(p, nil)
 }

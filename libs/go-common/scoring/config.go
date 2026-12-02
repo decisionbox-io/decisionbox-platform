@@ -150,18 +150,20 @@ type SeverityConfig struct {
 // ResolveSeverity folds the category weights a run is configured with into the
 // map the engine reads, and returns the calibration with it attached.
 //
-// Three layers, applied per category id from the least specific to the most,
-// so that for each id the most specific statement wins:
+// Two layers, applied per category id from the less specific to the more, so
+// that for each id the more specific statement wins:
 //
 //  1. the pack's declared risk taxonomy;
-//  2. deployment-wide weights, when a scoring-configuration provider is
-//     registered and supplies any (agentplugin.ResolveScoringConfig);
-//  3. the project's own category weights.
+//  2. the project's own category weights.
 //
-// The project wins over the deployment because it is the narrower statement:
-// "compliance matters three times as much" said of a whole deployment is a
-// default, and a project that says otherwise about itself is the exception
-// that default exists to allow.
+// The project wins over the pack because it is the narrower statement: a pack
+// ships one opinion for its whole domain, and a project that says otherwise
+// about itself is the exception that opinion exists to allow.
+//
+// Two layers rather than three: a deployment-wide layer sat between these, fed
+// by a plugin, and it was removed with the deployment default it existed to
+// carry. A weight is a statement about one project's priorities, and nothing
+// outside the project document states one.
 //
 // Pure, and exported, because the resolution happens once per run -- two areas
 // of one run must never be weighted against different numbers -- so it belongs
@@ -171,7 +173,7 @@ type SeverityConfig struct {
 // them can weight the same area differently.
 //
 // A weight outside (0, MaxSeverityWeight], or under an empty id, is SKIPPED
-// rather than clamped, at every layer, and the layer below it stands. A
+// rather than clamped, at either layer, and the layer below it stands. A
 // configuration cannot reach this function through validation, so one that did
 // was hand-edited, and clamping would silently act on a number nobody wrote.
 //
@@ -185,15 +187,11 @@ type SeverityConfig struct {
 func ResolveSeverity(
 	cfg SeverityConfig,
 	taxonomy []gomodels.RiskCategory,
-	deploymentWeights map[string]float64,
 	projectWeights map[string]float64,
 ) SeverityConfig {
-	resolved := make(map[string]float64, len(taxonomy)+len(deploymentWeights)+len(projectWeights))
+	resolved := make(map[string]float64, len(taxonomy)+len(projectWeights))
 	for _, cat := range taxonomy {
 		fold(resolved, cat.ID, cat.Weight)
-	}
-	for id, w := range deploymentWeights {
-		fold(resolved, id, w)
 	}
 	for id, w := range projectWeights {
 		fold(resolved, id, w)
