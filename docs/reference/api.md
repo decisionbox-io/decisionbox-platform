@@ -536,8 +536,19 @@ dashboard still sends the user to settings.
 
 `if_llm_config_revision` makes a write conditional on the project still being
 at that `llm_config_revision`. A stale value is refused with a `409` telling
-the user to reload; a value that is not a number is a `400`. Omit it and the
-write proceeds as it always has, so no existing client is affected.
+the user to reload; a value that is not a number, or sent more than once in
+any spelling, is a `400`.
+
+**A write that touches the configuration can get a `409` without sending a
+pin.** Omitting the field no longer means "unconditional": such a write is
+held to the revision the server read for that request, so it cannot land on a
+configuration it never saw and revert it. The two cases differ in what they
+mean. Sending a pin and being refused says *your page was already out of date
+when you started* — reload and re-apply. Being refused without one says
+*something landed while this request was in flight* — read, re-apply and send
+it again, which is what a retry loop should do. A request that names no part
+of the configuration is never refused this way, because it no longer writes
+one.
 
 It is honoured on **any** request that sends it, not only one naming an LLM
 field. This endpoint reads the project, merges the request onto it and writes

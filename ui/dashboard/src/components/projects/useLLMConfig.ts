@@ -129,7 +129,7 @@ export interface UseLLMConfig {
    * be selected and saved against a connection that cannot serve them.
    */
   discoveredModels: Record<string, LiveModel[]>;
-  reportDiscoveredModels: (connectionKey: string, models: LiveModel[]) => void;
+  reportDiscoveredModels: (connectionKey: string, models: LiveModel[], generation?: number) => void;
   /** Layer keys per entry id, for the in-use removal guard. */
   layersByProviderId: Record<string, string[]>;
   /** A user-facing reason the configuration cannot be saved yet, or null. */
@@ -164,10 +164,21 @@ export interface UseLLMConfig {
   providersTabDirty: boolean;
   /**
    * Entry ids whose credential write has not landed. The connection is
-   * stored; its key is not — so it is not probed, and no layer row is
-   * written against it.
+   * stored; its key is not — so it is not probed, not tested, and no layer
+   * row is written against it.
    */
   credentialsPending: string[];
+  /**
+   * The layer rows AS STORED, so a connection test can name the entry the
+   * server will resolve rather than the one the form selects.
+   */
+  savedLayerModels: Record<string, LayerModel>;
+  /**
+   * Bumped whenever a typed credential changes. A connection check carries
+   * the value it started with, so a late answer from an abandoned draft can
+   * be dropped instead of repopulating the pickers.
+   */
+  credentialDraftGeneration: number;
   /** The shared live-model instance both tabs render from. */
   liveModels: UseLiveLayerModels;
   /** Writes layer_models alone — the per-layer tab's save. */
@@ -220,10 +231,25 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   // snapshot, re-enabling the probe that would send the old key to the newly
   // stored host. Readiness is its own fact and gates its own things.
   const [credentialsPending, setCredentialsPending] = useState<string[]>([]);
+  // Bumped whenever a typed credential changes. A check in flight carries the
+  // generation it started with: deleting the cached list on an edit does not
+  // stop an answer already on its way, and that answer repopulated the same
+  // connection key with what the abandoned draft could reach.
+  const [credentialDraftGeneration, setCredentialDraftGeneration] = useState(0);
   const [discoveredModels, setDiscoveredModels] = useState<Record<string, LiveModel[]>>({});
-  const reportDiscoveredModels = useCallback((connectionKey: string, models: LiveModel[]) => {
-    setDiscoveredModels((prev) => ({ ...prev, [connectionKey]: models }));
-  }, []);
+  const draftGenerationRef = useRef(0);
+  const reportDiscoveredModels = useCallback(
+    (connectionKey: string, models: LiveModel[], generation?: number) => {
+      // An answer from a draft that has since been abandoned or replaced is
+      // not an answer about anything the user can still save. Dropping the
+      // cached list when the draft changed did not stop a request already in
+      // flight, and that one landed afterwards.
+      if (generation !== undefined && generation !== draftGenerationRef.current) return;
+      setDiscoveredModels((prev) => ({ ...prev, [connectionKey]: models }));
+    },
+    [],
+  );
+  draftGenerationRef.current = credentialDraftGeneration;
 
   const loadOnce = useRef(false);
   useEffect(() => {
@@ -344,6 +370,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     }
     setEntryForms(next);
     if (credentialDraftMoved.length > 0) {
+      setCredentialDraftGeneration((n) => n + 1);
       setDiscoveredModels((prev) => {
         const out = { ...prev };
         for (const key of credentialDraftMoved) delete out[key];
@@ -568,27 +595,43 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // Pending from here until each write lands: a connection whose key is
       // in flight must not be probed, because the server would reach the
       // stored host with the credential it still holds.
-      const awaitingCredential = entryForms.filter((f) => f.apiKey).map((f) => f.id);
-      if (awaitingCredential.length > 0) setCredentialsPending(awaitingCredential);
+      //
+      // Added to, never replaced. An entry whose replacement failed is still
+      // pending however many saves follow — the server has its new host and
+      // its old key, and only storing the key changes that. Clearing the
+      // whole list on any save marked such an entry ready again, which is
+      // the window this is for.
+      const writes = pendingCredentialWrites(entryForms);
+      if (writes.length > 0) {
+        setCredentialsPending((prev) => Array.from(new Set([...prev, ...writes.map((x) => x.id)])));
+      }
 
-      try {
-        await Promise.all(
-          pendingCredentialWrites(entryForms).map(({ key, value }) => api.setSecret(projectId, key, value)),
-        );
-      } catch (e: unknown) {
+      // allSettled, not all: one entry's failure is not another's, and the
+      // one that landed should stop being pending.
+      const results = await Promise.allSettled(
+        writes.map(({ key, value }) => api.setSecret(projectId, key, value)),
+      );
+      const stored = writes.filter((_, i) => results[i].status === 'fulfilled').map((x) => x.id);
+      const failed = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
+      if (stored.length > 0) {
+        setCredentialsPending((prev) => prev.filter((id) => !stored.includes(id)));
+        setEntryForms((prev) => prev.map((f) => (
+          stored.includes(f.id) ? { ...f, apiKey: '', isNew: false } : f
+        )));
+      }
+      if (failed) {
+        const e = failed.reason as Error;
         // The configuration IS saved; only the credential is not. Saying
         // which is the difference between "press Save again" and "everything
         // you typed is gone" — and the typed key is kept, so the retry is a
         // retry rather than a re-type.
         notifications.show({
           title: 'Configuration saved, credential not',
-          message: `${(e as Error).message} — the connection and models are stored. Press Save again to store the credential.`,
+          message: `${e.message} — the connection and models are stored. Press Save again to store the credential.`,
           color: 'orange',
         });
         return false;
       }
-      setEntryForms((prev) => prev.map((f) => ({ ...f, apiKey: '', isNew: false })));
-      setCredentialsPending([]);
       // A list discovered with the PREVIOUS credential is not an answer about
       // this connection any more, and the connection's identity has not
       // changed, so nothing else would retire it: Reload could fetch a
@@ -672,7 +715,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     discoveredModels, reportDiscoveredModels,
     layersByProviderId, validationError, validationTab, save, entries,
     configRevision, hasStoredDefaultModel, modelsTabBlocked, providersTabDirty,
-    credentialsPending,
+    credentialsPending, savedLayerModels, credentialDraftGeneration,
     liveModels, saveModels, savingModels,
   };
 }

@@ -184,11 +184,20 @@ export function connectionKeyFor(
   return `${entry.id}\u0000${entry.provider ?? ''}\u0000${stable}`;
 }
 
-/** Secret writes for the entries whose credential the user just typed. */
-export function pendingCredentialWrites(forms: ProviderEntryForm[]): { key: string; value: string }[] {
+/**
+ * Secret writes for the entries whose credential the user just typed.
+ *
+ * Carries the ENTRY id as well as the secret key, because a caller has to
+ * know which connection each write belongs to: one that fails leaves its
+ * connection holding a key that does not match its host, and that is tracked
+ * per entry.
+ */
+export function pendingCredentialWrites(
+  forms: ProviderEntryForm[],
+): { id: string; key: string; value: string }[] {
   return forms
     .filter((f) => f.apiKey)
-    .map((f) => ({ key: llmProviderSecretKey(f.id), value: f.apiKey }));
+    .map((f) => ({ id: f.id, key: llmProviderSecretKey(f.id), value: f.apiKey }));
 }
 
 export interface LLMProvidersPanelProps {
@@ -213,7 +222,13 @@ export interface LLMProvidersPanelProps {
    * connection the server has not been given yet — and cannot offer them for
    * a connection that has since changed again.
    */
-  onModelsDiscovered?: (connectionKey: string, models: LiveModel[]) => void;
+  onModelsDiscovered?: (connectionKey: string, models: LiveModel[], generation?: number) => void;
+  /**
+   * The credential-draft generation to stamp a check with, so a late answer
+   * from a draft the user has since abandoned or replaced is dropped rather
+   * than repopulating the pickers.
+   */
+  credentialDraftGeneration?: number;
   /**
    * The DEFAULT pair, edited on the reserved entry's card.
    *
@@ -244,7 +259,7 @@ export interface LLMProvidersPanelProps {
 export function LLMProvidersPanel({
   projectId, providers, value, onChange, secrets, layersByProviderId, savedIds,
   savedEntries, onModelsDiscovered, defaultModel, onDefaultModelChange, live,
-  credentialsPending,
+  credentialsPending, credentialDraftGeneration,
 }: LLMProvidersPanelProps) {
   const [liveModels, setLiveModels] = useState<Record<string, LiveModel[] | null>>({});
 
@@ -469,6 +484,11 @@ export function LLMProvidersPanel({
                   // against Ollama. It is also the only route that can
                   // reach the new endpoint at all: the stored key belongs
                   // to the provider the user just left, and is not sent.
+                  // Stamped with the draft this check belongs to. The
+                  // request outlives the field: clearing the key drops the
+                  // cached list, but an answer already on its way landed
+                  // afterwards and put it back.
+                  const startedAt = credentialDraftGeneration;
                   const typedCredential = Boolean(cfg['api_key'] || cfg['credentials_json']);
                   const [formEntry] = entriesFrom([form]);
                   const savedEntry = savedEntries?.find((e) => e.id === form.id);
@@ -483,7 +503,7 @@ export function LLMProvidersPanel({
                     // Keyed by the connection that was actually checked —
                     // `form` is this render's, so an edit made while the
                     // request was in flight cannot relabel the answer.
-                    if (formEntry) onModelsDiscovered?.(connectionKeyFor(formEntry), resp.models);
+                    if (formEntry) onModelsDiscovered?.(connectionKeyFor(formEntry), resp.models, startedAt);
                     return { ok: true, liveError: resp.live_error };
                   } catch (e: unknown) {
                     setLiveModels((prev) => ({ ...prev, [form.id]: null }));

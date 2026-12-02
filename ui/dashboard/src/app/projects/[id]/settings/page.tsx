@@ -483,6 +483,7 @@ export default function ProjectSettingsPage() {
                 savedEntries={llmConfig.savedEntries}
                 onModelsDiscovered={llmConfig.reportDiscoveredModels}
                 credentialsPending={llmConfig.credentialsPending}
+                credentialDraftGeneration={llmConfig.credentialDraftGeneration}
                 defaultModel={llmConfig.layerModels[DEFAULT_LAYER] ?? {}}
                 onDefaultModelChange={(next) => llmConfig.setLayerModels({
                   ...llmConfig.layerModels, [DEFAULT_LAYER]: next,
@@ -541,6 +542,7 @@ export default function ProjectSettingsPage() {
               value={llmConfig.layerModels}
               onChange={llmConfig.setLayerModels}
               liveModels={llmConfig.liveModels}
+              savedLayerRows={llmConfig.savedLayerModels}
               onEditDefault={() => setActiveTab('ai')}
               awaitingDefault={!llmConfig.hasStoredDefaultModel}
             />

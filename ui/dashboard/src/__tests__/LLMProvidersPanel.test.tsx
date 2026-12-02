@@ -178,9 +178,12 @@ describe('entry form conversion', () => {
       form({ id: 'cheap', apiKey: 'sk-b' }),
       form({ id: 'untouched' }),
     ]);
+    // The ENTRY id travels with each write, because one that fails leaves
+    // its connection holding a key that does not match its host, and that
+    // is tracked per entry.
     expect(writes).toEqual([
-      { key: 'llm-credentials', value: 'sk-a' },
-      { key: 'llm-credentials-6368656170', value: 'sk-b' },
+      { id: 'default', key: 'llm-credentials', value: 'sk-a' },
+      { id: 'cheap', key: 'llm-credentials-6368656170', value: 'sk-b' },
     ]);
   });
 });
@@ -283,11 +286,16 @@ describe('LLMProvidersPanel — which connection "Check connection" checks', () 
     clickCheck(0);
     // Keyed by the OLLAMA connection — filed under the entry id, this list
     // would still be offered after the entry was repointed again.
+    // The third argument is the credential-draft generation the check
+    // started with, so a late answer from an abandoned draft can be dropped.
     await waitFor(() => expect(discovered).toHaveBeenCalledWith(
       connectionKeyFor(entriesFrom(repointed)[0]),
       [{ id: 'qwen3', display_name: 'Qwen3', wire: '', source: 'live', dispatchable: true }],
+      undefined,
     ));
-    expect(discovered).not.toHaveBeenCalledWith(connectionKeyFor(saved[0]), expect.anything());
+    expect(discovered).not.toHaveBeenCalledWith(
+      connectionKeyFor(saved[0]), expect.anything(), expect.anything(),
+    );
   });
 });
 

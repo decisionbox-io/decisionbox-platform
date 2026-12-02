@@ -26,7 +26,7 @@ import {
   llmEntryDisplayName,
 } from '@/lib/api';
 import { LiveModelCombobox } from '@/components/common/LLMModelField';
-import { TestConnectionButton } from './WarehouseConfigPanel';
+import { LayerConnectionTest } from './LayerConnectionTest';
 import { LayerModelFields } from './LayerModelFields';
 import {
   DEFAULT_LAYER as DEFAULT_LAYER_KEY, LAYER_TABLE_DESCRIPTIONS as TABLE_DESCRIPTIONS_LAYER,
@@ -86,6 +86,11 @@ export interface LayerModelsPanelProps {
    */
   onEditDefault?: () => void;
   /**
+   * The layer rows AS STORED, so a connection test names the entry the
+   * server will actually resolve rather than the one this form selects.
+   */
+  savedLayerRows?: Record<string, LayerModel>;
+  /**
    * True while the project has no stored default pair. An override cannot be
    * written without one — the row would name an entry the server may not
    * have, and the API requires a default row — so this panel offers no save
@@ -96,7 +101,8 @@ export interface LayerModelsPanelProps {
 
 export function LayerModelsPanel({
   projectId, entries, savedEntries, savedGeneration = 0, discoveredModels,
-  providers, value, onChange, liveModels, onEditDefault, awaitingDefault,
+  providers, value, onChange, liveModels, savedLayerRows, onEditDefault,
+  awaitingDefault,
 }: LayerModelsPanelProps) {
   const [layers, setLayers] = useState<LLMLayerDescriptor[] | null>(null);
   const [layersError, setLayersError] = useState<string | null>(null);
@@ -111,10 +117,11 @@ export function LayerModelsPanel({
     savedGeneration,
     discoveredModels,
   });
+  const live = liveModels ?? ownLive;
   const {
     modelsFor, needsReload, loadModelsFor, reloadModelsFor,
     connectionKeyOf, selectModel, inheritAutofill, forgetAutofill, useAutoLoad,
-  } = liveModels ?? ownLive;
+  } = live;
 
   useEffect(() => {
     api.listLLMLayers()
@@ -333,9 +340,16 @@ export function LayerModelsPanel({
                 defaultRowConfig={defaultRow.config}
                 onConfigChange={setConfig}
               />
-              <TestConnectionButton
+              {/*
+                * The entry the STORED row resolves to, not the one this
+                * draft selects: the server tests what it has. Withheld
+                * while that connection is not ready — see
+                * LayerConnectionTest.
+                */}
+              <LayerConnectionTest
                 projectId={projectId}
-                target="llm"
+                live={live}
+                entryId={savedLayerRows?.[layer.key]?.provider_id || DEFAULT_PROVIDER_ID}
                 layer={layer.key}
                 label={`Test ${layer.label}`}
               />

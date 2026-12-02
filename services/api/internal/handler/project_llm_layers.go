@@ -1128,7 +1128,7 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 		existing.LayerModels = incoming.LayerModels
 	}
 	normalizeLLMLayerConfig(existing)
-	keepInheritedDefaultToggles(existing, before.inheritedDefaultToggles)
+	keepInheritedDefaultToggles(existing, before.inheritedDefaultToggleKeys)
 
 	if msg := validateLLMLayerConfig(existing); msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
@@ -1267,42 +1267,33 @@ type llmPreMergeState struct {
 	// revision is what this request actually READ, which is what an
 	// unpinned configuration write is held to.
 	revision int
-	// inheritedDefaultToggles is, for each of the default row's two
-	// toggles, the value the project resolved it to while the row said
-	// nothing about it — and nothing at all where the row did say something.
+	// inheritedDefaultToggleKeys are the default row's toggles that were
+	// INHERITED rather than set, before this request.
 	//
 	// Kept so a write that merely echoes what GET stated cannot silently
 	// turn inheritance into a pin. See keepInheritedDefaultToggles.
-	inheritedDefaultToggles map[string]string
+	inheritedDefaultToggleKeys []string
 }
 
 func captureLLMPreMergeState(p *models.Project, pin *int) llmPreMergeState {
 	return llmPreMergeState{
-		fingerprint:             llmConfigFingerprint(p),
-		entries:                 p.EffectiveLLMProviders(),
-		pin:                     pin,
-		revision:                p.LLMConfigRevision,
-		inheritedDefaultToggles: inheritedDefaultToggles(p),
+		fingerprint:                llmConfigFingerprint(p),
+		entries:                    p.EffectiveLLMProviders(),
+		pin:                        pin,
+		revision:                   p.LLMConfigRevision,
+		inheritedDefaultToggleKeys: inheritedDefaultToggleKeys(p),
 	}
 }
 
-// inheritedDefaultToggles reports which of the default row's two toggles were
-// INHERITED rather than set, and what they resolved to.
-func inheritedDefaultToggles(p *models.Project) map[string]string {
-	spec, err := p.LayerSpecUnchecked(llmlayer.DefaultLayer)
-	if err != nil {
-		return nil
-	}
+// inheritedDefaultToggleKeys reports which of the default row's two toggles
+// were INHERITED rather than set, before this request touched anything.
+func inheritedDefaultToggleKeys(p *models.Project) []string {
 	row := p.LayerModels[llmlayer.DefaultLayer]
-	out := map[string]string{}
-	for key, resolved := range map[string]bool{
-		gollm.PromptCacheKey:      spec.PromptCache,
-		gollm.ReasoningEnabledKey: spec.Reasoning,
-	} {
-		if _, set := row.Config[key]; set {
-			continue // already the operator's own choice
+	var out []string
+	for _, key := range []string{gollm.PromptCacheKey, gollm.ReasoningEnabledKey} {
+		if _, set := row.Config[key]; !set {
+			out = append(out, key)
 		}
-		out[key] = boolConfigValue(resolved)
 	}
 	return out
 }
@@ -1318,30 +1309,54 @@ func inheritedDefaultToggles(p *models.Project) map[string]string {
 // change to the project-level toggle moves what every other layer resolves
 // and leaves this row behind.
 //
-// Only where the row did not already set the key and the value is the one it
-// was inheriting anyway. A different value is a real choice and is kept.
-func keepInheritedDefaultToggles(p *models.Project, inherited map[string]string) {
-	if len(inherited) == 0 || len(p.LayerModels) == 0 {
+// Only where the row did not already set the key, and only where dropping it
+// leaves the row resolving to the SAME value against the configuration this
+// write produces. A different value is a real choice and is kept.
+//
+// Resolved rather than compared against what it used to inherit: inheritance
+// does not come from one place. A project-level toggle and an entry's own
+// config both feed it, and which wins depends on whether rows exist — so on
+// the first save of a project with stored connections and no rows, the value
+// a row was inheriting and the value it would inherit afterwards differ, and
+// dropping the key on the strength of the old one discarded a real setting.
+// Asking the merged configuration is the only question that stays correct
+// while the configuration itself is changing.
+func keepInheritedDefaultToggles(p *models.Project, inheritedKeys []string) {
+	if len(inheritedKeys) == 0 || len(p.LayerModels) == 0 {
 		return
 	}
 	row, ok := p.LayerModels[llmlayer.DefaultLayer]
 	if !ok || len(row.Config) == 0 {
 		return
 	}
-	cfg := make(map[string]string, len(row.Config))
-	for k, v := range row.Config {
-		cfg[k] = v
-	}
-	for key, was := range inherited {
-		if cfg[key] == was {
-			delete(cfg, key)
+	for _, key := range inheritedKeys {
+		value, set := row.Config[key]
+		if !set {
+			continue
+		}
+		// Would the row resolve to this anyway with the key gone?
+		delete(row.Config, key)
+		p.LayerModels[llmlayer.DefaultLayer] = row
+		spec, err := p.LayerSpecUnchecked(llmlayer.DefaultLayer)
+		resolves := ""
+		if err == nil {
+			switch key {
+			case gollm.PromptCacheKey:
+				resolves = boolConfigValue(spec.PromptCache)
+			case gollm.ReasoningEnabledKey:
+				resolves = boolConfigValue(spec.Reasoning)
+			}
+		}
+		if err != nil || resolves != value {
+			// It would not: the value is load-bearing, so put it back.
+			row.Config[key] = value
+			p.LayerModels[llmlayer.DefaultLayer] = row
 		}
 	}
-	if len(cfg) == 0 {
-		cfg = nil
+	if len(row.Config) == 0 {
+		row.Config = nil
+		p.LayerModels[llmlayer.DefaultLayer] = row
 	}
-	row.Config = cfg
-	p.LayerModels[llmlayer.DefaultLayer] = row
 }
 
 // llmWriteExpectation is the revision the WRITE must still find stored.

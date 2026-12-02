@@ -1005,3 +1005,106 @@ describe('useLLMConfig — a discovery does not outlive its credential draft', (
     expect(hook.result.current.discoveredModels[key]).toBeUndefined();
   });
 });
+
+// --- review round 12 --------------------------------------------------
+
+describe('useLLMConfig — a failed credential stays pending across later saves', () => {
+  // Clearing the whole list on any save marked such an entry ready again,
+  // and the server has its new host with its old key — so the probes and
+  // tests that readiness gates came back on while the mismatch stood.
+  it('keeps it pending when a later save writes no credential', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 2 });
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => (
+        f.id === 'default'
+          ? { ...f, provider: 'ollama', config: { base_url: 'http://new-host' }, apiKey: 'the-new-key' }
+          : f
+      )));
+    });
+    act(() => {
+      hook.result.current.setLayerModels({ default: { provider_id: 'default', model: 'llama3.1:8b' } });
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.credentialsPending).toContain('default');
+
+    // Abandon the replacement and save again: nothing to write, so nothing
+    // changes about the mismatch the server is holding.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: '' })),
+      );
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.credentialsPending).toContain('default');
+    expect(hook.result.current.liveModels.connectionReady('default')).toBe(false);
+  });
+
+  // One entry's failure is not another's.
+  it('clears only the entries whose write landed', async () => {
+    (api.updateProject as jest.Mock).mockResolvedValue({ id: 'p1', llm_config_revision: 2 });
+    (api.setSecret as jest.Mock).mockImplementation((_p: string, key: string) => (
+      key === 'llm-credentials' ? Promise.resolve({}) : Promise.reject(new Error('403'))
+    ));
+    const hook = await loadedWith({
+      ...CONFIGURED,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: {} },
+      ],
+    });
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-key' })),
+      );
+    });
+    await act(async () => { await hook.result.current.save(); });
+
+    expect(hook.result.current.credentialsPending).not.toContain('default');
+    expect(hook.result.current.credentialsPending).toContain('cheap');
+  });
+});
+
+// Dropping the cached list on a credential edit does not stop a request
+// already on its way, and that one landed afterwards and put it back.
+describe('useLLMConfig — a late answer from an abandoned draft is dropped', () => {
+  it('ignores a discovery stamped with a superseded draft', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'first-draft' })),
+      );
+    });
+    const startedAt = hook.result.current.credentialDraftGeneration;
+    const key = connectionKeyFor(hook.result.current.entries[0]);
+
+    // The user abandons the draft while the check is still in flight.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: '' })),
+      );
+    });
+    // ...and it answers.
+    act(() => {
+      hook.result.current.reportDiscoveredModels(key, [{ id: 'only-the-draft' } as never], startedAt);
+    });
+    expect(hook.result.current.discoveredModels[key]).toBeUndefined();
+  });
+
+  it('accepts one stamped with the current draft', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-draft' })),
+      );
+    });
+    const key = connectionKeyFor(hook.result.current.entries[0]);
+    act(() => {
+      hook.result.current.reportDiscoveredModels(
+        key, [{ id: 'current' } as never], hook.result.current.credentialDraftGeneration,
+      );
+    });
+    expect(hook.result.current.discoveredModels[key]).toHaveLength(1);
+  });
+});

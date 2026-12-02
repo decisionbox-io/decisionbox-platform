@@ -3637,3 +3637,50 @@ func TestUpdate_AnExplicitToggleThatDiffersIsKept(t *testing.T) {
 		t.Errorf("stored prompt_cache = %q, want the operator's explicit false kept", got)
 	}
 }
+
+// --- review round 12 --------------------------------------------------
+
+// Inheritance does not come from one place. A project-level toggle and an
+// entry's own config both feed it, and which wins depends on whether rows
+// exist — so on the first save of a project with stored connections and no
+// rows, the value a row was inheriting and the value it would inherit
+// afterwards differ. Dropping the key on the strength of the old one
+// discarded a real setting.
+func TestUpdate_DoesNotDropAToggleThatWouldResolveDifferently(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	// The project toggle says OFF...
+	off := false
+	p.PromptCacheEnabled = &off
+	// ...while the stored entry says ON. No rows yet, so which of those the
+	// default row inherits is exactly what the first save changes.
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{gollm.PromptCacheKey: "true"}},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Echo the seeded row back, as the settings page does on its first save.
+	shown := getLLMConfig(t, h, p.ID)
+	body, err := json.Marshal(map[string]any{
+		"llm_providers": shown.Providers,
+		"layer_models":  shown.LayerModels,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if w := putProject(t, h, p.ID, string(body)); w.Code != http.StatusOK {
+		t.Fatalf("first save: %s", w.Body.String())
+	}
+
+	// Whatever was shown is what must still resolve: the save changed nothing
+	// the user chose.
+	wanted := shown.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]
+	after := getLLMConfig(t, h, p.ID)
+	if got := after.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; got != wanted {
+		t.Errorf("prompt_cache resolved to %q after saving the untouched form, want the %q it showed", got, wanted)
+	}
+}

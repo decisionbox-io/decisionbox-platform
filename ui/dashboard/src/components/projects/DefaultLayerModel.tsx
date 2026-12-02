@@ -23,7 +23,7 @@ import { Button, Stack, Text } from '@mantine/core';
 import { LLMProviderEntry, LayerModel, ProviderMeta } from '@/lib/api';
 import { LiveModelCombobox } from '@/components/common/LLMModelField';
 import { LayerModelFields } from './LayerModelFields';
-import { TestConnectionButton } from './WarehouseConfigPanel';
+import { LayerConnectionTest } from './LayerConnectionTest';
 import { DEFAULT_LAYER, UseLiveLayerModels } from './useLiveLayerModels';
 
 export interface DefaultLayerModelProps {
@@ -120,8 +120,14 @@ export function DefaultLayerModel({
         * credential, so on a connection whose replacement key has not
         * landed it would send the previous one to the new host.
         */}
-      {!entryUnsaved && live.connectionReady(entryId) && entry?.provider && (
-        <TestConnectionButton projectId={projectId} target="llm" label="Test default model" />
+      {entry?.provider && (
+        <LayerConnectionTest
+          projectId={projectId}
+          live={live}
+          entryId={entryId}
+          label="Test default model"
+          entryUnsaved={entryUnsaved}
+        />
       )}
     </Stack>
   );
