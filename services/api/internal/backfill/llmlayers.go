@@ -170,10 +170,11 @@ func backfillLLMLayers(ctx context.Context, col *mongo.Collection, projectID str
 			continue
 		}
 
-		fmt.Printf("  %s  %-40s  -> %d layer rows, %d provider entry, version %d\n",
+		plan := fmt.Sprintf("  %s  %-40s  -> %d layer rows, %d provider entry, version %d\n",
 			p.ID.Hex(), truncate(p.Name, 40), len(preset.LayerModels), len(preset.LLMProviders), preset.LLMConfigVersion)
-		counts.stamped++
 		if dryRun {
+			fmt.Print(plan)
+			counts.stamped++
 			continue
 		}
 
@@ -186,7 +187,18 @@ func backfillLLMLayers(ctx context.Context, col *mongo.Collection, projectID str
 		// fields risks a re-probe or a mismatch for no benefit. The other
 		// fields need no migration regardless: managedai has written them on
 		// every project write since long before per-layer models.
-		if _, uerr := col.UpdateOne(ctx, bson.M{"_id": p.ID}, bson.M{
+		//
+		// The ELIGIBILITY is in the filter, not only in the Go check above.
+		// The check reads a project and the write happens later, so two
+		// backfills over the same deployment could both find it unstamped and
+		// both install the identical preset — and the second $inc would move
+		// the revision without changing anything, handing a 409 to a client
+		// that read in between over a change nobody made. The filter is
+		// false once the preset is installed, so the second write matches
+		// nothing. It is deliberately looser than needsLLMLayerStamp: it
+		// only has to be true for the state that check saw and false for the
+		// state this write leaves.
+		res, uerr := col.UpdateOne(ctx, llmLayerStampFilter(p.ID, preset.LLMConfigVersion), bson.M{
 			"$set": bson.M{
 				"llm_providers":      preset.LLMProviders,
 				"layer_models":       preset.LayerModels,
@@ -198,14 +210,42 @@ func backfillLLMLayers(ctx context.Context, col *mongo.Collection, projectID str
 			// precondition afterwards and write over the migration with a
 			// pin the server had every reason to accept.
 			"$inc": bson.M{"llm_config_revision": 1},
-		}); uerr != nil {
+		})
+		if uerr != nil {
 			return counts, fmt.Errorf("stamp project %s: %w", p.ID.Hex(), uerr)
 		}
+		if res.MatchedCount == 0 {
+			// Someone else installed it between the read and the write.
+			counts.skipped++
+			continue
+		}
+		fmt.Print(plan)
+		counts.stamped++
 	}
 	if cerr := cur.Err(); cerr != nil {
 		return counts, fmt.Errorf("iterate projects: %w", cerr)
 	}
 	return counts, nil
+}
+
+// llmLayerStampFilter is needsLLMLayerStamp as a query: it matches the
+// project only while it still needs the stamp.
+//
+// The pair has to agree, and a MongoDB expression cannot call the Go one, so
+// the test that holds them together seeds a document per shape and asserts
+// that this matches exactly where needsLLMLayerStamp says true.
+//
+// Deliberately one-directional about looseness: it must be TRUE for every
+// state the check calls eligible, and FALSE for the state the write leaves.
+func llmLayerStampFilter(id primitive.ObjectID, stampedVersion int) bson.M {
+	return bson.M{
+		"_id": id,
+		"$or": []bson.M{
+			{"llm_config_version": bson.M{"$ne": stampedVersion}},
+			// Missing, null, and the empty document: "no rows".
+			{"layer_models": bson.M{"$in": bson.A{nil, bson.M{}}}},
+		},
+	}
 }
 
 // needsLLMLayerStamp reports whether a project is missing the per-layer

@@ -483,7 +483,7 @@ export default function ProjectSettingsPage() {
                 savedEntries={llmConfig.savedEntries}
                 onModelsDiscovered={llmConfig.reportDiscoveredModels}
                 credentialsPending={llmConfig.credentialsPending}
-                credentialDraftGeneration={llmConfig.credentialDraftGeneration}
+                credentialGeneration={llmConfig.credentialGeneration}
                 defaultModel={llmConfig.layerModels[DEFAULT_LAYER] ?? {}}
                 onDefaultModelChange={(next) => llmConfig.setLayerModels({
                   ...llmConfig.layerModels, [DEFAULT_LAYER]: next,

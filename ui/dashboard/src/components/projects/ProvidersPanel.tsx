@@ -190,7 +190,7 @@ export default function ProvidersPanel({
             savedEntries={llmConfig.savedEntries}
             onModelsDiscovered={llmConfig.reportDiscoveredModels}
             credentialsPending={llmConfig.credentialsPending}
-            credentialDraftGeneration={llmConfig.credentialDraftGeneration}
+            credentialGeneration={llmConfig.credentialGeneration}
             // The default pair is edited on the reserved connection's card
             // here too. This variant shows both halves on ONE screen with
             // one save, so there is no other tab to put it on — and no

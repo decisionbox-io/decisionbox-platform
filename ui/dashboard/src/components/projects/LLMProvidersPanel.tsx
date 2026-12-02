@@ -223,13 +223,13 @@ export interface LLMProvidersPanelProps {
    * connection the server has not been given yet — and cannot offer them for
    * a connection that has since changed again.
    */
-  onModelsDiscovered?: (connectionKey: string, models: LiveModel[], generation?: number) => void;
+  onModelsDiscovered?: (connectionKey: string, models: LiveModel[], generation?: string) => void;
   /**
    * The credential-draft generation to stamp a check with, so a late answer
    * from a draft the user has since abandoned or replaced is dropped rather
    * than repopulating the pickers.
    */
-  credentialDraftGeneration?: number;
+  credentialGeneration?: string;
   /**
    * The DEFAULT pair, edited on the reserved entry's card.
    *
@@ -260,7 +260,7 @@ export interface LLMProvidersPanelProps {
 export function LLMProvidersPanel({
   projectId, providers, value, onChange, secrets, layersByProviderId, savedIds,
   savedEntries, onModelsDiscovered, defaultModel, onDefaultModelChange, live,
-  credentialsPending, credentialDraftGeneration,
+  credentialsPending, credentialGeneration,
 }: LLMProvidersPanelProps) {
   const [liveModels, setLiveModels] = useState<Record<string, LiveModel[] | null>>({});
 
@@ -507,7 +507,7 @@ export function LLMProvidersPanel({
                   // request outlives the field: clearing the key drops the
                   // cached list, but an answer already on its way landed
                   // afterwards and put it back.
-                  const startedAt = credentialDraftGeneration;
+                  const startedAt = credentialGeneration;
                   const typedCredential = Boolean(cfg['api_key'] || cfg['credentials_json']);
                   const [formEntry] = entriesFrom([form]);
                   const savedEntry = savedEntries?.find((e) => e.id === form.id);

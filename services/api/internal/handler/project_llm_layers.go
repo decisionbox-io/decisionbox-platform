@@ -1394,13 +1394,17 @@ func llmConfigAdvances(p *models.Project, before llmPreMergeState) bool {
 	return llmConfigFingerprint(p) != before.fingerprint
 }
 
+// llmConfigFieldNames are the request fields that write some part of the LLM
+// configuration. A request that names none must not write one.
+var llmConfigFieldNames = []string{
+	"llm_providers", "layer_models", "llm", "blurb_llm",
+	"prompt_cache_enabled", "reasoning_enabled",
+}
+
 // llmFieldSent reports whether a request named any part of the LLM
-// configuration. A request that named none must not write one.
+// configuration.
 func llmFieldSent(sentFields map[string]json.RawMessage) bool {
-	for _, k := range []string{
-		"llm_providers", "layer_models", "llm", "blurb_llm",
-		"prompt_cache_enabled", "reasoning_enabled",
-	} {
+	for _, k := range llmConfigFieldNames {
 		if _, ok := sentFields[k]; ok {
 			return true
 		}
@@ -1408,18 +1412,42 @@ func llmFieldSent(sentFields map[string]json.RawMessage) bool {
 	return false
 }
 
-// canonicaliseSentFields lower-cases the keys of the "what did the client
-// send" map, so every guard that reads it agrees with the decoder that bound
-// the body. See the note at the call site.
+// guardedFieldNames are the request fields some guard asks about by name.
+// Every one of them is matched by the SAME comparison, in both directions:
+// here, where a spelling is mapped onto the name the guards index by, and in
+// ambiguousLLMConfigRevisionPin, which counts them.
+//
+// Two comparisons meant a spelling could be counted by one and missed by the
+// other. strings.EqualFold folds ſ onto s and K onto k, which ToLower leaves
+// alone — so `if_llm_config_reviſion` was recognised as a pin by the duplicate
+// check and then read as absent by the parser, and a conditional write the
+// client asked for was quietly downgraded to the revision the server had
+// just read.
+var guardedFieldNames = append(append([]string{}, llmConfigFieldNames...),
+	"if_llm_config_revision", "warehouses")
+
+// canonicaliseSentFields maps the keys of the "what did the client send" map
+// onto the names the guards index by, so every guard agrees with the decoder
+// that bound the body — and with every other guard.
+//
+// Lower-casing is the general rule, which is what the decoder's own matching
+// is for everything else; a key that is one of the guarded names in another
+// spelling is mapped onto that name exactly.
 func canonicaliseSentFields(sent map[string]json.RawMessage) map[string]json.RawMessage {
 	out := make(map[string]json.RawMessage, len(sent))
 	for k, v := range sent {
-		lower := strings.ToLower(k)
+		canonical := strings.ToLower(k)
+		for _, name := range guardedFieldNames {
+			if strings.EqualFold(k, name) {
+				canonical = name
+				break
+			}
+		}
 		// An exact-case key wins, as it does in the decoder.
-		if _, taken := out[lower]; taken && lower != k {
+		if _, taken := out[canonical]; taken && canonical != k {
 			continue
 		}
-		out[lower] = v
+		out[canonical] = v
 	}
 	return out
 }
@@ -1471,6 +1499,8 @@ func ambiguousLLMConfigRevisionPin(body []byte) string {
 		if !ok {
 			continue
 		}
+		// The same comparison canonicaliseSentFields folds with, so a
+		// spelling counted here is a spelling the parser will find.
 		if strings.EqualFold(key, "if_llm_config_revision") {
 			seen++
 		}

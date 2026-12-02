@@ -150,7 +150,7 @@ export interface UseLLMConfig {
    * be selected and saved against a connection that cannot serve them.
    */
   discoveredModels: Record<string, LiveModel[]>;
-  reportDiscoveredModels: (connectionKey: string, models: LiveModel[], generation?: number) => void;
+  reportDiscoveredModels: (connectionKey: string, models: LiveModel[], generation?: string) => void;
   /** Layer keys per entry id, for the in-use removal guard. */
   layersByProviderId: Record<string, string[]>;
   /** A user-facing reason the configuration cannot be saved yet, or null. */
@@ -199,7 +199,7 @@ export interface UseLLMConfig {
    * the value it started with, so a late answer from an abandoned draft can
    * be dropped instead of repopulating the pickers.
    */
-  credentialDraftGeneration: number;
+  credentialGeneration: string;
   /** The shared live-model instance both tabs render from. */
   liveModels: UseLiveLayerModels;
   /** Writes layer_models alone — the per-layer tab's save. */
@@ -258,19 +258,30 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   // connection key with what the abandoned draft could reach.
   const [credentialDraftGeneration, setCredentialDraftGeneration] = useState(0);
   const [discoveredModels, setDiscoveredModels] = useState<Record<string, LiveModel[]>>({});
-  const draftGenerationRef = useRef(0);
+  const generationRef = useRef('');
   const reportDiscoveredModels = useCallback(
-    (connectionKey: string, models: LiveModel[], generation?: number) => {
-      // An answer from a draft that has since been abandoned or replaced is
-      // not an answer about anything the user can still save. Dropping the
-      // cached list when the draft changed did not stop a request already in
-      // flight, and that one landed afterwards.
-      if (generation !== undefined && generation !== draftGenerationRef.current) return;
+    (connectionKey: string, models: LiveModel[], generation?: string) => {
+      // An answer about a credential that is no longer in force is not an
+      // answer about anything the user can save. Dropping the cached list
+      // when the credential changed did not stop a request already in
+      // flight, and that one landed afterwards and put it back.
+      if (generation !== undefined && generation !== generationRef.current) return;
       setDiscoveredModels((prev) => ({ ...prev, [connectionKey]: models }));
     },
     [],
   );
-  draftGenerationRef.current = credentialDraftGeneration;
+  // ONE token for "the credential a list was fetched with".
+  //
+  // There are two counters behind it because the two events are watched by
+  // different code: a typed draft moves on a keystroke, a stored credential
+  // only on a save. A list is stale if EITHER moved, and stamping a request
+  // with one of them let the other through — a check against the stored
+  // connection, still in flight when its entry was removed and saved, was
+  // stamped with the draft generation, which a removal with no typed key
+  // does not move. Its late answer refilled the cache the save had just
+  // evicted, for a credential the server had already cleared.
+  const credentialGeneration = `${credentialDraftGeneration}:${savedGeneration}`;
+  generationRef.current = credentialGeneration;
   // The same reason draftGenerationRef exists: save() is not rebuilt when
   // these move, so its closure copy is a previous save's. Both are read ONCE
   // at the top of a save, where they mean "what the server had, and what it
@@ -382,6 +393,12 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     // discovery to the draft's lifetime is the missing half of keying by
     // connection.
     const credentialDraftMoved: string[] = [];
+    // The subset where the draft was ABANDONED — a field that held a key and
+    // now holds none, or a card that is gone. A model picked from what that
+    // key could reach has nothing standing behind it any more, while a key
+    // still being EDITED is the credential the next save will write, so a
+    // model picked under it is still the model being chosen.
+    const draftAbandoned = new Set<string>();
     const endpointOf = (f: ProviderEntryForm | undefined) => (f?.config?.['endpoint_id'] ?? '').trim();
     for (const f of next) {
       const before = entryForms.find((p) => p.id === f.id);
@@ -401,6 +418,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         // new key has never been tried against, ready to be offered again
         // the moment the form returns to it.
         credentialDraftMoved.push(f.id);
+        if (before.apiKey && !f.apiKey) draftAbandoned.add(f.id);
       }
     }
     // And the forms that are GONE. The loop above walks the survivors, so a
@@ -411,7 +429,9 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     // itself persists nothing, so no save was going to retire it either.
     for (const before of entryForms) {
       if (!before.apiKey) continue;
-      if (!next.some((f) => f.id === before.id)) credentialDraftMoved.push(before.id);
+      if (next.some((f) => f.id === before.id)) continue;
+      credentialDraftMoved.push(before.id);
+      draftAbandoned.add(before.id);
     }
 
     setEntryForms(next);
@@ -419,13 +439,24 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setCredentialDraftGeneration((n) => n + 1);
       setDiscoveredModels((prev) => dropDiscoveriesForEntries(prev, credentialDraftMoved));
     }
-    if (repointed.size === 0 && endpointed.size === 0) return;
+    if (repointed.size === 0 && endpointed.size === 0 && draftAbandoned.size === 0) return;
     setLayerModels((rows) => {
       const out: Record<string, LayerModel> = {};
       for (const [layer, row] of Object.entries(rows)) {
         const id = row.provider_id || DEFAULT_LLM_PROVIDER_ID;
         let edited = row;
         if (repointed.has(id) || endpointed.has(id)) edited = { ...edited, model: '' };
+        // A model chosen from an abandoned draft's list, which is cleared for
+        // the same reason a repointed entry's is: it was picked against
+        // something that no longer holds. Dropping the LIST alone left the
+        // choice behind and the per-layer save enabled, so a model only that
+        // key could reach could still be stored.
+        //
+        // Never the STORED choice, though — that one was reachable before
+        // any of this and is not this edit's business.
+        if (draftAbandoned.has(id) && row.model && row.model !== savedLayerModels[layer]?.model) {
+          edited = { ...edited, model: '' };
+        }
         if (endpointed.has(id) && edited.config?.['wire_override']) {
           const config = { ...edited.config };
           delete config['wire_override'];
@@ -435,7 +466,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       }
       return out;
     });
-  }, [entryForms]);
+  }, [entryForms, savedLayerModels]);
 
   const entries = useMemo(() => entriesFrom(entryForms), [entryForms]);
 
@@ -820,7 +851,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     discoveredModels, reportDiscoveredModels,
     layersByProviderId, validationError, validationTab, save, entries,
     configRevision, hasStoredDefaultModel, modelsTabBlocked, providersTabDirty,
-    credentialsPending, savedLayerModels, credentialDraftGeneration,
+    credentialsPending, savedLayerModels, credentialGeneration,
     liveModels, saveModels, savingModels,
   };
 }

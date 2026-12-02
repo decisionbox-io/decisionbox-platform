@@ -3896,3 +3896,55 @@ func TestGetProjectLLMConfig_SeededDefaultToggles(t *testing.T) {
 		})
 	}
 }
+
+// --- review round 18 --------------------------------------------------
+
+// One comparison for the field name, used by the guard that counts the pin
+// and by the one that reads it.
+//
+// They were two: EqualFold to count, ToLower to canonicalise. EqualFold folds
+// ſ onto s, which ToLower leaves alone, so a pin spelled with a long s was
+// counted as present by the duplicate check and then read as absent — and a
+// conditional write the client asked for became a write held only to the
+// revision the server had just read, which is exactly what a stale editor
+// needs it not to be.
+func TestUpdateProject_APinInAnotherSpellingIsStillAPin(t *testing.T) {
+	// Go's decoder matches field names with its own fold, so these spellings
+	// reach the same field. Whatever the guards do, they must not disagree
+	// with each other about which ones are pins.
+	for _, key := range []string{
+		"IF_LLM_CONFIG_REVISION",
+		"If_Llm_Config_Revision",
+		"if_llm_config_reviſion", // ſ, the long s
+	} {
+		t.Run(key, func(t *testing.T) {
+			repo := newMockProjectRepo()
+			h := NewProjectsHandler(repo, newMockDomainPackRepo())
+			p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+			p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+			if err := repo.Create(context.Background(), p); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if w := putProject(t, h, p.ID, `{"name": "first"}`); w.Code != http.StatusOK {
+				t.Fatalf("first: %s", w.Body.String())
+			}
+			at := getLLMConfig(t, h, p.ID).Revision
+
+			body := fmt.Sprintf(`{"name": "stale", %q: %d}`, key, at-1)
+			if w := putProject(t, h, p.ID, body); w.Code != http.StatusConflict {
+				t.Errorf("status = %d, want 409 — a pin in this spelling was dropped: %s",
+					w.Code, w.Body.String())
+			}
+
+			// And sent twice in two spellings it is still ambiguous, which is
+			// a 400 whichever one the parser would have picked.
+			twice := fmt.Sprintf(`{%q: %d, "if_llm_config_revision": %d}`, key, at, at)
+			if key == "if_llm_config_revision" {
+				return
+			}
+			if w := putProject(t, h, p.ID, twice); w.Code != http.StatusBadRequest {
+				t.Errorf("duplicate pin status = %d, want 400: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}

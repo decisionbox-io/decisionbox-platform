@@ -549,8 +549,9 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// field in another case was merged in memory and then treated as absent
 	// by every guard that asks what was sent — including the one that decides
 	// whether the write may touch the configuration at all, so the response
-	// reported a save that never landed. Only presence is ever read from this
-	// map, so collapsing two spellings onto one key loses nothing.
+	// reported a save that never landed. A guarded name in another spelling is
+	// mapped onto the exact name, by the same comparison the duplicate-pin
+	// check counts with: the two must not disagree about what the body named.
 	var rawSentFields map[string]json.RawMessage
 	_ = json.Unmarshal(bodyBytes, &rawSentFields)
 	if msg := ambiguousLLMConfigRevisionPin(bodyBytes); msg != "" {

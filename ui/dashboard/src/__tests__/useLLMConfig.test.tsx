@@ -1077,7 +1077,7 @@ describe('useLLMConfig — a late answer from an abandoned draft is dropped', ()
         hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'first-draft' })),
       );
     });
-    const startedAt = hook.result.current.credentialDraftGeneration;
+    const startedAt = hook.result.current.credentialGeneration;
     const key = connectionKeyFor(hook.result.current.entries[0]);
 
     // The user abandons the draft while the check is still in flight.
@@ -1103,7 +1103,7 @@ describe('useLLMConfig — a late answer from an abandoned draft is dropped', ()
     const key = connectionKeyFor(hook.result.current.entries[0]);
     act(() => {
       hook.result.current.reportDiscoveredModels(
-        key, [{ id: 'current' } as never], hook.result.current.credentialDraftGeneration,
+        key, [{ id: 'current' } as never], hook.result.current.credentialGeneration,
       );
     });
     expect(hook.result.current.discoveredModels[key]).toHaveLength(1);
@@ -1192,7 +1192,7 @@ describe('useLLMConfig.save — the form is reconciled once, whatever happened',
     act(() => {
       hook.result.current.reportDiscoveredModels(
         defaultKey, [{ id: 'what-the-old-key-saw' } as never],
-        hook.result.current.credentialDraftGeneration,
+        hook.result.current.credentialGeneration,
       );
     });
     const generationBefore = hook.result.current.savedGeneration;
@@ -1474,5 +1474,107 @@ describe('useLLMConfig.save — a connection that needs no credential cannot sta
     expect(hook.result.current.credentialsPending).not.toContain('default');
     // And the per-layer tab is usable again, which is the point.
     expect(hook.result.current.liveModels.connectionReady('default')).toBe(true);
+  });
+});
+
+// --- review round 18 --------------------------------------------------
+
+// Dropping the LIST is not the same as dropping the CHOICE. A model picked
+// from what a typed replacement key could reach survived the key being
+// cleared, the per-layer Save came back enabled, and that model — which only
+// the abandoned key could reach — could then be stored.
+describe('useLLMConfig — abandoning a credential draft takes the choices made under it', () => {
+  it('clears a model picked from the draft\'s list and keeps the stored one', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-replacement-key' })),
+      );
+    });
+    const key = connectionKeyFor(hook.result.current.entries[0]);
+    act(() => {
+      hook.result.current.reportDiscoveredModels(key, [{ id: 'only-the-new-key-serves-this' } as never]);
+    });
+    // Picked from that list, on the per-layer tab.
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        exploration: { provider_id: 'default', model: 'only-the-new-key-serves-this' },
+      });
+    });
+
+    // Give up on the key.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: '' })),
+      );
+    });
+
+    expect(hook.result.current.layerModels['exploration']?.model).toBe('');
+    // The stored choice was reachable before any of this and is not the
+    // credential edit's business.
+    expect(hook.result.current.layerModels['default']?.model).toBe('opus');
+  });
+
+  it('keeps a choice while the key is still being edited', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-replacement-ke' })),
+      );
+    });
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        exploration: { provider_id: 'default', model: 'served-by-the-new-key' },
+      });
+    });
+    // One more character: this key is the one the next save writes, so a
+    // model chosen under it is still the model being chosen.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-replacement-key' })),
+      );
+    });
+
+    expect(hook.result.current.layerModels['exploration']?.model).toBe('served-by-the-new-key');
+  });
+});
+
+// One token for "the credential a list was fetched with", because there are
+// two events and a request can only be stamped with what it is given. A
+// check against the STORED connection, still in flight when its entry was
+// removed and saved, was stamped with the draft generation — which a removal
+// with no typed key does not move — so its late answer refilled the cache
+// the save had just evicted, for a credential the server had cleared.
+describe('useLLMConfig — a late answer does not survive a removal', () => {
+  it('rejects it when the stored credential moved, not only the draft', async () => {
+    const hook = await loadedWith({
+      ...CONFIGURED,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: { region: 'eu-west-1' } },
+      ],
+    });
+    // A check against the stored connection: no typed key, so the draft
+    // generation is not involved at all.
+    const startedAt = hook.result.current.credentialGeneration;
+    const key = connectionKeyFor(hook.result.current.entries.find((e) => e.id === 'cheap')!);
+
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.filter((f) => f.id !== 'cheap'),
+      );
+    });
+    await act(async () => { await hook.result.current.save(); });
+
+    // The answer arrives now, from before the removal.
+    act(() => {
+      hook.result.current.reportDiscoveredModels(
+        key, [{ id: 'reached-with-the-cleared-key' } as never], startedAt,
+      );
+    });
+
+    expect(hook.result.current.discoveredModels[key]).toBeUndefined();
   });
 });
