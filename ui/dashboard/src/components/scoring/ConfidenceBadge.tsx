@@ -32,8 +32,22 @@ export function ConfidenceBadge({
 }) {
   const meta = confidenceMeta(scoring.confidence_band);
 
+  // flip is OFF on this card, and that is about the control inside it.
+  // Expanding "Show the calculation" makes the card taller; a card that then
+  // flips above the badge moves out from under the pointer, and the next pixel
+  // of movement closes it and resets the disclosure. `shift` keeps it on
+  // screen instead. The container is still the wrong one for a control -- see
+  // decisionbox-io/decisionbox-platform#621 -- but it no longer moves while
+  // someone is reading it.
   return (
-    <HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
+    <HoverCard
+      width="auto"
+      shadow="md"
+      withinPortal
+      position="bottom-start"
+      openDelay={120}
+      middlewares={{ flip: false, shift: true }}
+    >
       <HoverCard.Target>
         <span style={{ display: 'inline-flex', alignItems: 'center', cursor: 'help' }}>
           <Badge

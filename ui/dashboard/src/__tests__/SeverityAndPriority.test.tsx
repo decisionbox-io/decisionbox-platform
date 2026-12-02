@@ -347,7 +347,7 @@ describe('ScoringBreakdown, severity axis', () => {
     // weight moved nothing and the sentence claims no direction -- which is
     // what the calculation below it shows.
     expect(screen.getByTestId('severity-weight-words')).toHaveTextContent(
-      'This project counts support ticket driven findings 2×.',
+      'Scored with support ticket driven findings counted 2×.',
     );
     // The multiplier form is not on the default card.
     expect(screen.queryByText(/× 2 weight/)).not.toBeInTheDocument();
@@ -397,12 +397,12 @@ describe('ScoringBreakdown, severity axis', () => {
     const scoring = shareBanded({ area_weight: 1.5, weight_source: { kind: 'area_override' } });
     const { unmount } = wrap(<ScoringBreakdown scoring={scoring} axis="severity" analysisArea="payment-failure-analysis" />);
     expect(screen.getByTestId('severity-weight-words'))
-      .toHaveTextContent('This project counts payment failure analysis findings 1.5×');
+      .toHaveTextContent('Scored with payment failure analysis findings counted 1.5×');
     unmount();
 
     wrap(<ScoringBreakdown scoring={scoring} axis="severity" />);
     expect(screen.getByTestId('severity-weight-words'))
-      .toHaveTextContent('This project counts this analysis area findings 1.5×');
+      .toHaveTextContent('Scored with this analysis area findings counted 1.5×');
   });
 });
 
@@ -740,7 +740,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
   // it says a different thing per band -- which is the half the priority
   // sentence deliberately does not carry.
   it.each([
-    ['low', 'the evidence behind it is weak'],
+    ['low', 'The evidence behind this is weak.'],
     ['unverifiable', 'Nothing in the cited evidence could check this finding'],
   ])('the confidence card distinguishes the %s band', (band, sentence) => {
     wrap(<ScoringBreakdown

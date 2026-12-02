@@ -265,7 +265,7 @@ describe('severityWords', () => {
 describe('weightWords', () => {
   it('states a weight as the business fact, humanising the id', () => {
     expect(weightWords(2, { kind: 'category', category: 'support-ticket-driven' }, undefined, 0.25, 0.5))
-      .toBe('This project counts support ticket driven findings 2×, which raised its severity.');
+      .toBe('Scored with support ticket driven findings counted 2×, which raised its severity.');
   });
 
   // What the weight did to THIS finding, never how it ranks against others.
@@ -275,7 +275,7 @@ describe('weightWords', () => {
   // The direction comes from the STORED numbers, never from the multiplier.
   it('says what the weight did, read from the magnitude and the score', () => {
     expect(weightWords(0.5, { kind: 'category', category: 'engagement' }, undefined, 0.6, 0.3))
-      .toBe('This project counts engagement findings 0.5×, which lowered its severity.');
+      .toBe('Scored with engagement findings counted 0.5×, which lowered its severity.');
     expect(weightWords(3, { kind: 'category', category: 'compliance' }, undefined, 0.25, 0.75))
       .toMatch(/raised its severity/);
     for (const w of [0.5, 2, 3]) {
@@ -290,25 +290,38 @@ describe('weightWords', () => {
   // thing this card must not do.
   it('claims no direction when the score did not move', () => {
     expect(weightWords(2, { kind: 'category', category: 'compliance' }, undefined, 1, 1))
-      .toBe('This project counts compliance findings 2×.');
+      .toBe('Scored with compliance findings counted 2×.');
     // Nor when the move vanishes into the two decimals both are shown at.
     // The engine stores both rounded to 2dp, so this is a guard against a
     // future caller handing over unrounded values rather than a case the
     // current data produces.
     expect(weightWords(1.01, { kind: 'category', category: 'compliance' }, undefined, 0.5, 0.502))
-      .toBe('This project counts compliance findings 1.01×.');
+      .toBe('Scored with compliance findings counted 1.01×.');
   });
 
   it('claims no direction when the caller has no stored values to read', () => {
     expect(weightWords(2, { kind: 'category', category: 'compliance' }))
-      .toBe('This project counts compliance findings 2×.');
+      .toBe('Scored with compliance findings counted 2×.');
+  });
+
+  // "Scored with", not "this project counts". The weight comes off the
+  // document and a stored score keeps the weight its run pinned -- so after an
+  // admin drops compliance from 2x to 0.5x, an older finding still carries 2x
+  // and a sentence about what the project counts would be false about the
+  // project.
+  it('describes what was applied to this finding, not current policy', () => {
+    for (const w of [0.5, 2, 3]) {
+      const got = weightWords(w, { kind: 'category', category: 'compliance' }, undefined, 0.3, 0.6);
+      expect(got).toMatch(/^Scored with /);
+      expect(got).not.toMatch(/This project counts/);
+    }
   });
 
   it('names the area for an override, and degrades without one', () => {
     expect(weightWords(1.5, { kind: 'area_override' }, 'payment-failure-analysis', 0.4, 0.6))
-      .toBe('This project counts payment failure analysis findings 1.5×, which raised its severity.');
+      .toBe('Scored with payment failure analysis findings counted 1.5×, which raised its severity.');
     expect(weightWords(1.5, { kind: 'area_override' }, undefined, 0.4, 0.6))
-      .toBe('This project counts this analysis area findings 1.5×, which raised its severity.');
+      .toBe('Scored with this analysis area findings counted 1.5×, which raised its severity.');
   });
 
   it('says nothing when nothing is weighted', () => {
@@ -331,10 +344,19 @@ describe('weightWords', () => {
 
 describe('confidenceWords', () => {
   it('says how much to trust the finding, per band', () => {
-    expect(confidenceWords('high')).toMatch(/the evidence behind it is strong/);
-    expect(confidenceWords('medium')).toMatch(/the evidence behind it is mixed/);
-    expect(confidenceWords('low')).toMatch(/the evidence behind it is weak/);
+    expect(confidenceWords('high')).toBe('The evidence behind this is strong.');
+    expect(confidenceWords('medium')).toBe('The evidence behind this is mixed.');
+    expect(confidenceWords('low')).toBe('The evidence behind this is weak.');
     expect(confidenceWords('unverifiable')).toMatch(/could check this finding/);
+  });
+
+  // Not even "checked against your warehouse rows", which is what the issue's
+  // own suggested copy said. A `partial` verdict can come back for a malformed
+  // verdict with NO row read at all, and an undocked partial scores 55% --
+  // Medium. The three scored bands therefore claim nothing about a check
+  // having happened.
+  it.each(['high', 'medium', 'low'])('does not claim a row check happened for %s', (band) => {
+    expect(confidenceWords(band)).not.toMatch(/checked|rows|re-ran/i);
   });
 
   // Each sentence is about the BAND and says nothing about what the checks
@@ -380,7 +402,18 @@ describe('dockWords', () => {
     const got = dockWords([dock('degraded_evidence')]);
     expect(got).toEqual(['The rows behind it were not a clean answer to the question asked, so the check was weaker than usual.']);
     expect(got.join(' ')).not.toMatch(/figures/);
-    expect(dockWords([dock('sample_ended_early')])).toEqual(got);
+  });
+
+  // An exhausted sample gets its own sentence. Running past the end of the
+  // rows kept from a step says nothing about the quality of the rows that WERE
+  // kept -- they may answer the query perfectly; there were not enough of them
+  // to finish on. Sharing the row-quality wording sent a reader looking for a
+  // source problem the engine never reported.
+  it('does not call an exhausted sample a degraded source', () => {
+    const got = dockWords([dock('sample_ended_early')]);
+    expect(got).toEqual(['The check ran past the end of the rows kept from that step, so part of it could not be finished.']);
+    expect(got[0]).not.toMatch(/not a clean answer/);
+    expect(got).not.toEqual(dockWords([dock('degraded_evidence')]));
   });
 
   it('describes a refuted claim as a claim, which is neither of the other two', () => {
@@ -390,9 +423,10 @@ describe('dockWords', () => {
 
   it('says one line per kind a document actually carries', () => {
     const got = dockWords([
-      dock('refuted_arithmetic'), dock('degraded_evidence'), dock('refuted_quantifier'),
+      dock('refuted_arithmetic'), dock('degraded_evidence'),
+      dock('sample_ended_early'), dock('refuted_quantifier'),
     ]);
-    expect(got).toHaveLength(3);
+    expect(got).toHaveLength(4);
     expect(got[0]).toMatch(/^Some of the figures/);
   });
 

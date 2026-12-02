@@ -228,12 +228,17 @@ export function weightWords(
     else if (to < from) effect = ', which lowered its severity';
   }
 
+  // Phrased as what was applied WHEN THIS WAS SCORED, not as what the project
+  // counts now. The weight comes off the document, and a stored score keeps
+  // the weight its run was pinned with -- so after an admin drops compliance
+  // from 2x to 0.5x, an older finding still carries 2x and "this project
+  // counts compliance findings 2x" would be a false claim about the project.
   if (source?.kind === 'area_override') {
     const area = areaName ? humaniseId(areaName) : 'this analysis area';
-    return `This project counts ${area} findings ${times}${effect}.`;
+    return `Scored with ${area} findings counted ${times}${effect}.`;
   }
   if (source?.kind === 'category' && source.category) {
-    return `This project counts ${humaniseId(source.category)} findings ${times}${effect}.`;
+    return `Scored with ${humaniseId(source.category)} findings counted ${times}${effect}.`;
   }
   return '';
 }

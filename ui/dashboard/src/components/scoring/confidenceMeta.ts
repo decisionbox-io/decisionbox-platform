@@ -113,15 +113,21 @@ export function formatDock(amount: number): string {
 //   - a Medium score is reachable from a confirmed verdict that took
 //     evidence-quality deductions, so "some of it unconfirmed" is false there;
 //   - a Low score is reachable from a partial verdict docked twice with
-//     nothing refuted, so "contradicts" is false there.
+//     nothing refuted, so "contradicts" is false there;
+//   - and a `partial` verdict can come back for a malformed verdict with no
+//     row read at ALL, which scores 55% and lands in Medium -- so even "checked
+//     against your warehouse rows" is not safe to say from the band. The
+//     issue's own suggested copy ("we re-ran this finding's claims against
+//     your warehouse rows and...") asserts exactly that, and three review
+//     rounds established the band cannot carry it.
 //
 // The document already says what happened, in its stored verdict and in each
 // deduction's own label, and the calculation shows both. The band's job here
 // is to say how much weight to put on it.
 const BAND_SENTENCE: Record<string, string> = {
-  high: 'Checked against your warehouse rows, and the evidence behind it is strong.',
-  medium: 'Checked against your warehouse rows, and the evidence behind it is mixed.',
-  low: 'Checked against your warehouse rows, and the evidence behind it is weak.',
+  high: 'The evidence behind this is strong.',
+  medium: 'The evidence behind this is mixed.',
+  low: 'The evidence behind this is weak.',
   unverifiable: 'Nothing in the cited evidence could check this finding, so we cannot say either way.',
   // `not_confirmed` is deliberately absent. Nothing has checked the finding,
   // and NoValidationCard already owns that case with its "Run validation"
@@ -143,13 +149,19 @@ export function confidenceWords(band: string | undefined): string {
 // count. Counting every dock into one sentence would report a figure failure
 // for a document whose figures all held.
 const FIGURE_DOCKS = new Set(['refuted_arithmetic', 'unresolved_figure']);
-const ROW_DOCKS = new Set(['degraded_evidence', 'sample_ended_early']);
+const ROW_DOCKS = new Set(['degraded_evidence']);
+const SAMPLE_DOCKS = new Set(['sample_ended_early']);
 const CLAIM_DOCKS = new Set(['refuted_quantifier']);
 
 const FIGURE_SENTENCE =
   'Some of the figures it cites could not be confirmed.';
 const ROW_SENTENCE =
   'The rows behind it were not a clean answer to the question asked, so the check was weaker than usual.';
+// Its own sentence, not the row one: running past the end of a retained sample
+// says nothing about the quality of the rows that WERE kept. They may answer
+// the query perfectly; there were simply not enough of them to finish on.
+const SAMPLE_SENTENCE =
+  'The check ran past the end of the rows kept from that step, so part of it could not be finished.';
 const CLAIM_SENTENCE =
   'A claim it makes about rank, count or trend does not hold over the rows it cites.';
 
@@ -175,10 +187,12 @@ export function dockWords(docks: ConfidenceDock[] | undefined): string[] {
   // not on the document to count.
   if (docks.some((d) => FIGURE_DOCKS.has(d.code))) out.push(FIGURE_SENTENCE);
   if (docks.some((d) => ROW_DOCKS.has(d.code))) out.push(ROW_SENTENCE);
+  if (docks.some((d) => SAMPLE_DOCKS.has(d.code))) out.push(SAMPLE_SENTENCE);
   if (docks.some((d) => CLAIM_DOCKS.has(d.code))) out.push(CLAIM_SENTENCE);
 
   for (const d of docks) {
-    if (FIGURE_DOCKS.has(d.code) || ROW_DOCKS.has(d.code) || CLAIM_DOCKS.has(d.code)) continue;
+    if (FIGURE_DOCKS.has(d.code) || ROW_DOCKS.has(d.code) || SAMPLE_DOCKS.has(d.code)
+      || CLAIM_DOCKS.has(d.code)) continue;
     if (d.label) out.push(d.label);
   }
   return out;
