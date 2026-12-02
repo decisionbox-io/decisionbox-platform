@@ -13,7 +13,7 @@
 // rendered as a legacy value, never re-read as a tier.
 
 import type { StatusTone } from '@/components/validation/statusMeta';
-import type { SeverityBand, SeverityDriver, SeverityFigure } from '@/lib/api';
+import type { Scoring, SeverityBand, SeverityDriver, SeverityFigure } from '@/lib/api';
 
 export interface SeverityMeta {
   label: string;
@@ -201,7 +201,9 @@ export function humaniseId(id: string): string {
  */
 export function weightWords(
   weight: number | undefined,
-  source: { kind?: string; category?: string } | undefined,
+  // The API's own type, not a second copy of its shape: a redeclared
+  // `{ kind?, category? }` goes stale silently when the served shape changes.
+  source: Scoring['weight_source'],
   areaName?: string,
   /**
    * The stored magnitude and severity score, where the caller has them. The

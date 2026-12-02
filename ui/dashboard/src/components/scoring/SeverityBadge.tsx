@@ -40,22 +40,8 @@ export function SeverityBadge({
   const driver = driverSummary(scoring.severity_driver);
   const unquantified = notQuantified(scoring.severity_driver);
 
-  // flip is OFF on this card, and that is about the control inside it.
-  // Expanding "Show the calculation" makes the card taller; a card that then
-  // flips above the badge moves out from under the pointer, and the next pixel
-  // of movement closes it and resets the disclosure. `shift` keeps it on
-  // screen instead. The container is still the wrong one for a control -- see
-  // decisionbox-io/decisionbox-platform#621 -- but it no longer moves while
-  // someone is reading it.
   return (
-    <HoverCard
-      width="auto"
-      shadow="md"
-      withinPortal
-      position="bottom-start"
-      openDelay={120}
-      middlewares={{ flip: false, shift: true }}
-    >
+<HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
       <HoverCard.Target>
         {/* The figure sits UNDER the band, not beside it. Beside, the two
             compete for one column's width in a list whose rows are already

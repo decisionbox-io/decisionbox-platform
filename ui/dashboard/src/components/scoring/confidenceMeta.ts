@@ -155,13 +155,19 @@ const CLAIM_DOCKS = new Set(['refuted_quantifier']);
 
 const FIGURE_SENTENCE =
   'Some of the figures it cites could not be confirmed.';
+// No "check" in it: `degraded_evidence` is charged from a source's own
+// quality caveats, which a step reports whether or not validation ran at all.
+// A finding whose validation was disabled or skipped at the budget cap shows
+// "Confidence: Not confirmed" and can still carry this deduction, so a
+// sentence about a check being weaker would describe something that never
+// happened. It describes the rows.
 const ROW_SENTENCE =
-  'The rows behind it were not a clean answer to the question asked, so the check was weaker than usual.';
+  'A source reported that the rows behind it are not a clean answer to the question asked.';
 // Its own sentence, not the row one: running past the end of a retained sample
 // says nothing about the quality of the rows that WERE kept. They may answer
 // the query perfectly; there were simply not enough of them to finish on.
 const SAMPLE_SENTENCE =
-  'The check ran past the end of the rows kept from that step, so part of it could not be finished.';
+  'Reading went past the end of the rows kept from that step, so part of it could not be finished.';
 const CLAIM_SENTENCE =
   'A claim it makes about rank, count or trend does not hold over the rows it cites.';
 

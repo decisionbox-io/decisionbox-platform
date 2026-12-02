@@ -299,6 +299,15 @@ describe('weightWords', () => {
       .toBe('Scored with compliance findings counted 1.01×.');
   });
 
+  // A legal weight of 0.01 on a magnitude of 0.25 scores 0.00, and Go omits a
+  // zero float -- so the score arrives ABSENT, not unscored. The caller reads
+  // it as zero on a document that has a severity band, and the sentence has to
+  // report the drop the calculation prints as 0.00.
+  it('reports a weight that took severity to zero', () => {
+    expect(weightWords(0.01, { kind: 'category', category: 'engagement' }, undefined, 0.25, 0))
+      .toBe('Scored with engagement findings counted 0.01×, which lowered its severity.');
+  });
+
   it('claims no direction when the caller has no stored values to read', () => {
     expect(weightWords(2, { kind: 'category', category: 'compliance' }))
       .toBe('Scored with compliance findings counted 2×.');
@@ -400,9 +409,20 @@ describe('dockWords', () => {
 
   it('describes a row-quality deduction as what it is, and counts no figures', () => {
     const got = dockWords([dock('degraded_evidence')]);
-    expect(got).toEqual(['The rows behind it were not a clean answer to the question asked, so the check was weaker than usual.']);
+    expect(got).toEqual(['A source reported that the rows behind it are not a clean answer to the question asked.']);
     expect(got.join(' ')).not.toMatch(/figures/);
   });
+
+  // No deduction sentence says a CHECK happened. `degraded_evidence` comes
+  // from a source's own quality caveats, which a step reports whether or not
+  // validation ran -- so a finding whose validation was disabled or skipped
+  // at the budget cap carries this deduction under "Confidence: Not
+  // confirmed", where a sentence about a weaker check describes nothing real.
+  it.each(['degraded_evidence', 'sample_ended_early', 'refuted_quantifier', 'refuted_arithmetic'])(
+    'does not claim a check happened for %s', (code) => {
+      expect(dockWords([dock(code)])[0]).not.toMatch(/\bcheck was|\bthe check\b/i);
+    },
+  );
 
   // An exhausted sample gets its own sentence. Running past the end of the
   // rows kept from a step says nothing about the quality of the rows that WERE
@@ -411,7 +431,7 @@ describe('dockWords', () => {
   // source problem the engine never reported.
   it('does not call an exhausted sample a degraded source', () => {
     const got = dockWords([dock('sample_ended_early')]);
-    expect(got).toEqual(['The check ran past the end of the rows kept from that step, so part of it could not be finished.']);
+    expect(got).toEqual(['Reading went past the end of the rows kept from that step, so part of it could not be finished.']);
     expect(got[0]).not.toMatch(/not a clean answer/);
     expect(got).not.toEqual(dockWords([dock('degraded_evidence')]));
   });

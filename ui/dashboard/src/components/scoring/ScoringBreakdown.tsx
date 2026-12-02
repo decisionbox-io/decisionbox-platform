@@ -119,9 +119,12 @@ function PrioritySummary({ scoring }: { scoring: Scoring }) {
 function SeveritySummary({ scoring, analysisArea }: { scoring: Scoring; analysisArea?: string }) {
   const meta = severityMeta(scoring.severity_band);
   const driver = severityWords(scoring.severity_driver);
+  // Both default to 0 here for the same reason the derivation does: this
+  // section only renders for a document with a severity band, and on such a
+  // document an absent score is a zero one.
   const weight = weightWords(
     scoring.area_weight, scoring.weight_source, analysisArea,
-    scoring.magnitude_score, scoring.severity_score,
+    scoring.magnitude_score ?? 0, scoring.severity_score ?? 0,
   );
   return (
     <>
@@ -155,6 +158,12 @@ function SeverityDerivation({ scoring, engine, reason }: {
   reason: boolean;
 }) {
   const meta = severityMeta(scoring.severity_band);
+  // `?? 0` on a document that HAS a severity band, which is the only shape
+  // this section renders. Go omits a zero float, so a legal weight of 0.01 on
+  // a magnitude of 0.25 scores 0.00 and arrives as an ABSENT field -- not as
+  // an unscored document. Reading it as undefined made the summary claim no
+  // direction for a weight that took severity to nothing, while the
+  // calculation beside it printed 0.00.
   const magnitude = scoring.magnitude_score ?? 0;
   const weight = scoring.area_weight ?? 1;
   const final = scoring.severity_score ?? 0;
@@ -337,7 +346,18 @@ function Disclosure({ children }: { children: React.ReactNode }) {
           </Text>
         </Group>
       </UnstyledButton>
-      {open && <Stack gap={6} mt={6}>{children}</Stack>}
+      {/* BOUNDED rather than unbounded, and that is what lets the card keep
+          its collision handling. An expanded derivation can be taller than
+          the space below a badge near the bottom of the viewport; a card that
+          grows without limit either overflows the screen or has to be stopped
+          from flipping, and stopping the flip puts the control itself
+          off-screen. Capped and scrollable, the card changes height by a
+          bounded amount, so a flip on initial placement is enough.
+          The container is still the wrong one for a control -- see
+          decisionbox-io/decisionbox-platform#621. */}
+      {open && (
+        <Stack gap={6} mt={6} style={{ maxHeight: '45vh', overflowY: 'auto' }}>{children}</Stack>
+      )}
     </>
   );
 }
