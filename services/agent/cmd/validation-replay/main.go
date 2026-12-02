@@ -954,6 +954,15 @@ type LayerReport struct {
 	// consequence meant naming the wrong one for two providers out of three;
 	// naming the configuration is right for all of them, and a reader who
 	// knows the provider can draw the rest.
+	//
+	// KNOWN LIMITATION, and a deliberate one: where a provider does supply a
+	// default, the report does not name the model that actually produced the
+	// verdict. Learning it would mean this file holding a second copy of
+	// every provider's defaulting behaviour — which is exactly the inference
+	// that produced the wrong field name above, and three others in this
+	// report besides. The flag says the input was not configured; it does
+	// not claim to identify the model, and the honest version of that is a
+	// provider exposing its resolved model, not a table maintained here.
 	ModelNotConfigured bool `json:"model_not_configured,omitempty"`
 	// Ran is false for a half this --mode did not exercise, or a refuter
 	// disabled by configuration. Its budget is still reported, because the

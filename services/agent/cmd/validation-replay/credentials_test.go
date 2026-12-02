@@ -366,10 +366,20 @@ func TestReplayModelCaps_ClampsTheOverrideToTheCatalogue(t *testing.T) {
 // `catalog` for everything.
 func TestReplayModelCaps_ReportsWhereTheCapCameFrom(t *testing.T) {
 	const catalogued = "mistral.mistral-large-2407-v1:0"
-	catalogCap := gollm.GetMaxOutputTokens("bedrock", catalogued)
-	if catalogCap <= 0 {
-		t.Skipf("premise: need a catalogued model, got %d", catalogCap)
+	// Checked against the catalog ENTRY, not GetMaxOutputTokens, which
+	// answers with a fallback for a model it has never heard of — so a
+	// positive result proves nothing about the fixture. Same reason the
+	// clamp test above does it this way, and the repository's guide
+	// disallows skipping a unit test regardless.
+	meta, ok := gollm.GetProviderMeta("bedrock")
+	if !ok {
+		t.Fatal("premise: the bedrock provider is not registered")
 	}
+	entry, found := meta.FindModel(catalogued)
+	if !found || entry.MaxOutputTokens <= 0 {
+		t.Fatalf("premise: %q has no catalogued output cap; pick a fixture that does", catalogued)
+	}
+	catalogCap := entry.MaxOutputTokens
 
 	t.Run("a live reading wins and is named", func(t *testing.T) {
 		p := &countingProvider{Provider: reportingProvider{out: 9999}}

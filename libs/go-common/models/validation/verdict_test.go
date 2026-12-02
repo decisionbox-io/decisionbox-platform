@@ -177,12 +177,20 @@ func TestCombineNilRefuterDisabled(t *testing.T) {
 // matrix size the plan documents (128 cells), so a future Status added
 // without updating allStatuses won't silently shrink the test.
 //
-// The first assertion is the one that matters, and it is a SET comparison
-// against what IsKnown accepts, not a count: a ninth status added to the
-// canonical set grows the matrix automatically, and a ninth status added to
-// IsKnown by any other route fails here. Pinning the count alone is what let
-// skipped_duplicate slip through — the guard passed because the number it
-// pinned was still the number it had been told to expect.
+// What this guard does and does not do, stated exactly, because its previous
+// comment claimed more than it delivers.
+//
+// It DOES catch a status being removed from the canonical set, or replaced by
+// a duplicate of another — the shape that would silently shrink the matrix
+// while IsKnown quietly stopped accepting something — and it pins the matrix
+// size against the figure the architecture note documents.
+//
+// It does NOT catch a ninth status that some future change teaches IsKnown to
+// accept WITHOUT adding it to KnownStatuses(), because both enumerations here
+// read from that one list. The protection against that is structural rather
+// than assertional: IsKnown is implemented by walking knownStatuses, so there
+// is no second place to add one. If that ever stops being true, this guard
+// will not notice, and the list below is the inventory to extend.
 //
 // The size assertion is kept as a separate check on the figure the
 // architecture note documents, so the prose and the test cannot disagree
