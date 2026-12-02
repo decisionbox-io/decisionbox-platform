@@ -207,10 +207,13 @@ describe('the "How this was scored" breakdown', () => {
     expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Medium');
     expect(screen.getByTestId('confidence-words'))
       .toHaveTextContent('The evidence behind this is mixed.');
-    // Two figure docks, described as figures and with no count: the engine
-    // charges one deduction however many figures failed.
+    // Two deductions, two sentences, each about what IT is -- a refuted
+    // figure need not be one the finding quotes, an unresolved reference is
+    // counted off the prose that ships, and neither carries a count.
     expect(screen.getByTestId('confidence-dock-words-0'))
-      .toHaveTextContent('Some of the figures it cites could not be confirmed.');
+      .toHaveTextContent('A figure behind it did not reproduce when it was re-checked.');
+    expect(screen.getByTestId('confidence-dock-words-1'))
+      .toHaveTextContent('It refers to a number that was never supplied.');
 
     for (const id of ['scoring-base', 'scoring-final', 'scoring-cutoff', 'scoring-engine']) {
       expect(screen.queryByTestId(id)).not.toBeInTheDocument();

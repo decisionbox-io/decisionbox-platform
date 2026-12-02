@@ -400,71 +400,58 @@ describe('confidenceWords', () => {
 describe('dockWords', () => {
   const dock = (code: string) => ({ code, label: `LABEL-${code}`, amount: 0.1 });
 
-  // "Some", with no count, and that is not vagueness: a dock is not a figure.
-  // The engine charges ONE refuted_arithmetic deduction however many of a
-  // document's figures failed to reproduce, and ONE unresolved_figure however
-  // many references went unsupplied -- so counting docks would report "1 of
-  // the figures" for a document with three broken ones, and the number of
-  // affected figures is not on the document to count.
-  it('describes the figure deductions without claiming a count', () => {
-    const one = dockWords([dock('refuted_arithmetic')]);
-    expect(one).toEqual(['Some of the figures it cites could not be confirmed.']);
-    expect(dockWords([dock('refuted_arithmetic'), dock('unresolved_figure')])).toEqual(one);
-    expect(one[0]).not.toMatch(/\d/);
+  // One sentence per kind, each describing what that deduction is ABOUT. A
+  // shared sentence was wrong for three of these in turn, so each case is
+  // pinned with the reason.
+  it.each([
+    // A refuted figure need NOT be one the finding quotes: the scoring phase
+    // passes every figure verdict whole, deliberately. "The figures it cites"
+    // cast doubt on numbers the reader can see when the failure was elsewhere.
+    ['refuted_arithmetic', 'A figure behind it did not reproduce when it was re-checked.'],
+    // This one IS counted off the prose that ships, so it alone earns "refers".
+    ['unresolved_figure', 'It refers to a number that was never supplied.'],
+    // Charged from a source's own quality caveats, which a step reports
+    // whether or not validation ran -- so it says nothing about a check.
+    ['degraded_evidence', 'A source reported that the rows behind it are not a clean answer to the question asked.'],
+    // A read going past the retained rows. A validator can hit this and still
+    // finish through another query; the engine pairs the flag with a CONFIRMED
+    // verdict in its own test, so the sentence ends at the sample limit.
+    ['sample_ended_early', 'Reading went past the end of the rows kept from that step.'],
+    ['refuted_quantifier', 'A claim it makes about rank, count or trend does not hold over the rows it cites.'],
+  ])('describes %s as what it is about', (code, sentence) => {
+    expect(dockWords([dock(code)])).toEqual([sentence]);
   });
 
-  it('describes a row-quality deduction as what it is, and counts no figures', () => {
-    const got = dockWords([dock('degraded_evidence')]);
-    expect(got).toEqual(['A source reported that the rows behind it are not a clean answer to the question asked.']);
-    expect(got.join(' ')).not.toMatch(/figures/);
+  it('reserves "cites"/"refers" for the deduction counted off the prose', () => {
+    expect(dockWords([dock('refuted_arithmetic')])[0]).not.toMatch(/cites|refers/);
+    expect(dockWords([dock('unresolved_figure')])[0]).toMatch(/refers/);
   });
 
-  // No deduction sentence says a CHECK happened. `degraded_evidence` comes
-  // from a source's own quality caveats, which a step reports whether or not
-  // validation ran -- so a finding whose validation was disabled or skipped
-  // at the budget cap carries this deduction under "Confidence: Not
-  // confirmed", where a sentence about a weaker check describes nothing real.
   it.each(['degraded_evidence', 'sample_ended_early', 'refuted_quantifier', 'refuted_arithmetic'])(
-    'does not claim a check happened for %s', (code) => {
-      expect(dockWords([dock(code)])[0]).not.toMatch(/\bcheck was|\bthe check\b/i);
+    'does not claim a check happened or failed for %s', (code) => {
+      expect(dockWords([dock(code)])[0]).not.toMatch(/\bcheck was|\bthe check\b|could not be finished/i);
     },
   );
 
-  // An exhausted sample gets its own sentence. Running past the end of the
-  // rows kept from a step says nothing about the quality of the rows that WERE
-  // kept -- they may answer the query perfectly; there were not enough of them
-  // to finish on. Sharing the row-quality wording sent a reader looking for a
-  // source problem the engine never reported.
-  it('does not call an exhausted sample a degraded source', () => {
-    const got = dockWords([dock('sample_ended_early')]);
-    expect(got).toEqual(['Reading went past the end of the rows kept from that step, so part of it could not be finished.']);
-    expect(got[0]).not.toMatch(/not a clean answer/);
-    expect(got).not.toEqual(dockWords([dock('degraded_evidence')]));
+  // No count, ever: the engine charges ONE deduction per kind however many
+  // figures or references were affected, so a number here would be invented.
+  it('carries no count', () => {
+    for (const code of ['refuted_arithmetic', 'unresolved_figure', 'degraded_evidence']) {
+      expect(dockWords([dock(code)])[0]).not.toMatch(/\d/);
+    }
   });
 
-  it('describes a refuted claim as a claim, which is neither of the other two', () => {
-    expect(dockWords([dock('refuted_quantifier')]))
-      .toEqual(['A claim it makes about rank, count or trend does not hold over the rows it cites.']);
-  });
-
-  it('says one line per kind a document actually carries', () => {
+  it('says one line per kind, in the engine\'s dock order, with no repeats', () => {
     const got = dockWords([
-      dock('refuted_arithmetic'), dock('degraded_evidence'),
-      dock('sample_ended_early'), dock('refuted_quantifier'),
+      dock('sample_ended_early'), dock('degraded_evidence'), dock('degraded_evidence'),
+      dock('refuted_quantifier'), dock('refuted_arithmetic'),
     ]);
     expect(got).toHaveLength(4);
-    expect(got[0]).toMatch(/^Some of the figures/);
-  });
-
-  // Two caveats of one kind are two docks, and the engine charges them
-  // separately -- but they are one row-quality fact, so one sentence.
-  it('does not repeat a sentence for two docks of the same kind', () => {
-    expect(dockWords([dock('degraded_evidence'), dock('degraded_evidence')])).toHaveLength(1);
+    expect(got[0]).toMatch(/^A figure behind it/);
+    expect(got[1]).toMatch(/^A claim it makes/);
   });
 
   it('falls back to the engine label for a code this build does not know', () => {
-    // A newer engine's deduction is not dropped silently, and it is not
-    // described by a sentence written for a different one either.
     expect(dockWords([dock('some_newer_dock')])).toEqual(['LABEL-some_newer_dock']);
   });
 

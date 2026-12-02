@@ -141,65 +141,63 @@ export function confidenceWords(band: string | undefined): string {
   return BAND_SENTENCE[band] ?? '';
 }
 
-// The five deductions the engine charges, grouped by what they are ABOUT.
+// The five deductions the engine charges, each described by what it is
+// actually about. One shared sentence was wrong for three of them in turn,
+// and each round of that is recorded here so the next edit has the cases:
 //
-// The grouping is the point. "<n> of the figures it cites could not be
-// confirmed" is true of two of them and false of the other three: a withheld
-// row sample is not a figure, and neither is a refuted claim about rank or
-// count. Counting every dock into one sentence would report a figure failure
-// for a document whose figures all held.
-const FIGURE_DOCKS = new Set(['refuted_arithmetic', 'unresolved_figure']);
-const ROW_DOCKS = new Set(['degraded_evidence']);
-const SAMPLE_DOCKS = new Set(['sample_ended_early']);
-const CLAIM_DOCKS = new Set(['refuted_quantifier']);
+//   - a REFUTED figure need not be one the finding quotes. The scoring phase
+//     passes every figure verdict whole and deliberately ("that deduction is
+//     about what the check found", scoring_phase.go), so "the figures it
+//     cites" casts doubt on numbers the reader can see when the one that
+//     failed is not among them.
+//   - an UNRESOLVED reference is counted off the prose that ships, so that one
+//     IS cited, and only that one earns the phrase.
+//   - DEGRADED evidence comes from a source's own quality caveats, which a
+//     step reports whether or not validation ran at all.
+//   - an EXHAUSTED sample says a read went past the retained rows. A validator
+//     can hit that and still finish through another query -- the engine has a
+//     test pairing the flag with a CONFIRMED verdict -- so it claims nothing
+//     about the check having failed.
+//   - a REFUTED quantifier is a claim about rank, count or trend, which is
+//     neither a figure nor a row.
+//
+// And none of them carries a count: the engine charges ONE deduction per kind
+// however many figures or references were affected.
+const DOCK_SENTENCE: Record<string, string> = {
+  refuted_arithmetic: 'A figure behind it did not reproduce when it was re-checked.',
+  unresolved_figure: 'It refers to a number that was never supplied.',
+  degraded_evidence: 'A source reported that the rows behind it are not a clean answer to the question asked.',
+  sample_ended_early: 'Reading went past the end of the rows kept from that step.',
+  refuted_quantifier: 'A claim it makes about rank, count or trend does not hold over the rows it cites.',
+};
 
-const FIGURE_SENTENCE =
-  'Some of the figures it cites could not be confirmed.';
-// No "check" in it: `degraded_evidence` is charged from a source's own
-// quality caveats, which a step reports whether or not validation ran at all.
-// A finding whose validation was disabled or skipped at the budget cap shows
-// "Confidence: Not confirmed" and can still carry this deduction, so a
-// sentence about a check being weaker would describe something that never
-// happened. It describes the rows.
-const ROW_SENTENCE =
-  'A source reported that the rows behind it are not a clean answer to the question asked.';
-// Its own sentence, not the row one: running past the end of a retained sample
-// says nothing about the quality of the rows that WERE kept. They may answer
-// the query perfectly; there were simply not enough of them to finish on.
-const SAMPLE_SENTENCE =
-  'Reading went past the end of the rows kept from that step, so part of it could not be finished.';
-const CLAIM_SENTENCE =
-  'A claim it makes about rank, count or trend does not hold over the rows it cites.';
+// The order the sentences appear in, which is the engine's own dock order: the
+// refutations first, because a refuted number is the more serious fact.
+const DOCK_ORDER = [
+  'refuted_arithmetic',
+  'refuted_quantifier',
+  'unresolved_figure',
+  'degraded_evidence',
+  'sample_ended_early',
+];
 
 /**
- * What counted against a document, one sentence per kind of deduction it
- * actually carries — so a card shows one, two or three lines and never a count
- * that spans kinds.
+ * What counted against a document: one sentence per KIND of deduction it
+ * carries, so a card shows between one and five lines and none of them
+ * describes a deduction the document does not have.
  *
  * A dock code this build does not know falls back to the engine's own stored
  * label for it, which is the only honest thing available: a newer engine's
- * deduction is not silently dropped, and it is not described by a sentence
+ * deduction is not dropped silently, and it is not described by a sentence
  * written for a different one either.
  */
 export function dockWords(docks: ConfidenceDock[] | undefined): string[] {
   if (!docks || docks.length === 0) return [];
-  const out: string[] = [];
-
-  // "Some", with no count. A dock is not a figure: the engine charges ONE
-  // `refuted_arithmetic` deduction however many of a document's figures failed
-  // to reproduce, and ONE `unresolved_figure` however many references went
-  // unsupplied. Counting the docks would report "1 of the figures" for a
-  // document with three broken ones, and the number of affected figures is
-  // not on the document to count.
-  if (docks.some((d) => FIGURE_DOCKS.has(d.code))) out.push(FIGURE_SENTENCE);
-  if (docks.some((d) => ROW_DOCKS.has(d.code))) out.push(ROW_SENTENCE);
-  if (docks.some((d) => SAMPLE_DOCKS.has(d.code))) out.push(SAMPLE_SENTENCE);
-  if (docks.some((d) => CLAIM_DOCKS.has(d.code))) out.push(CLAIM_SENTENCE);
-
+  const present = new Set(docks.map((d) => d.code));
+  const out = DOCK_ORDER.filter((code) => present.has(code)).map((code) => DOCK_SENTENCE[code]);
   for (const d of docks) {
-    if (FIGURE_DOCKS.has(d.code) || ROW_DOCKS.has(d.code) || SAMPLE_DOCKS.has(d.code)
-      || CLAIM_DOCKS.has(d.code)) continue;
-    if (d.label) out.push(d.label);
+    if (DOCK_SENTENCE[d.code]) continue;
+    if (d.label && !out.includes(d.label)) out.push(d.label);
   }
   return out;
 }

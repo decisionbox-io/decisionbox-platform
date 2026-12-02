@@ -437,7 +437,9 @@ For each insight (desc by affected_count):
 
 The validator **does NOT overwrite** the writer's `affected_count`. The field is stored and served as the writer left it, and the dashboard no longer presents it as a property of a finding — not in the insight lists, their sort pickers, or the insight and recommendation detail pages — because nothing recomputes it and no run carries a population denominator to turn it into a share. What the dashboard shows beside a finding is the `Validation` block's verdicts and the severity derived from the figures the validator actually re-checked.
 
-Two surfaces still show the number, and in both it is the input to a check rather than a claim about the finding: a legacy-shaped validation record displays its stored claimed→verified pair, and the agent still orders validation by the count when a run reaches its cap.
+Two surfaces still show the number. A legacy-shaped validation record displays its stored claimed→verified pair, where the count is the input the validator was handed beside what the check found. And the **discovery ledger's status trail** renders each stored trend reason verbatim, so a trend the ledger detected from a count change reads `affected count moved from 12 to 31` — written by the agent at the time, including reasons already stored.
+
+Separately, and not a display: the agent orders validation by the count, so that the findings with the largest claimed populations are checked first when a run reaches its validation cap.
 
 See [Insight validation](../architecture/insight-validation.md) for the architecture and the [Configuration → Validation](../reference/configuration.md#validation) reference for every knob.
 
