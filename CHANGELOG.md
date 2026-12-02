@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   The two `*_TOKEN_CAP` rows now say that they also bound the output ceiling, and the refuter's says what its reservation means in practice: the loop reserves the fallback out of the envelope for the forced-final verdict and requests the ceiling, so a refuter that spends its envelope gathering evidence can reach its forced final round with only the reserved 3,000 — enough for a plain verdict, not always enough for a model that bills its thinking inside `output_tokens`. Verified against a reasoning refuter on a real warehouse: raising the envelope is the fix there, and it is what the recorded `overall_reason` already tells you.
 
+- **`validation-replay`'s report named a model that may have issued none of its calls.** `llm` was the project's legacy entry, but since per-layer models a project's two validation halves need not run on that entry or on each other's — and this tool exists to reproduce a run faithfully. Replaced with `verifier_layer` / `refuter_layer`, each carrying the resolved provider, model and reasoning setting alongside the budget resolved for it: the envelope, the per-round ceiling, the reserve the forced final floors on, the round cap, and `output_bound_by` — which of the three constraints set the ceiling, without which a truncated verdict cannot be diagnosed. `OutputConstraint` gained a `String()` so those three names live beside their values, and an out-of-range value renders as its number rather than borrowing one of them.
+
+- **The insight-validation architecture note** described the replay CLI's credential and layer resolution as they were before per-layer models, and counted seven combined statuses where the taxonomy has eight. `skipped_duplicate` is stamped onto the document by the consolidation phase and never reaches `Combine()`, which is why the truth table walks seven; the note and the count guard's comment now say so.
+
 ## [0.43.0] - 2026-11-30
 
 ### Added
