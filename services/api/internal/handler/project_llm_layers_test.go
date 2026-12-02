@@ -3850,12 +3850,22 @@ func TestGetProjectLLMConfig_SeededDefaultToggles(t *testing.T) {
 			why:              "the entry is the only record of it, and it is merged over the row at run time",
 		},
 		{
-			name:             "stored entry turns reasoning off against a project field that is on",
+			// NOT the per-layer rule: there are no rows yet, so this project
+			// is still resolved the legacy way, and the legacy way ORs.
+			name:             "a project field that is on beats an entry that turns reasoning off",
 			reasoningField:   &yes,
 			storedDefaultCfg: map[string]string{gollm.ReasoningEnabledKey: "false"},
 			wantPromptCache:  "true",
+			wantReasoning:    "true",
+			why:              "the orchestrator ORs the field with the config entry, so this project is running with reasoning on",
+		},
+		{
+			name:             "an entry that turns caching on does not beat a project field that turned it off",
+			promptCacheField: &no,
+			storedDefaultCfg: map[string]string{gollm.PromptCacheKey: "true"},
+			wantPromptCache:  "false",
 			wantReasoning:    "false",
-			why:              "with rows to resolve through, the nearer setting wins — which is what choosing per layer means",
+			why:              "with no rows to resolve through, prompt_cache_enabled still takes precedence — a stored entry fills a gap, it does not override",
 		},
 	}
 

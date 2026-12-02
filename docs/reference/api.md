@@ -550,6 +550,12 @@ it again, which is what a retry loop should do. A request that names no part
 of the configuration is never refused this way, because it no longer writes
 one.
 
+On a **managed deployment** that carve-out does not apply: every update
+applies the gateway preset whether or not the request mentioned the
+configuration, so a plain rename is a configuration write and can be refused
+without a pin like any other. Such a deployment's clients should re-read and
+reapply on a `409` even for requests that name no LLM field.
+
 It is honoured on **any** request that sends it, not only one naming an LLM
 field. This endpoint reads the project, merges the request onto it and writes
 the whole document back, so an unrelated edit made from a stale read writes

@@ -725,21 +725,6 @@ func seedProjectLLMConfig(project *models.Project, resp *projectLLMConfigRespons
 	}
 	if len(resp.LayerModels) == 0 && len(rows) > 0 {
 		if kept := seedableRows(project, resp.Providers, rows); len(kept) > 0 {
-			// The default row's two toggles come from what the layer
-			// RESOLVES to, which merges the entry's config over the
-			// project-level fields. SeedFromLegacy reads only the latter, so
-			// a stored default entry carrying prompt_cache=false was
-			// pre-filled as true and saving the untouched form turned
-			// caching back on.
-			if row, ok := kept[llmlayer.DefaultLayer]; ok {
-				// The project as STORED, not `derive`: the legacy model
-				// config has been merged onto derive's entries so the
-				// partition can recover settings a providers-only write
-				// dropped, and an override taken from there would be the
-				// legacy value wearing a stored entry's clothes.
-				row.Config = withEntryToggles(row.Config, project.LLMLayerConfig())
-				kept[llmlayer.DefaultLayer] = row
-			}
 			resp.LayerModels = kept
 			resp.SeededLayerModels = true
 		}
@@ -1502,58 +1487,6 @@ func ambiguousLLMConfigRevisionPin(body []byte) string {
 		return "if_llm_config_revision: sent more than once — use exactly that spelling, once"
 	}
 	return ""
-}
-
-// withEntryToggles lets a value on the default ENTRY override the toggle
-// SeedFromLegacy derived.
-//
-// Two resolvers disagree here, deliberately, and each is right about a
-// different thing. SeedFromLegacy models what runs TODAY on an unmigrated
-// project — including that the orchestrator ORs the project-level reasoning
-// field with the legacy config entry, so a project with the field off and the
-// entry on is running with reasoning ON. SpecUnchecked models the per-layer
-// rule that applies once rows exist, where the project field wins. Imposing
-// the second on the seed made the pre-fill offer to turn reasoning off, and
-// saving the untouched form would have done it.
-//
-// But SeedFromLegacy reads project.llm.config and ignores STORED entries,
-// and a value there is merged over the row at run time — so where a stored
-// entry names a toggle, that is what runs and the derivation missed it.
-//
-// So: the entry's value where it has one, SeedFromLegacy's otherwise. Not a
-// third resolution of the same question; a choice between the two that exist,
-// made on which one has the newer information.
-//
-// "Has one" means STORED, which is why this reads cfg.Providers rather than
-// asking ProviderByID. An effective entry is synthesised from project.llm
-// when nothing is stored, so its toggles ARE the legacy config's — the very
-// input SeedFromLegacy has already reconciled against the project-level
-// field. Overriding the derivation with them inverted that precedence: a
-// project with prompt_cache_enabled false and llm.config.prompt_cache true
-// read back as true, and saving the untouched form turned caching on. An
-// override is only newer information if it comes from somewhere the
-// derivation has not already looked.
-func withEntryToggles(rowConfig map[string]string, cfg llmlayer.ProjectConfig) map[string]string {
-	var entry llmlayer.ProviderEntry
-	for _, e := range cfg.Providers {
-		if llmlayer.NormalizeProviderID(e.ID) == llmlayer.DefaultProviderID {
-			entry = e
-			break
-		}
-	}
-	if len(entry.Config) == 0 {
-		return rowConfig
-	}
-	out := make(map[string]string, len(rowConfig)+2)
-	for k, v := range rowConfig {
-		out[k] = v
-	}
-	for _, key := range []string{gollm.PromptCacheKey, gollm.ReasoningEnabledKey} {
-		if v, set := entry.Config[key]; set {
-			out[key] = v
-		}
-	}
-	return out
 }
 
 // llmConfigFingerprint identifies the configuration a client would be SHOWN

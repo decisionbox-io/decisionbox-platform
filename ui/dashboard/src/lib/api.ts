@@ -1272,6 +1272,29 @@ export interface AuthorizationCode {
   identity_scopes?: string[];
 }
 
+/**
+ * credentialFieldFor returns the ONE credential input an auth method asks
+ * for, or undefined where it asks for none (IAM role, workload identity,
+ * ambient cloud credentials).
+ *
+ * The same question decides three things that must not disagree: whether the
+ * form shows a credential input, whether a save has a credential to write,
+ * and whether an entry can be left waiting for one. Asking it in three
+ * places let a Bedrock entry whose failed access-key write was replaced by
+ * IAM Role stay pending for a credential the form no longer accepts — and a
+ * pending entry blocks the per-layer save, so there was no way out of it.
+ *
+ * Each auth method declares at most one credential field today: api_key for
+ * direct providers, credentials_json for cloud blobs.
+ */
+export function credentialFieldFor(
+  provider: ProviderMeta | undefined,
+  authMethod: string,
+): ConfigField | undefined {
+  const method = (provider?.auth_methods ?? []).find((m) => m.id === authMethod);
+  return (method?.fields ?? []).find((f) => f.type === 'credential');
+}
+
 export interface ConfigField {
   key: string;
   label: string;

@@ -34,7 +34,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { notifications } from '@mantine/notifications';
 import {
   DEFAULT_LLM_PROVIDER_ID, LLMProviderEntry, LayerModel, Project, ProviderMeta,
-  LiveModel, SecretEntryResponse, api, isValidLLMProviderId,
+  LiveModel, SecretEntryResponse, api, credentialFieldFor, isValidLLMProviderId,
 } from '@/lib/api';
 import {
   MODEL_SCOPED_KEYS, ProviderEntryForm, connectionKeyFor, entriesFrom,
@@ -403,6 +403,17 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         credentialDraftMoved.push(f.id);
       }
     }
+    // And the forms that are GONE. The loop above walks the survivors, so a
+    // card REMOVED — or an unsaved one renamed, which re-derives its id —
+    // was never asked the question, though its draft is as discarded as a
+    // cleared field. Recreating the same id and connection before saving
+    // then offered what that discarded key could reach, and the removal
+    // itself persists nothing, so no save was going to retire it either.
+    for (const before of entryForms) {
+      if (!before.apiKey) continue;
+      if (!next.some((f) => f.id === before.id)) credentialDraftMoved.push(before.id);
+    }
+
     setEntryForms(next);
     if (credentialDraftMoved.length > 0) {
       setCredentialDraftGeneration((n) => n + 1);
@@ -675,8 +686,24 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       //
       // Computed, not folded into the setter, because the SAVE'S VERDICT is
       // this same set — see below — and the two must not be able to disagree.
+      //
+      // And only where the STORED connection still takes a credential. An
+      // entry whose failed access-key write was followed by a switch to IAM
+      // Role has nothing left to write: the form shows no credential input,
+      // so "waiting for a credential" was a state the user could not leave,
+      // and it blocks the per-layer save.
+      const stillNeedsCredential = (id: string) => {
+        const entry = entries.find((e) => e.id === id);
+        if (!entry) return true;
+        const meta = providers.find((p) => p.id === entry.provider);
+        // Fail closed where the metadata is not loaded: this flag withholds
+        // a probe that would otherwise reach the stored host with a
+        // credential that does not belong to it.
+        if (!meta) return true;
+        return Boolean(credentialFieldFor(meta, entry.config?.['auth_method'] ?? ''));
+      };
       const pendingAfter = Array.from(new Set([...pendingBefore, ...writes.map((x) => x.id)]))
-        .filter((id) => !landed.has(id) && savedIdSet.has(id));
+        .filter((id) => !landed.has(id) && savedIdSet.has(id) && stillNeedsCredential(id));
       setCredentialsPending(pendingAfter);
 
       // Every entry whose STORED CREDENTIAL this save changed. A model list
@@ -745,7 +772,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     } finally {
       setSaving(false);
     }
-  }, [projectId, entries, entryForms, layerModels, validationError, configRevision, onSaved]);
+  }, [projectId, entries, entryForms, layerModels, providers, validationError, configRevision, onSaved]);
 
   /**
    * saveModels persists the per-layer rows and NOTHING else.

@@ -1386,3 +1386,93 @@ describe('useLLMConfig.save — removing a connection retires its model list', (
     expect(hook.result.current.savedGeneration).toBe(generationBefore + 1);
   });
 });
+
+// --- review round 17 --------------------------------------------------
+
+// A draft is discarded by removing the card, not only by clearing the field,
+// and the removal persists nothing — so no save was going to retire the list
+// either. Recreating the same connection before saving then offered models
+// only the discarded key could reach.
+describe('useLLMConfig — a removed card discards its draft discovery', () => {
+  it('retires the list when the card goes, before any save', async () => {
+    const hook = await loadedWith({
+      ...CONFIGURED,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: { region: 'eu-west-1' } },
+      ],
+    });
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => (
+        f.id === 'cheap' ? { ...f, apiKey: 'an-unsaved-key' } : f
+      )));
+    });
+    const key = connectionKeyFor(hook.result.current.entries.find((e) => e.id === 'cheap')!);
+    act(() => {
+      hook.result.current.reportDiscoveredModels(key, [{ id: 'only-that-key-reaches-this' } as never]);
+    });
+    expect(hook.result.current.discoveredModels[key]).toHaveLength(1);
+
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.filter((f) => f.id !== 'cheap'),
+      );
+    });
+
+    expect(hook.result.current.discoveredModels[key]).toBeUndefined();
+  });
+});
+
+// "Waiting for a credential" has to be a state the user can leave. A failed
+// access-key write followed by a switch to IAM Role left the entry pending
+// for a credential the form no longer shows an input for — and a pending
+// entry blocks the per-layer save, so there was no way out.
+describe('useLLMConfig.save — a connection that needs no credential cannot stay pending', () => {
+  const BEDROCK = [{
+    id: 'bedrock',
+    name: 'Bedrock',
+    description: '',
+    config_fields: [],
+    auth_methods: [
+      {
+        id: 'access_key',
+        name: 'Access key',
+        description: '',
+        fields: [{
+          key: 'api_key', label: 'Secret key', type: 'credential', required: true,
+          description: '', default: '', placeholder: '', options: [],
+        }],
+      },
+      { id: 'iam_role', name: 'IAM Role', description: '', fields: [] },
+    ],
+  }];
+
+  it('clears the pending flag once the saved auth method takes no key', async () => {
+    (api.listLLMProviders as jest.Mock).mockResolvedValue(BEDROCK);
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => ({
+        ...f, authMethod: 'access_key', apiKey: 'a-secret-key',
+      })));
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.credentialsPending).toContain('default');
+
+    // Switch to the method that takes no credential at all.
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => ({
+        ...f, authMethod: 'iam_role', apiKey: '',
+      })));
+    });
+    (api.setSecret as jest.Mock).mockClear();
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+
+    expect(api.setSecret).not.toHaveBeenCalled();
+    expect(ok).toBe(true);
+    expect(hook.result.current.credentialsPending).not.toContain('default');
+    // And the per-layer tab is usable again, which is the point.
+    expect(hook.result.current.liveModels.connectionReady('default')).toBe(true);
+  });
+});
