@@ -206,10 +206,11 @@ describe('the "How this was scored" breakdown', () => {
     wrap(<ScoringBreakdown scoring={scored({ confidence_band: 'medium' })} axis="confidence" />);
     expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Medium');
     expect(screen.getByTestId('confidence-words'))
-      .toHaveTextContent('We re-ran this finding\'s claims against your warehouse rows and most of them agreed.');
-    // Two figure docks, counted as figures and nothing else.
+      .toHaveTextContent('Its claims were checked against your warehouse rows, with some of it unconfirmed.');
+    // Two figure docks, described as figures and with no count: the engine
+    // charges one deduction however many figures failed.
     expect(screen.getByTestId('confidence-dock-words-0'))
-      .toHaveTextContent('2 of the figures it cites could not be confirmed.');
+      .toHaveTextContent('Some of the figures it cites could not be confirmed.');
 
     for (const id of ['scoring-base', 'scoring-final', 'scoring-cutoff', 'scoring-engine']) {
       expect(screen.queryByTestId(id)).not.toBeInTheDocument();

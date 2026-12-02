@@ -138,20 +138,25 @@ export function priorityWords(
   confidenceBand: ConfidenceBand | string | undefined,
 ): string {
   if (!severityBand) return '';
-  const confirmed = isTrustedConfidence(confidenceBand);
+  // "Strong enough to act on", never "confirmed". The trusted half of the
+  // matrix is High AND Medium confidence, and Medium is where an undocked
+  // `partial` verdict lands -- validation checked only some of that
+  // document's claims. The matrix is right to trust it; the sentence must not
+  // upgrade it to a full confirmation.
+  const trusted = isTrustedConfidence(confidenceBand);
   switch (severityBand) {
     case 'high':
-      return confirmed
-        ? 'Top of the list: the impact is large and we confirmed it against your data.'
-        : 'The impact would be large, but we could not confirm it against your data — worth checking before acting on it.';
+      return trusted
+        ? 'Top of the list: the impact is large and the evidence behind it is strong enough to act on.'
+        : 'The impact would be large, but the evidence behind it is not strong enough to act on yet — worth checking first.';
     case 'medium':
-      return confirmed
-        ? 'The impact is moderate and we confirmed it against your data.'
-        : 'The impact is moderate and we could not confirm it against your data.';
+      return trusted
+        ? 'The impact is moderate and the evidence behind it is strong enough to act on.'
+        : 'The impact is moderate, and the evidence behind it is not strong enough to act on yet.';
     case 'low':
-      return confirmed
-        ? 'The impact is small, and we confirmed it against your data.'
-        : 'The impact is small and we could not confirm it against your data.';
+      return trusted
+        ? 'The impact is small, and the evidence behind it is strong enough to act on.'
+        : 'The impact is small, and the evidence behind it is not strong enough to act on yet.';
     default:
       // A band this build does not know -- a newer engine's. The tier label
       // and its gloss still render; inventing a sentence for a band whose

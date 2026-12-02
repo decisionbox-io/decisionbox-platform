@@ -148,15 +148,29 @@ export function severityWords(driver: SeverityDriver | undefined): string {
   if (!driver) return '';
   switch (driver.kind) {
     case 'share': {
+      // No denominator is named. A `share` driver is whichever checked
+      // percentage was largest by ABSOLUTE value, which can be a change
+      // between periods -- "−34% of what we examined" would invent a cohort
+      // the document does not describe.
       const shown = driver.figure?.display;
-      return shown ? `Driven by ${shown} of what we examined, re-checked against your warehouse rows.` : '';
+      return shown ? `Driven by ${shown}, re-checked against your warehouse rows.` : '';
     }
     case 'amount': {
       const shown = driver.figure?.display ?? driver.amount?.display;
       return shown ? `Driven by ${shown} at stake, re-checked against your warehouse rows.` : '';
     }
-    case 'baseline':
+    case 'baseline': {
+      // Two cases, and they are not the same statement. A baseline-banded
+      // document can still carry a CHECKED amount: with no amount thresholds
+      // configured, money cannot rank anything, so a finding whose only
+      // figure is money falls back to the baseline. Saying "nothing could be
+      // measured" there contradicts the amount the calculation shows.
+      const amount = driver.amount?.display;
+      if (amount) {
+        return `${amount} was checked and holds, but nothing available could rank it, so this is ranked on its area's baseline.`;
+      }
       return "Nothing in this finding could be measured against your data, so it is ranked on its area's baseline.";
+    }
     default:
       return '';
   }
@@ -188,12 +202,17 @@ export function weightWords(
 ): string {
   if (weight === undefined || weight === 1) return '';
   const times = `${weight}×`;
+  // What the weight did to THIS finding, not how it ranks against others. A
+  // weight below 1 is legal, so "ranks above equally sized findings
+  // elsewhere" is false at 0.5× -- and the comparison was never the
+  // dashboard's to promise: it depends on every other finding's weight.
+  const effect = weight > 1 ? 'which raised its severity' : 'which lowered its severity';
   if (source?.kind === 'area_override') {
     const area = areaName ? humaniseId(areaName) : 'this analysis area';
-    return `This project counts ${area} findings ${times}.`;
+    return `This project counts ${area} findings ${times}, ${effect}.`;
   }
   if (source?.kind === 'category' && source.category) {
-    return `This project counts ${humaniseId(source.category)} findings ${times} — so it ranks above equally sized findings elsewhere.`;
+    return `This project counts ${humaniseId(source.category)} findings ${times}, ${effect}.`;
   }
   return '';
 }

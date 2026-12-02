@@ -102,10 +102,17 @@ export function formatDock(amount: number): string {
 // still rendered, but behind the disclosure: it is written for someone reading
 // the arithmetic, and these cards are read by someone deciding whether to act.
 
+// No sentence here states how many claims agreed, and that is the point: the
+// band is a verdict minus deductions, not a tally. A `partial` verdict docked
+// twice for row quality lands in `low` with nothing refuted at all, so "most
+// of them did not agree" would report a contradiction that never happened --
+// and `medium` is reachable both from a partial verdict and from a confirmed
+// one that took deductions. Each band's wording has to be true of every way
+// into it.
 const BAND_SENTENCE: Record<string, string> = {
-  high: "We re-ran this finding's claims against your warehouse rows and they agreed.",
-  medium: "We re-ran this finding's claims against your warehouse rows and most of them agreed.",
-  low: "We re-ran this finding's claims against your warehouse rows and most of them did not agree.",
+  high: 'Its claims were checked against your warehouse rows and held up.',
+  medium: 'Its claims were checked against your warehouse rows, with some of it unconfirmed.',
+  low: 'Its claims were checked against your warehouse rows, and what came back is weak or contradicts them.',
   unverifiable: 'Nothing in the cited evidence could check this finding, so we cannot say either way.',
   // `not_confirmed` is deliberately absent. Nothing has checked the finding,
   // and NoValidationCard already owns that case with its "Run validation"
@@ -130,6 +137,8 @@ const FIGURE_DOCKS = new Set(['refuted_arithmetic', 'unresolved_figure']);
 const ROW_DOCKS = new Set(['degraded_evidence', 'sample_ended_early']);
 const CLAIM_DOCKS = new Set(['refuted_quantifier']);
 
+const FIGURE_SENTENCE =
+  'Some of the figures it cites could not be confirmed.';
 const ROW_SENTENCE =
   'The rows behind it were not a clean answer to the question asked, so the check was weaker than usual.';
 const CLAIM_SENTENCE =
@@ -149,14 +158,13 @@ export function dockWords(docks: ConfidenceDock[] | undefined): string[] {
   if (!docks || docks.length === 0) return [];
   const out: string[] = [];
 
-  const figures = docks.filter((d) => FIGURE_DOCKS.has(d.code)).length;
-  if (figures > 0) {
-    out.push(
-      figures === 1
-        ? '1 of the figures it cites could not be confirmed.'
-        : `${figures} of the figures it cites could not be confirmed.`,
-    );
-  }
+  // "Some", with no count. A dock is not a figure: the engine charges ONE
+  // `refuted_arithmetic` deduction however many of a document's figures failed
+  // to reproduce, and ONE `unresolved_figure` however many references went
+  // unsupplied. Counting the docks would report "1 of the figures" for a
+  // document with three broken ones, and the number of affected figures is
+  // not on the document to count.
+  if (docks.some((d) => FIGURE_DOCKS.has(d.code))) out.push(FIGURE_SENTENCE);
   if (docks.some((d) => ROW_DOCKS.has(d.code))) out.push(ROW_SENTENCE);
   if (docks.some((d) => CLAIM_DOCKS.has(d.code))) out.push(CLAIM_SENTENCE);
 

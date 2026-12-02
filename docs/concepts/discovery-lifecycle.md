@@ -435,7 +435,7 @@ For each insight (desc by affected_count):
   Stamp insight.Validation = {Verifier, Refuter, Combined, RefuterDisabled}
 ```
 
-The validator **does NOT overwrite** the writer's `affected_count`. The `Validation` block carries the verifier+refuter verdicts and the dashboard surfaces them alongside the writer's number — when row-level evidence disagrees, both numbers stay visible.
+The validator **does NOT overwrite** the writer's `affected_count`. The field is stored and served as the writer left it; the dashboard no longer displays it, because nothing recomputes it and no run carries a population denominator to turn it into a share. What the dashboard shows beside a finding is the `Validation` block's verdicts and the severity derived from the figures the validator actually re-checked.
 
 See [Insight validation](../architecture/insight-validation.md) for the architecture and the [Configuration → Validation](../reference/configuration.md#validation) reference for every knob.
 

@@ -263,7 +263,7 @@ describe('ScoringBreakdown, severity axis', () => {
 
     expect(screen.getByTestId('severity-heading')).toHaveTextContent('Severity: High');
     expect(screen.getByTestId('severity-words'))
-      .toHaveTextContent('Driven by 34.00% of what we examined, re-checked against your warehouse rows.');
+      .toHaveTextContent('Driven by 34.00%, re-checked against your warehouse rows.');
 
     for (const id of ['severity-magnitude', 'severity-final', 'severity-cutoff', 'severity-weight',
       'severity-banded-by', 'severity-amount', 'scoring-engine']) {
@@ -301,7 +301,8 @@ describe('ScoringBreakdown, severity axis', () => {
   it('names the area baseline when nothing could be measured', async () => {
     wrap(<ScoringBreakdown scoring={notQuantified()} axis="severity" />);
 
-    // On the default card, in the reader's words.
+    // On the default card, in the reader's words. This fixture states no
+    // amount either, so nothing was checked at all.
     expect(screen.getByTestId('severity-words'))
       .toHaveTextContent('Nothing in this finding could be measured against your data');
 
@@ -342,7 +343,7 @@ describe('ScoringBreakdown, severity axis', () => {
     />);
 
     expect(screen.getByTestId('severity-weight-words')).toHaveTextContent(
-      'This project counts support ticket driven findings 2× — so it ranks above equally sized findings elsewhere.',
+      'This project counts support ticket driven findings 2×, which raised its severity.',
     );
     // The multiplier form is not on the default card.
     expect(screen.queryByText(/× 2 weight/)).not.toBeInTheDocument();
@@ -392,12 +393,12 @@ describe('ScoringBreakdown, severity axis', () => {
     const scoring = shareBanded({ area_weight: 1.5, weight_source: { kind: 'area_override' } });
     const { unmount } = wrap(<ScoringBreakdown scoring={scoring} axis="severity" analysisArea="payment-failure-analysis" />);
     expect(screen.getByTestId('severity-weight-words'))
-      .toHaveTextContent('This project counts payment failure analysis findings 1.5×.');
+      .toHaveTextContent('This project counts payment failure analysis findings 1.5×, which raised its severity.');
     unmount();
 
     wrap(<ScoringBreakdown scoring={scoring} axis="severity" />);
     expect(screen.getByTestId('severity-weight-words'))
-      .toHaveTextContent('This project counts this analysis area findings 1.5×.');
+      .toHaveTextContent('This project counts this analysis area findings 1.5×, which raised its severity.');
   });
 });
 
@@ -407,7 +408,7 @@ describe('ScoringBreakdown, priority axis', () => {
 
     expect(screen.getByTestId('priority-heading')).toHaveTextContent('Priority: Act now');
     expect(screen.getByTestId('priority-words'))
-      .toHaveTextContent('Top of the list: the impact is large and we confirmed it against your data.');
+      .toHaveTextContent('Top of the list: the impact is large and the evidence behind it is strong enough to act on.');
     expect(screen.queryByTestId('priority-cell')).not.toBeInTheDocument();
 
     await openCalculation();
@@ -418,20 +419,20 @@ describe('ScoringBreakdown, priority axis', () => {
   // One tier, several cells: `investigate` holds a severe finding nothing
   // could check AND one the warehouse contradicted. The sentence is keyed on
   // the two bands for exactly that reason.
-  it('says the impact would be large but was not confirmed, for the untrusted column', () => {
+  it('says the evidence is not strong enough yet, for the untrusted column', () => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({ confidence_band: 'unverifiable', priority_tier: 'investigate' })}
       axis="priority"
     />);
     expect(screen.getByTestId('priority-words'))
-      .toHaveTextContent('The impact would be large, but we could not confirm it against your data');
+      .toHaveTextContent('The impact would be large, but the evidence behind it is not strong enough to act on yet');
   });
 
   it.each([
-    ['medium', 'high', 'The impact is moderate and we confirmed it against your data.'],
-    ['medium', 'low', 'The impact is moderate and we could not confirm it against your data.'],
-    ['low', 'medium', 'The impact is small, and we confirmed it against your data.'],
-    ['low', 'not_confirmed', 'The impact is small and we could not confirm it against your data.'],
+    ['medium', 'high', 'The impact is moderate and the evidence behind it is strong enough to act on.'],
+    ['medium', 'low', 'The impact is moderate, and the evidence behind it is not strong enough to act on yet.'],
+    ['low', 'medium', 'The impact is small, and the evidence behind it is strong enough to act on.'],
+    ['low', 'not_confirmed', 'The impact is small, and the evidence behind it is not strong enough to act on yet.'],
   ])('covers the %s severity / %s confidence cell', (severity, confidence, sentence) => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({
@@ -519,6 +520,22 @@ describe('the badges open their own axis', () => {
     expect(screen.queryByText('How this was scored')).not.toBeInTheDocument();
     await openCalculation();
     expect(screen.getByTestId('severity-magnitude')).toBeInTheDocument();
+  });
+
+  // The badge's hover is pointer-only and always has been (#621). What has to
+  // stay true is that the keyboard path EXISTS: the detail-page shape renders
+  // the same component inline, where its disclosure is an ordinary focusable
+  // button carrying more than the hover does.
+  it('reaches the calculation by keyboard where the card is rendered inline', async () => {
+    const user = userEvent.setup();
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
+
+    const control = screen.getByTestId('scoring-disclosure');
+    await user.tab();
+    expect(control).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByTestId('severity-magnitude')).toBeInTheDocument();
+    expect(screen.getByTestId('scoring-engine')).toBeInTheDocument();
   });
 
   it('opens the priority answer from the priority badge', async () => {
@@ -650,6 +667,16 @@ describe('a baseline band with a real amount beside it', () => {
     expect(driver).toHaveTextContent('not quantified');
   });
 
+  // The default card has to agree with the calculation under it. Saying
+  // "nothing could be measured" above an "Amount at stake ₺2.40M (holds)" row
+  // is the card contradicting itself, which is the one thing it must never do.
+  it('says the amount was checked but could not rank the finding', () => {
+    wrap(<ScoringBreakdown scoring={baselineWithAmount()} axis="severity" />);
+    const words = screen.getByTestId('severity-words');
+    expect(words).toHaveTextContent('₺2.40M was checked and holds, but nothing available could rank it');
+    expect(words).not.toHaveTextContent('Nothing in this finding could be measured');
+  });
+
   it('shows the amount in the breakdown and names no banding figure', async () => {
     wrap(<ScoringBreakdown scoring={baselineWithAmount()} axis="severity" />);
     await openCalculation();
@@ -699,7 +726,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
     await user.hover(screen.getByTestId('priority-tier'));
     await waitFor(() => {
       expect(screen.getByTestId('priority-words'))
-        .toHaveTextContent('The impact would be large, but we could not confirm it against your data');
+        .toHaveTextContent('The impact would be large, but the evidence behind it is not strong enough to act on yet');
     });
     // Specifically does NOT assert a refutation, for any of the three.
     expect(screen.queryByText(/contradict/i)).not.toBeInTheDocument();
@@ -709,7 +736,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
   // it says a different thing per band -- which is the half the priority
   // sentence deliberately does not carry.
   it.each([
-    ['low', 'most of them did not agree'],
+    ['low', 'weak or contradicts them'],
     ['unverifiable', 'Nothing in the cited evidence could check this finding'],
   ])('the confidence card distinguishes the %s band', (band, sentence) => {
     wrap(<ScoringBreakdown
@@ -839,7 +866,7 @@ describe('a severity band the dashboard does not recognise', () => {
     // falls back to the band's own "scored by a newer version" gloss rather
     // than describing a meaning it cannot be sure of.
     expect(screen.getByTestId('severity-words'))
-      .toHaveTextContent('Driven by 34.00% of what we examined');
+      .toHaveTextContent('Driven by 34.00%, re-checked against your warehouse rows.');
     await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());

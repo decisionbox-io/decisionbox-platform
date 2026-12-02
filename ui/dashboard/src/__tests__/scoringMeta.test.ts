@@ -160,21 +160,28 @@ describe('matrixCellWords', () => {
 // The priority sentence is keyed on the two bands the matrix reads, which is
 // what lets one tier cover several cells without describing the wrong one.
 describe('priorityWords', () => {
-  it('distinguishes confirmed from unconfirmed at every severity', () => {
+  it('distinguishes trusted from untrusted evidence at every severity', () => {
     expect(priorityWords('high', 'high')).toMatch(/Top of the list/);
-    expect(priorityWords('high', 'low')).toMatch(/would be large, but we could not confirm/);
-    expect(priorityWords('medium', 'medium')).toMatch(/moderate and we confirmed/);
-    expect(priorityWords('medium', 'unverifiable')).toMatch(/moderate and we could not confirm/);
-    expect(priorityWords('low', 'high')).toMatch(/small, and we confirmed/);
-    expect(priorityWords('low', 'not_confirmed')).toMatch(/small and we could not confirm/);
+    expect(priorityWords('high', 'low')).toMatch(/would be large, but the evidence behind it is not strong enough/);
+    expect(priorityWords('medium', 'medium')).toMatch(/moderate and the evidence behind it is strong enough/);
+    expect(priorityWords('medium', 'unverifiable')).toMatch(/moderate, and the evidence behind it is not strong enough/);
+    expect(priorityWords('low', 'high')).toMatch(/small, and the evidence behind it is strong enough/);
+    expect(priorityWords('low', 'not_confirmed')).toMatch(/small, and the evidence behind it is not strong enough/);
   });
 
-  // The three untrusted bands share one sentence on purpose: it says the
-  // impact was not CONFIRMED, which is true of all three, rather than
-  // asserting a refutation that only one of them means.
+  // Never "confirmed", in either direction. The trusted half of the matrix is
+  // High AND Medium, and Medium is where an undocked `partial` verdict lands --
+  // validation checked only some of that document's claims, so "we confirmed
+  // it" would overstate what happened. The untrusted half must not claim a
+  // refutation either: only one of its three bands means one.
+  it.each(['high', 'medium'])('does not call %s confidence a confirmation', (band) => {
+    expect(priorityWords('high', band)).not.toMatch(/confirm/i);
+    expect(priorityWords('high', band)).toMatch(/strong enough to act on/);
+  });
+
   it.each(['low', 'unverifiable', 'not_confirmed'])('claims no refutation for %s', (band) => {
     expect(priorityWords('high', band)).not.toMatch(/contradict/i);
-    expect(priorityWords('high', band)).toMatch(/could not confirm/);
+    expect(priorityWords('high', band)).toMatch(/not strong enough to act on/);
   });
 
   it('says nothing for a severity band this build does not know', () => {
@@ -204,14 +211,28 @@ describe('severityWords', () => {
   } as SeverityDriver);
 
   it('names the share, the amount, or the baseline that stood in for both', () => {
+    // No denominator for a share: the driver is whichever checked percentage
+    // was largest by ABSOLUTE value, which can be a period-on-period change,
+    // and "−34% of what we examined" would invent a cohort.
     expect(severityWords(driver({}))).toBe(
-      'Driven by 34.00% of what we examined, re-checked against your warehouse rows.');
+      'Driven by 34.00%, re-checked against your warehouse rows.');
     expect(severityWords(driver({
       kind: 'amount',
       figure: { figure_id: 'f2', display: '₺2.40M', value: 2400000, unit: 'currency', currency: '₺', verdict: 'holds' },
     }))).toBe('Driven by ₺2.40M at stake, re-checked against your warehouse rows.');
     expect(severityWords(driver({ kind: 'baseline', quantified: false, figure: undefined })))
       .toMatch(/Nothing in this finding could be measured/);
+  });
+
+  // A baseline-banded document can carry a CHECKED amount: with no amount
+  // thresholds configured, money ranks nothing, so a finding whose only figure
+  // is money falls back to the baseline. "Nothing could be measured" there
+  // contradicts the amount the calculation shows two lines down.
+  it('says an amount was checked but could not rank the finding', () => {
+    expect(severityWords(driver({
+      kind: 'baseline', quantified: false, figure: undefined,
+      amount: { figure_id: 'f3', display: '₺2.40M', value: 2400000, unit: 'currency', currency: '₺', verdict: 'holds' },
+    }))).toBe('₺2.40M was checked and holds, but nothing available could rank it, so this is ranked on its area\'s baseline.');
   });
 
   it('says nothing without a driver, or without a figure to name', () => {
@@ -223,16 +244,28 @@ describe('severityWords', () => {
 describe('weightWords', () => {
   it('states a weight as the business fact, humanising the id', () => {
     expect(weightWords(2, { kind: 'category', category: 'support-ticket-driven' }))
-      .toBe('This project counts support ticket driven findings 2× — so it ranks above equally sized findings elsewhere.');
+      .toBe('This project counts support ticket driven findings 2×, which raised its severity.');
+  });
+
+  // What the weight did to THIS finding, never how it ranks against others.
+  // A weight below 1 is legal, so a promise to outrank equally sized findings
+  // elsewhere is false at 0.5× -- and the comparison depends on every other
+  // finding's weight, which this card cannot see.
+  it('says what the weight did, in the direction it did it', () => {
     expect(weightWords(0.5, { kind: 'category', category: 'engagement' }))
-      .toMatch(/counts engagement findings 0.5×/);
+      .toBe('This project counts engagement findings 0.5×, which lowered its severity.');
+    expect(weightWords(3, { kind: 'category', category: 'compliance' })).toMatch(/raised its severity/);
+    expect(weightWords(0.9, { kind: 'category', category: 'compliance' })).toMatch(/lowered its severity/);
+    for (const w of [0.5, 2, 3]) {
+      expect(weightWords(w, { kind: 'category', category: 'compliance' })).not.toMatch(/ranks above/);
+    }
   });
 
   it('names the area for an override, and degrades without one', () => {
     expect(weightWords(1.5, { kind: 'area_override' }, 'payment-failure-analysis'))
-      .toBe('This project counts payment failure analysis findings 1.5×.');
+      .toBe('This project counts payment failure analysis findings 1.5×, which raised its severity.');
     expect(weightWords(1.5, { kind: 'area_override' }))
-      .toBe('This project counts this analysis area findings 1.5×.');
+      .toBe('This project counts this analysis area findings 1.5×, which raised its severity.');
   });
 
   it('says nothing when nothing is weighted', () => {
@@ -255,10 +288,18 @@ describe('weightWords', () => {
 
 describe('confidenceWords', () => {
   it('says what the check found, per band', () => {
-    expect(confidenceWords('high')).toMatch(/and they agreed/);
-    expect(confidenceWords('medium')).toMatch(/most of them agreed/);
-    expect(confidenceWords('low')).toMatch(/most of them did not agree/);
+    expect(confidenceWords('high')).toMatch(/checked against your warehouse rows and held up/);
+    expect(confidenceWords('medium')).toMatch(/with some of it unconfirmed/);
+    expect(confidenceWords('low')).toMatch(/weak or contradicts them/);
     expect(confidenceWords('unverifiable')).toMatch(/could check this finding/);
+  });
+
+  // No band states how many claims agreed, and none can: the band is a verdict
+  // minus deductions, not a tally. A `partial` verdict docked twice for row
+  // quality lands in `low` with nothing refuted, and `medium` is reachable
+  // both from a partial verdict and from a confirmed one that took deductions.
+  it.each(['high', 'medium', 'low', 'unverifiable'])('asserts no agreement rate for %s', (band) => {
+    expect(confidenceWords(band)).not.toMatch(/most of them|all of them|\d+ of/);
   });
 
   it('says nothing for a band that has its own surface, or none this build knows', () => {
@@ -276,11 +317,17 @@ describe('confidenceWords', () => {
 describe('dockWords', () => {
   const dock = (code: string) => ({ code, label: `LABEL-${code}`, amount: 0.1 });
 
-  it('counts only the figure deductions into the figure sentence', () => {
-    expect(dockWords([dock('refuted_arithmetic')]))
-      .toEqual(['1 of the figures it cites could not be confirmed.']);
-    expect(dockWords([dock('refuted_arithmetic'), dock('unresolved_figure')]))
-      .toEqual(['2 of the figures it cites could not be confirmed.']);
+  // "Some", with no count, and that is not vagueness: a dock is not a figure.
+  // The engine charges ONE refuted_arithmetic deduction however many of a
+  // document's figures failed to reproduce, and ONE unresolved_figure however
+  // many references went unsupplied -- so counting docks would report "1 of
+  // the figures" for a document with three broken ones, and the number of
+  // affected figures is not on the document to count.
+  it('describes the figure deductions without claiming a count', () => {
+    const one = dockWords([dock('refuted_arithmetic')]);
+    expect(one).toEqual(['Some of the figures it cites could not be confirmed.']);
+    expect(dockWords([dock('refuted_arithmetic'), dock('unresolved_figure')])).toEqual(one);
+    expect(one[0]).not.toMatch(/\d/);
   });
 
   it('describes a row-quality deduction as what it is, and counts no figures', () => {
@@ -300,7 +347,7 @@ describe('dockWords', () => {
       dock('refuted_arithmetic'), dock('degraded_evidence'), dock('refuted_quantifier'),
     ]);
     expect(got).toHaveLength(3);
-    expect(got[0]).toMatch(/^1 of the figures/);
+    expect(got[0]).toMatch(/^Some of the figures/);
   });
 
   // Two caveats of one kind are two docks, and the engine charges them

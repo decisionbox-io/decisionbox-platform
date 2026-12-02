@@ -76,12 +76,16 @@ function Row({ label, value, note, testId, noteTestId, dimmed, strong }: {
       <Text size="xs" c={dimmed ? 'dimmed' : undefined} fw={strong ? 600 : undefined} style={{ flex: 1 }}>
         {label}
       </Text>
-      <Group gap={6} wrap="nowrap">
+      <Group gap={6} wrap="wrap" justify="flex-end" style={{ flexShrink: 1, minWidth: 0 }}>
         <Text size="xs" fw={strong ? 700 : 600} data-testid={testId} style={{ whiteSpace: 'nowrap' }}>
           {value}
         </Text>
+        {/* The note WRAPS, unlike the value beside it. One of them is the long
+            "set by the validation verdict, not by a score cutoff" line, which
+            a terminal confidence band always carries -- nowrap clipped it
+            inside the detail page's Card. */}
         {note && (
-          <Text size="xs" c="dimmed" data-testid={noteTestId} style={{ whiteSpace: 'nowrap' }}>({note})</Text>
+          <Text size="xs" c="dimmed" data-testid={noteTestId} style={{ textAlign: 'right' }}>({note})</Text>
         )}
       </Group>
     </Group>
@@ -301,6 +305,13 @@ function PriorityDerivation({ scoring }: { scoring: Scoring }) {
 // DOM, so a closed card would still carry every number it is not supposed to
 // state -- invisible to a reader, present to a screen reader, and not actually
 // absent. Nobody asked for the animation.
+//
+// The control is an ordinary focusable button, so it is reachable by keyboard
+// wherever this component is rendered inline -- which is both detail pages.
+// From a list BADGE it is not, because the badge opens a pointer-only
+// HoverCard whose target has never been focusable; that predates this card and
+// is decisionbox-io/decisionbox-platform#621. The detail pages carry strictly
+// more than a hover does, so nothing here is reachable only by pointer.
 function Disclosure({ children }: { children: React.ReactNode }) {
   const [open, { toggle }] = useDisclosure(false);
   return (
