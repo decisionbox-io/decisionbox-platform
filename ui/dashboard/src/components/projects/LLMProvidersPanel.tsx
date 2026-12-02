@@ -31,7 +31,8 @@ import { IconAlertCircle, IconPlus, IconShieldCheck, IconTrash } from '@tabler/i
 import {
   api, DEFAULT_LLM_PROVIDER_ID, LayerModel, LLMProviderEntry, LiveModel,
   llmEntryDisplayName, llmProviderIdFromName,
-  ProviderMeta, SecretEntryResponse, isReservedLLMProviderId, isValidLLMProviderId,
+  ProviderMeta, SecretEntryResponse, credentialFieldFor, isReservedLLMProviderId,
+  isValidLLMProviderId,
   llmProviderSecretKey,
 } from '@/lib/api';
 import {
@@ -523,8 +524,19 @@ export function LLMProvidersPanel({
                   // credential at all, so blocking it only stranded the
                   // recovery: an operator switching provider to get out of the
                   // mess could not discover a model, and Save needs one.
+                  //
+                  // And only where this draft actually TAKES a key. A slot
+                  // whose failed write was followed by a switch to Ollama —
+                  // or to IAM Role — has no credential field to type into,
+                  // and the draft route reads no stored secret, so the check
+                  // it would make is the honest one. Refusing it stranded
+                  // the recovery twice over: switching provider also clears
+                  // the model, and Save needs one.
                   const pending = Boolean(credentialsPending?.includes(form.id));
-                  if (pending && !typedCredential) {
+                  const takesKey = Boolean(credentialFieldFor(
+                    providers.find((p) => p.id === form.provider), form.authMethod,
+                  ));
+                  if (pending && takesKey && !typedCredential) {
                     return {
                       ok: true,
                       liveError: 'This connection\u2019s credential has not been saved yet. '

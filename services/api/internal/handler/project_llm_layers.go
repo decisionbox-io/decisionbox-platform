@@ -1426,23 +1426,38 @@ func llmFieldSent(sentFields map[string]json.RawMessage) bool {
 var guardedFieldNames = append(append([]string{}, llmConfigFieldNames...),
 	"if_llm_config_revision", "warehouses")
 
+// canonicalSentField maps one raw key onto the name the guards index by.
+//
+// EqualFold decides it, and it is the ONLY thing that may produce a guarded
+// name. Lower-casing cannot: ToLower folds the dotted İ onto i where
+// EqualFold does not, so `İf_llm_config_revision` would land on the name the
+// parser reads while the duplicate-pin check — which counts with EqualFold —
+// never saw it. A body carrying that and a properly spelled pin would then
+// have one pin by the count and two candidate values, and which won was map
+// iteration order. Go's own decoder does not match that spelling either, so
+// such a key keeps the spelling it was sent with and reaches no guard.
+func canonicalSentField(k string) string {
+	for _, name := range guardedFieldNames {
+		if strings.EqualFold(k, name) {
+			return name
+		}
+	}
+	lower := strings.ToLower(k)
+	for _, name := range guardedFieldNames {
+		if lower == name {
+			return k
+		}
+	}
+	return lower
+}
+
 // canonicaliseSentFields maps the keys of the "what did the client send" map
 // onto the names the guards index by, so every guard agrees with the decoder
 // that bound the body — and with every other guard.
-//
-// Lower-casing is the general rule, which is what the decoder's own matching
-// is for everything else; a key that is one of the guarded names in another
-// spelling is mapped onto that name exactly.
 func canonicaliseSentFields(sent map[string]json.RawMessage) map[string]json.RawMessage {
 	out := make(map[string]json.RawMessage, len(sent))
 	for k, v := range sent {
-		canonical := strings.ToLower(k)
-		for _, name := range guardedFieldNames {
-			if strings.EqualFold(k, name) {
-				canonical = name
-				break
-			}
-		}
+		canonical := canonicalSentField(k)
 		// An exact-case key wins, as it does in the decoder.
 		if _, taken := out[canonical]; taken && canonical != k {
 			continue

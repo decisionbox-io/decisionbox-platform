@@ -231,6 +231,16 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   const [providers, setProviders] = useState<ProviderMeta[]>([]);
   const [entryForms, setEntryForms] = useState<ProviderEntryForm[]>([]);
   const [layerModels, setLayerModels] = useState<Record<string, LayerModel>>({});
+  // Which layers hold a model that was CHOSEN while a credential draft was
+  // in force for the connection it names.
+  //
+  // The only honest answer to "could this model have come from a key that
+  // has now been discarded": it was picked while that key was typed.
+  // Comparing against savedLayerModels cannot answer it — on a legacy
+  // project nothing is stored, so every model looks unsaved, the pre-filled
+  // default included, and typing a key and clearing it erased the very pair
+  // this page exists to let someone confirm.
+  const [pickedUnderDraft, setPickedUnderDraft] = useState<Record<string, boolean>>({});
   const [secrets, setSecrets] = useState<SecretEntryResponse[]>([]);
   const [savedIds, setSavedIds] = useState<string[]>([]);
   const [savedEntries, setSavedEntries] = useState<LLMProviderEntry[]>([]);
@@ -446,15 +456,16 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         const id = row.provider_id || DEFAULT_LLM_PROVIDER_ID;
         let edited = row;
         if (repointed.has(id) || endpointed.has(id)) edited = { ...edited, model: '' };
-        // A model chosen from an abandoned draft's list, which is cleared for
-        // the same reason a repointed entry's is: it was picked against
+        // A model PICKED while the abandoned key was in force, cleared for
+        // the same reason a repointed entry's is: it was chosen against
         // something that no longer holds. Dropping the LIST alone left the
         // choice behind and the per-layer save enabled, so a model only that
         // key could reach could still be stored.
         //
-        // Never the STORED choice, though — that one was reachable before
-        // any of this and is not this edit's business.
-        if (draftAbandoned.has(id) && row.model && row.model !== savedLayerModels[layer]?.model) {
+        // Only what was picked under it. A model that was already there —
+        // stored, or pre-filled from the legacy fields — was reachable
+        // before any of this and is not a credential edit's business.
+        if (draftAbandoned.has(id) && row.model && pickedUnderDraft[layer]) {
           edited = { ...edited, model: '' };
         }
         if (endpointed.has(id) && edited.config?.['wire_override']) {
@@ -466,7 +477,29 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       }
       return out;
     });
-  }, [entryForms, savedLayerModels]);
+  }, [entryForms, pickedUnderDraft]);
+
+  /**
+   * Sets the per-layer rows, recording which choices were made while a
+   * credential draft was in force.
+   *
+   * The recording is here because this is where a choice is MADE; asking the
+   * question later, when a draft is discarded, means guessing from what the
+   * row happens to hold.
+   */
+  const editLayerModels = useCallback((next: Record<string, LayerModel>) => {
+    setPickedUnderDraft((prev) => {
+      const out = { ...prev };
+      for (const [layer, row] of Object.entries(next)) {
+        if (layerModels[layer]?.model === row.model) continue;
+        const id = row.provider_id || DEFAULT_LLM_PROVIDER_ID;
+        const draft = entryForms.find((f) => f.id === id)?.apiKey;
+        out[layer] = Boolean(row.model) && Boolean(draft);
+      }
+      return out;
+    });
+    setLayerModels(next);
+  }, [layerModels, entryForms]);
 
   const entries = useMemo(() => entriesFrom(entryForms), [entryForms]);
 
@@ -652,6 +685,9 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setSavedIds(entries.map((e) => e.id));
       setSavedEntries(entries);
       setSavedLayerModels(layerModels);
+      // The rows are stored now, so no choice among them is draft-only any
+      // more — whatever happens to the credentials below.
+      setPickedUnderDraft({});
       setSeeded(false);
       setConfigured(true);
       setConfigRevision(nextRevision(saved, configRevision));
@@ -759,6 +795,25 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         setSavedGeneration((n) => n + 1);
       }
 
+      // The "credentials saved" badge, refreshed whenever the secret store
+      // actually moved — BEFORE the verdict, because a partial success moves
+      // it too. Returning early on a failure left an entry whose key had
+      // landed showing neither a typed key nor a stored-credential badge, so
+      // its Check connection was disabled over a credential that was saved.
+      //
+      // Best-effort, and deliberately NOT part of whether the save
+      // succeeded: listing secrets needs admin, while editing the
+      // configuration does not. A member's valid save would otherwise be
+      // reported as failed — and a wizard would refuse to advance past it —
+      // because of a 403 on a metadata refresh that only feeds a badge.
+      if (credentialChanged.length > 0) {
+        try {
+          setSecrets((await api.listSecrets(projectId)) || []);
+        } catch {
+          /* the "credentials saved" badge stays as it was */
+        }
+      }
+
       // The verdict is the STATE this save leaves, not the requests it
       // happened to make.
       //
@@ -785,16 +840,6 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         return false;
       }
 
-      // Best-effort, and deliberately NOT part of whether the save
-      // succeeded: listing secrets needs admin, while editing the
-      // configuration does not. A member's valid save would otherwise be
-      // reported as failed — and a wizard would refuse to advance past it —
-      // because of a 403 on a metadata refresh that only feeds a badge.
-      try {
-        setSecrets((await api.listSecrets(projectId)) || []);
-      } catch {
-        /* the "credentials saved" badge stays as it was */
-      }
       notifications.show({ title: 'Saved', message: 'LLM configuration updated', color: 'green' });
       return true;
     } catch (e: unknown) {
@@ -833,6 +878,9 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setSavedGeneration((n) => n + 1);
       setConfigRevision(nextRevision(saved, configRevision));
       setSavedLayerModels(layerModels);
+      // The rows are stored now, so no choice among them is draft-only any
+      // more — whatever happens to the credentials below.
+      setPickedUnderDraft({});
       notifications.show({ title: 'Saved', message: 'Per-layer models updated', color: 'green' });
       onSaved?.(saved);
       return true;
@@ -846,7 +894,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
 
   return {
     loading, error, saving, seeded, configured, providers,
-    entryForms, setEntryForms: editEntries, layerModels, setLayerModels,
+    entryForms, setEntryForms: editEntries, layerModels, setLayerModels: editLayerModels,
     secrets, savedIds, savedEntries, savedGeneration,
     discoveredModels, reportDiscoveredModels,
     layersByProviderId, validationError, validationTab, save, entries,

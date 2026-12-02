@@ -471,7 +471,48 @@ describe('LLMProvidersPanel — a pending credential stops the request itself', 
   // and "was this never called" is only an assertion about THIS test.
   beforeEach(() => { jest.clearAllMocks(); });
 
+  // A provider that TAKES a key: the card has a credential field, it is
+  // empty, and the connection is stored — so there is nothing to check with
+  // except the credential the server holds, which is the one that does not
+  // match.
+  const KEYED = [{
+    id: 'openai', name: 'OpenAI', description: '', config_fields: [],
+    auth_methods: [{
+      id: 'api_key', name: 'API Key', description: '',
+      fields: [{
+        key: 'api_key', label: 'API Key', type: 'credential', required: true,
+        placeholder: '', description: '', default: '', options: [],
+      }],
+    }],
+  }] as never[];
+
   it('does not ask the server about the entry while a replacement is pending', async () => {
+    render(
+      <MantineProvider>
+        <LLMProvidersPanel
+          projectId="proj-1"
+          providers={KEYED}
+          value={[form({ id: 'default', provider: 'openai', authMethod: 'api_key', apiKey: '' })]}
+          onChange={jest.fn()}
+          secrets={[{ key: 'llm-credentials', masked: 'sk-***old', updated_at: '' }]}
+          layersByProviderId={{}}
+          savedIds={['default']}
+          savedEntries={entriesFrom([form({ id: 'default', provider: 'openai', authMethod: 'api_key' })])}
+          credentialsPending={['default']}
+        />
+      </MantineProvider>,
+    );
+    fireEvent.click(screen.getAllByRole('button', { name: 'Check connection' })[0]);
+    await act(async () => {});
+    expect(api.listLiveLLMModelsForProvider).not.toHaveBeenCalled();
+    expect(api.listLiveLLMModels).not.toHaveBeenCalled();
+  });
+
+  // But a draft that takes NO key has nothing to type, and the draft route
+  // reads no stored secret — so the check it would make is the honest one.
+  // Refusing it stranded the recovery: switching a failed slot to Ollama
+  // also clears the model, and Save needs one.
+  it('still checks a pending connection whose auth method takes no key', async () => {
     render(
       <MantineProvider>
         <LLMProvidersPanel
@@ -489,8 +530,10 @@ describe('LLMProvidersPanel — a pending credential stops the request itself', 
     );
     fireEvent.click(screen.getAllByRole('button', { name: 'Check connection' })[0]);
     await act(async () => {});
+    // The form's own values, server-side, with no credential of any kind.
+    expect(api.listLiveLLMModels).toHaveBeenCalled();
+    // Never the route that would use the credential the server still holds.
     expect(api.listLiveLLMModelsForProvider).not.toHaveBeenCalled();
-    expect(api.listLiveLLMModels).not.toHaveBeenCalled();
   });
 });
 

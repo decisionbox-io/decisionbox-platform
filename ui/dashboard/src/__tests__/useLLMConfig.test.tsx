@@ -1578,3 +1578,105 @@ describe('useLLMConfig — a late answer does not survive a removal', () => {
     expect(hook.result.current.discoveredModels[key]).toBeUndefined();
   });
 });
+
+// --- review round 19 --------------------------------------------------
+
+// The seeded pair is the whole point of the pre-fill: someone reviews what
+// the project is already running and confirms it. Judging "could this model
+// have come from the discarded key" by whether it was STORED answered yes
+// for every model on a legacy project, nothing being stored there — so
+// typing a key and clearing it erased the pre-filled default and blocked
+// Save on "Pick a default model", which is the dead end this page exists to
+// remove.
+describe('useLLMConfig — a credential draft does not take the pre-filled model with it', () => {
+  const SEEDED = {
+    seeded: true,
+    seeded_providers: true,
+    seeded_layer_models: true,
+    configured: false,
+    providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+    layer_models: { default: { provider_id: 'default', model: 'opus' } },
+  };
+
+  it('keeps a model nobody picked under the draft', async () => {
+    const hook = await loadedWith(SEEDED);
+    expect(hook.result.current.layerModels['default']?.model).toBe('opus');
+    // Nothing is stored, so there is no stored value to compare against.
+    expect(hook.result.current.savedLayerModels).toEqual({});
+
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-key' })),
+      );
+    });
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: '' })),
+      );
+    });
+
+    expect(hook.result.current.layerModels['default']?.model).toBe('opus');
+    expect(hook.result.current.validationError).toBeFalsy();
+  });
+
+  // And one chosen BEFORE the key was typed is equally not the key's.
+  it('keeps a model chosen before the key was typed', async () => {
+    const hook = await loadedWith(SEEDED);
+    act(() => {
+      hook.result.current.setLayerModels({
+        default: { provider_id: 'default', model: 'chosen-first' },
+      });
+    });
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-key' })),
+      );
+    });
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: '' })),
+      );
+    });
+
+    expect(hook.result.current.layerModels['default']?.model).toBe('chosen-first');
+  });
+});
+
+// The "credentials saved" badge is what tells a card it has a stored key to
+// check with. Refreshing it only on the success path left a partial save
+// contradicting itself: the entry whose write LANDED had its typed key
+// cleared — correctly, it is stored — and no badge, so its Check connection
+// was disabled over a credential that was saved.
+describe('useLLMConfig.save — the credential badge is refreshed on a partial save', () => {
+  it('reads the secret metadata back even when another entry failed', async () => {
+    (api.setSecret as jest.Mock).mockImplementation((_p: string, key: string) => (
+      key === 'llm-credentials' ? Promise.resolve({}) : Promise.reject(new Error('403'))
+    ));
+    // Nothing stored when the page loads; the badge can only come from a
+    // refresh made after the write.
+    (api.listSecrets as jest.Mock)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([{ key: 'llm-credentials', masked: 'sk-***new', updated_at: '' }]);
+    const hook = await loadedWith({
+      ...CONFIGURED,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: {} },
+      ],
+    });
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-key' })),
+      );
+    });
+
+    expect(hook.result.current.secrets).toEqual([]);
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+
+    // The save failed, and the badge for the half that landed is there.
+    expect(ok).toBe(false);
+    expect(hook.result.current.secrets.map((x) => x.key)).toContain('llm-credentials');
+  });
+});
