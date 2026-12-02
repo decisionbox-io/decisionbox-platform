@@ -1,14 +1,14 @@
 package database
 
 import (
-	"errors"
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	goauth "github.com/decisionbox-io/decisionbox/libs/go-common/auth"
 	gomongo "github.com/decisionbox-io/decisionbox/libs/go-common/mongodb"
-	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	"github.com/decisionbox-io/decisionbox/services/api/models"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
@@ -264,18 +264,35 @@ func (r *ProjectRepository) update(
 	}
 	unset := clearedProjectFields(p)
 
-	// A write that names no LLM field must not write one.
+	// Only the fields this request actually CHANGED.
 	//
-	// This handler reads the project, merges a request onto it and writes the
-	// whole document back — so a rename made from a stale read would replay
-	// its stale copy of the configuration over whatever landed in between,
-	// silently reverting it. Leaving those keys out of the write is exactly
-	// equivalent for a request that did not touch them, and removes the
-	// replay.
-	if opts.LeaveLLMConfigAlone {
-		for _, k := range llmConfigBSONFields {
-			delete(set, k)
-			delete(unset, k)
+	// The update handler reads the project, merges a request onto it and
+	// writes the whole struct back, so by default every write carries a copy
+	// of every field — including the ones it never touched, as they were when
+	// it read them. A write that lands after someone else's therefore reverts
+	// them. That is a single hazard with as many entrances as there are
+	// fields and callers, and it was found over and over, one entrance at a
+	// time: an unpinned configuration write, a rename, a prompts write, the
+	// lazy prompt seeder.
+	//
+	// Diffing against what the caller read closes all of them together, and
+	// asks nothing of the caller but the truth about what it read. A field
+	// the request did not touch is byte-identical and simply is not written;
+	// one the handler derived — a mirror, a stamp, a normalisation — differs
+	// and is.
+	if opts.Baseline != nil {
+		base, berr := projectSetDocument(opts.Baseline)
+		if berr != nil {
+			return berr
+		}
+		for k, v := range set {
+			// updated_at always moves and is always this write's to set.
+			if k == "updated_at" {
+				continue
+			}
+			if before, had := base[k]; had && sameBSONValue(before, v) {
+				delete(set, k)
+			}
 		}
 	}
 
@@ -292,43 +309,33 @@ func (r *ProjectRepository) update(
 		filter["llm_config_revision"] = revisionPin
 	}
 
-	// FindOneAndUpdate rather than UpdateOne when the revision advances, so
-	// the value handed back is the one MongoDB STORED.
+	// FindOneAndUpdate, returning the document AFTER the write, whenever this
+	// write was scoped to what it changed or advances the revision.
 	//
-	// Computing it in both layers was a real defect: the handler incremented
-	// its in-memory copy, the repository added one to that, and Mongo
-	// incremented the stored value once — so a successful save reported a
-	// revision one ahead of the truth and the next save pinned to it got a
-	// conflict it had not earned. One place decides, and it is the write.
-	if opts.AdvanceLLMConfigRevision {
-		stored, ferr := r.findOneAndUpdateRevision(ctx, oid, filter, update)
-		p.ID = id
+	// Both for the same reason: the caller's struct is the merge target AND
+	// its JSON response, so what it holds is what this request computed — not
+	// what is stored. For a scoped write those differ by exactly the fields
+	// it deliberately did not write, and the handler reads some of them back
+	// out (llm_config_required comes from the configuration), so a rename
+	// could answer that a project still needs setup moments after it was
+	// configured. For the revision they differ because the increment belongs
+	// to Mongo. Reading the post-image settles both without either layer
+	// guessing.
+	if opts.Baseline != nil || opts.AdvanceLLMConfigRevision {
+		var after models.Project
+		ferr := r.col.FindOneAndUpdate(ctx, filter, update,
+			options.FindOneAndUpdate().SetReturnDocument(options.After),
+		).Decode(&after)
 		if ferr != nil {
 			if errors.Is(ferr, mongo.ErrNoDocuments) {
+				p.ID = id
 				return r.revisionMissOrConflict(ctx, oid, revisionPin)
 			}
+			p.ID = id
 			return fmt.Errorf("update project: %w", ferr)
 		}
-		p.LLMConfigRevision = stored
-		return nil
-	}
-
-	// FindOneAndUpdate here too when the write deliberately LEAVES the
-	// configuration alone: Mongo keeps whatever landed in between, but the
-	// caller's struct is its own JSON response — and the handler derives
-	// llm_config_required from it — so returning the copy this request was
-	// holding would report a project as still needing setup moments after it
-	// was configured.
-	if opts.LeaveLLMConfigAlone {
-		kept, ferr := r.findOneAndUpdateLLMConfig(ctx, filter, update)
+		*p = after
 		p.ID = id
-		if ferr != nil {
-			if errors.Is(ferr, mongo.ErrNoDocuments) {
-				return r.revisionMissOrConflict(ctx, oid, revisionPin)
-			}
-			return fmt.Errorf("update project: %w", ferr)
-		}
-		kept.applyTo(p)
 		return nil
 	}
 
@@ -342,72 +349,6 @@ func (r *ProjectRepository) update(
 		return r.revisionMissOrConflict(ctx, oid, revisionPin)
 	}
 	return nil
-}
-
-// storedLLMConfig is the LLM half of a project as the database holds it.
-type storedLLMConfig struct {
-	LLMProviders       []llmlayer.ProviderEntry       `bson:"llm_providers"`
-	LayerModels        map[string]llmlayer.LayerModel `bson:"layer_models"`
-	LLM                models.LLMConfig               `bson:"llm"`
-	BlurbLLM           *models.BlurbLLMConfig         `bson:"blurb_llm"`
-	ReasoningEnabled   *bool                          `bson:"reasoning_enabled"`
-	PromptCacheEnabled *bool                          `bson:"prompt_cache_enabled"`
-	LLMConfigVersion   int                            `bson:"llm_config_version"`
-	LLMConfigRevision  int                            `bson:"llm_config_revision"`
-}
-
-func (c storedLLMConfig) applyTo(p *models.Project) {
-	p.LLMProviders = c.LLMProviders
-	p.LayerModels = c.LayerModels
-	p.LLM = c.LLM
-	p.BlurbLLM = c.BlurbLLM
-	p.ReasoningEnabled = c.ReasoningEnabled
-	p.PromptCacheEnabled = c.PromptCacheEnabled
-	p.LLMConfigVersion = c.LLMConfigVersion
-	p.LLMConfigRevision = c.LLMConfigRevision
-}
-
-// findOneAndUpdateLLMConfig applies the update and returns the LLM
-// configuration as it stands AFTER it.
-func (r *ProjectRepository) findOneAndUpdateLLMConfig(
-	ctx context.Context,
-	filter, update bson.M,
-) (storedLLMConfig, error) {
-	var after storedLLMConfig
-	err := r.col.FindOneAndUpdate(ctx, filter, update,
-		options.FindOneAndUpdate().SetReturnDocument(options.After).SetProjection(bson.M{
-			"llm_providers":        1,
-			"layer_models":         1,
-			"llm":                  1,
-			"blurb_llm":            1,
-			"reasoning_enabled":    1,
-			"prompt_cache_enabled": 1,
-			"llm_config_version":   1,
-			"llm_config_revision":  1,
-		}),
-	).Decode(&after)
-	return after, err
-}
-
-// findOneAndUpdateRevision applies the update and returns the stored
-// llm_config_revision as it is AFTER it.
-func (r *ProjectRepository) findOneAndUpdateRevision(
-	ctx context.Context,
-	oid primitive.ObjectID,
-	filter, update bson.M,
-) (int, error) {
-	var after struct {
-		LLMConfigRevision int `bson:"llm_config_revision"`
-	}
-	err := r.col.FindOneAndUpdate(ctx, filter, update,
-		options.FindOneAndUpdate().
-			SetReturnDocument(options.After).
-			SetProjection(bson.M{"llm_config_revision": 1}),
-	).Decode(&after)
-	if err != nil {
-		return 0, err
-	}
-	return after.LLMConfigRevision, nil
 }
 
 // revisionMissOrConflict tells a project that is gone from one whose
@@ -443,18 +384,41 @@ func projectSetDocument(p *models.Project) (bson.M, error) {
 	return out, nil
 }
 
-// llmConfigBSONFields are every stored field the LLM configuration is spread
-// across — the plural halves, the legacy mirror an older agent image reads,
-// and the two generation counters.
-var llmConfigBSONFields = []string{
-	"llm_providers",
-	"layer_models",
-	"llm",
-	"blurb_llm",
-	"reasoning_enabled",
-	"prompt_cache_enabled",
-	"llm_config_version",
-	"llm_config_revision",
+// CaptureProjectBaseline deep-copies a project, for ProjectWriteOptions.Baseline.
+//
+// It has to be DEEP. The merge that follows mutates maps and slices in place
+// — normalizeLLMLayerConfig rewrites entry ids through the slice it was
+// handed, setDefaultRowToggle writes into the layer-models map — so a
+// shallow copy moves with them, the diff sees no change, and the field the
+// user actually edited is the one that does not get written. A plain `*p`
+// looks right and silently drops edits, which is worse than no baseline at
+// all; this exists so no caller has to get that right twice.
+//
+// Through the same encoder the diff uses, so a round-tripped copy compares
+// equal to its original field for field.
+func CaptureProjectBaseline(p *models.Project) (*models.Project, error) {
+	raw, err := bson.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("capture project baseline: %w", err)
+	}
+	var out models.Project
+	if err := bson.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("capture project baseline: %w", err)
+	}
+	out.ID = p.ID
+	return &out, nil
+}
+
+// sameBSONValue compares two decoded BSON values structurally, so a field
+// re-encoded from an unchanged struct compares equal to what is stored.
+//
+// reflect.DeepEqual is not enough on its own here only because the two sides
+// are both freshly decoded from bson.Marshal of the same Go types, which
+// makes their shapes directly comparable — so it is exactly enough, and
+// saying so is cheaper than a bespoke walk that could disagree with the
+// encoder.
+func sameBSONValue(a, b interface{}) bool {
+	return reflect.DeepEqual(a, b)
 }
 
 func (r *ProjectRepository) Delete(ctx context.Context, id string) error {

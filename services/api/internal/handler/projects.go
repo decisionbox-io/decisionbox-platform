@@ -514,6 +514,20 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The project exactly as read, kept untouched while the merge below
+	// rewrites `existing`. The write compares against it to carry only what
+	// this request changed — see ProjectWriteOptions.Baseline.
+	//
+	// A DEEP copy, through the helper: the merge mutates maps and slices in
+	// place, so a shallow one moves with them and the diff would drop the
+	// very field the request edited.
+	baseline, err := database.CaptureProjectBaseline(existing)
+	if err != nil {
+		apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Error("Failed to snapshot project")
+		writeError(w, http.StatusInternalServerError, "failed to update project")
+		return
+	}
+
 	bodyBytes, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
@@ -556,7 +570,6 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	llmBefore := captureLLMPreMergeState(existing, llmPin)
-
 
 	// Managed-inference override (no-op unless AI_GATEWAY_URL is set):
 	// canonicalize the incoming AI config to the gateway preset before
@@ -749,9 +762,9 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// asserted, whether the configuration actually changed, and whether the
 	// request named any LLM field at all.
 	llmSent := llmFieldSent(sentFields)
-	// Whether this write will persist an LLM field at all: a request that
-	// named one, or any write on a managed deployment, where the gateway
-	// preset is applied to every one.
+	// Whether this write may change the configuration at all: a request that
+	// named part of it, or any write on a managed deployment, where the
+	// gateway preset is applied to every one.
 	persistsLLMConfig := llmSent || managedai.Enabled()
 	writeErr := h.repo.UpdateProjectWrite(r.Context(), id, existing, database.ProjectWriteOptions{
 		// The expectation the CLIENT asserted, or — for a write that touches
@@ -771,12 +784,17 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		// be older than this request's read and is the one it wants checked.
 		ExpectLLMConfigRevision:  llmWriteExpectation(llmBefore, persistsLLMConfig),
 		AdvanceLLMConfigRevision: llmConfigAdvances(existing, llmBefore),
-		// A managed deployment is the exception: managedai.Apply replaces the
-		// configuration with the gateway preset on EVERY write, named or
-		// not, so omitting the fields would discard the preset the response
-		// then claims. There is no user-supplied configuration there to
-		// replay in the first place.
-		LeaveLLMConfigAlone: !persistsLLMConfig,
+		// The project as this request READ it, so the write carries only what
+		// it changed.
+		//
+		// This replaces naming the fields to spare. Which fields a request
+		// may write is not knowable from a list — a managed deployment
+		// rewrites the configuration on every write, a legacy block moves
+		// rows, a stamp and a mirror are derived — and every list I tried
+		// was wrong for one of them. What the request changed is knowable
+		// exactly, by comparison, and it is the same answer for every field
+		// on the document rather than for the ones someone remembered.
+		Baseline: baseline,
 	})
 	if errors.Is(writeErr, database.ErrLLMConfigRevisionConflict) {
 		writeError(w, http.StatusConflict, llmConfigRevisionConflictMessage)

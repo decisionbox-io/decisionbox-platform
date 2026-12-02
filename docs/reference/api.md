@@ -558,11 +558,15 @@ would both propose the next, and whichever landed second would publish its
 configuration under a revision an editor already holds — so a stale save
 would pass. An atomic increment gives two changing writes two revisions.
 
-A request that names **no** LLM field does not write one. This endpoint reads
-the project, merges the request onto it and writes the whole document back, so
-a rename made from a stale read would otherwise replay its own copy of the
-configuration over whatever landed in between. Leaving those keys out is
-exactly equivalent for a request that did not touch them.
+**A write carries only the fields the request changed** — every field, not
+just the LLM ones. This endpoint reads the project, merges the request onto it
+and hands the whole document to the write, so without that scoping a rename
+made from a stale read replays its own copy of everything it did not touch and
+silently reverts whatever landed in between. The write compares against the
+project as the request read it: a field it did not touch is not written, and
+one it changed or derived is. Two editors changing different fields therefore
+keep each other's changes, and the response reports what the database holds
+rather than what the request computed.
 
 An explicit `null` precondition is a `400`, not an omission: a client that
 serialises a missing revision as `null` is asking for a conditional write and

@@ -3477,3 +3477,93 @@ func TestUpdate_RefusesADuplicatedPrecondition(t *testing.T) {
 		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
 	}
 }
+
+// --- the classes, not the instances ----------------------------------
+
+// The revision must move when the configuration a client is SHOWN changes,
+// and not otherwise. That is one property, and it is stated here as one:
+// the fingerprint agrees with the rendered response, whatever the mutation.
+//
+// Ten review rounds found eight separate instances of the two disagreeing — a
+// legacy toggle, a seeded half, a resolved toggle, a synthesised entry, a
+// blurb override, an echoed response. Each was fixed where it was found. They
+// were all the same defect: two renderings of one thing. This test is what
+// the single rendering buys.
+func TestLLMConfigFingerprint_AgreesWithWhatTheClientIsShown(t *testing.T) {
+	base := func() *models.Project {
+		p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+		p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus", Config: map[string]string{"region": "us-east-1"}}
+		p.LLMProviders = []llmlayer.ProviderEntry{
+			{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{"region": "us-east-1"}},
+		}
+		p.LayerModels = map[string]llmlayer.LayerModel{
+			llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+		}
+		p.LLMConfigVersion = llmlayer.ConfigVersion
+		return p
+	}
+
+	no := func(*models.Project) {}
+	mutations := map[string]func(*models.Project){
+		"nothing at all":              no,
+		"the project name":            func(p *models.Project) { p.Name = "renamed" },
+		"the revision itself":         func(p *models.Project) { p.LLMConfigRevision += 7 },
+		"the default model":           func(p *models.Project) { p.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "sonnet"} },
+		"an added override":           func(p *models.Project) { p.LayerModels[llmlayer.LayerExploration] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "haiku"} },
+		"the connection's region":     func(p *models.Project) { p.LLMProviders[0].Config["region"] = "eu-west-1" },
+		"the connection's provider":   func(p *models.Project) { p.LLMProviders[0].Provider = "ollama" },
+		"a project-level toggle":      func(p *models.Project) { off := false; p.PromptCacheEnabled = &off },
+		"the legacy block":            func(p *models.Project) { p.LLM.Model = "something-else" },
+		"clearing the stored entries": func(p *models.Project) { p.LLMProviders = nil },
+		"clearing the stored rows":    func(p *models.Project) { p.LayerModels = nil },
+		"a legacy blurb override":     func(p *models.Project) { p.BlurbLLM = &models.BlurbLLMConfig{Provider: "openai", Model: "gpt-4o-mini"} },
+		"an entry-level token cap":    func(p *models.Project) { p.LLMProviders[0].Config["max_input_tokens"] = "8192" },
+	}
+
+	shown := func(p *models.Project) string {
+		r := projectLLMConfigFor(p)
+		r.Revision = 0
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return string(b)
+	}
+
+	before := base()
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			after := base()
+			mutate(after)
+
+			sameShown := shown(before) == shown(after)
+			samePrint := llmConfigFingerprint(before) == llmConfigFingerprint(after)
+			if sameShown != samePrint {
+				t.Errorf("the client is shown %s but the fingerprint says %s — the revision would %s",
+					map[bool]string{true: "the same thing", false: "something different"}[sameShown],
+					map[bool]string{true: "nothing changed", false: "something changed"}[samePrint],
+					map[bool]string{true: "not move when it must", false: "move when it must not"}[samePrint])
+			}
+		})
+	}
+}
+
+// A client that round-trips the response back is the shape that exposed this
+// most often, so it gets its own case: nothing it echoes may move the
+// revision, and the revision field it echoes is not part of the question.
+func TestLLMConfigFingerprint_AnEchoedResponseChangesNothing(t *testing.T) {
+	repo := newMockProjectRepo()
+	p := configuredProject(t, repo)
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	first := llmConfigFingerprint(stored)
+
+	shown := projectLLMConfigFor(stored)
+	echoed := *stored
+	echoed.LLMProviders = shown.Providers
+	echoed.LayerModels = shown.LayerModels
+	echoed.LLMConfigRevision += 3
+
+	if llmConfigFingerprint(&echoed) != first {
+		t.Error("echoing the response back looks like a change, so it would earn another editor a 409 for nothing")
+	}
+}

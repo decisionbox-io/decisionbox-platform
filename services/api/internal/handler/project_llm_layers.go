@@ -889,6 +889,22 @@ func (h *ProjectsHandler) GetProjectLLMConfig(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	writeJSON(w, http.StatusOK, projectLLMConfigFor(project))
+}
+
+// projectLLMConfigFor builds the per-layer configuration as this endpoint
+// reports it: the stored halves, each seeded from the legacy fields where it
+// is not stored, with the default row's toggles stated explicitly.
+//
+// Extracted because the REVISION is a fingerprint of exactly this. The
+// revision has to move when the configuration a client is SHOWN changes, and
+// a second rendering built to mirror this one drifted from it in both
+// directions, round after round — a legacy toggle write that moved the shown
+// value without moving the revision, a client echoing this response back and
+// bumping it for no change, a seeded half, a resolved toggle, a synthesised
+// entry. Two renderings cannot be kept in agreement by care. One can only
+// agree with itself.
+func projectLLMConfigFor(project *models.Project) projectLLMConfigResponse {
 	resp := projectLLMConfigResponse{
 		Configured:      project.LLMConfigured(),
 		Version:         project.LLMConfigVersion,
@@ -905,7 +921,7 @@ func (h *ProjectsHandler) GetProjectLLMConfig(w http.ResponseWriter, r *http.Req
 		resp.Providers = []llmlayer.ProviderEntry{}
 	}
 	resp.LayerModels = withEffectiveDefaultToggles(project, resp.LayerModels)
-	writeJSON(w, http.StatusOK, resp)
+	return resp
 }
 
 // withEffectiveDefaultToggles states the default row's two booleans
@@ -1407,94 +1423,6 @@ func ambiguousLLMConfigRevisionPin(body []byte) string {
 	return ""
 }
 
-// llmConfigFingerprint renders the two halves of a project's per-layer
-// configuration deterministically, so a write that changes nothing can be
-// told from one that does.
-//
-// Deterministic because map iteration is not: without sorting, the same
-// configuration rendered twice compares unequal roughly always, and every
-// save would bump the revision and refuse a second editor's pending save over
-// a change nobody made.
-//
-// Not llmlayer.ConfigKey, which deliberately drops model, reasoning_enabled
-// and prompt_cache because they do not identify a CONNECTION. They are all
-// configuration changes, and a revision has to move for them.
-func llmConfigFingerprint(p *models.Project) string {
-	var b strings.Builder
-
-	entries := make([]llmlayer.ProviderEntry, len(p.LLMProviders))
-	copy(entries, p.LLMProviders)
-	sort.Slice(entries, func(i, j int) bool {
-		return llmlayer.NormalizeProviderID(entries[i].ID) < llmlayer.NormalizeProviderID(entries[j].ID)
-	})
-	for _, e := range entries {
-		writeCounted(&b, llmlayer.NormalizeProviderID(e.ID))
-		writeCounted(&b, e.Label)
-		writeCounted(&b, e.Provider)
-		writeSortedConfig(&b, e.Config)
-	}
-	b.WriteString("\x02")
-	// Whenever EITHER half is derived, the settings page is shown values that
-	// come from the legacy fields — so those fields are part of the
-	// configuration a pin asserts.
-	//
-	// With no rows that is the model; with no ENTRIES it is the connections,
-	// which EffectiveProviders synthesises from the same fields. Asking only
-	// about the rows missed the second case, so on a project with rows and no
-	// stored entries a legacy write changed the connection GET reports while
-	// the revision stood still, and a save pinned to it restored the old one.
-	//
-	// Not when both halves are stored: dualWriteLegacyLLM rewrites these
-	// fields from the resolved rows on every configured write, so including
-	// them there would count one change twice.
-	if len(p.LayerModels) == 0 || len(p.LLMProviders) == 0 {
-		writeCounted(&b, p.LLM.Provider)
-		writeCounted(&b, p.LLM.Model)
-		writeSortedConfig(&b, p.LLM.Config)
-		// SeedFromLegacy carries these two onto the derived default row, so a
-		// legacy write that turns caching off changes the pre-filled value of
-		// a control on screen. Without them in here, a page opened before
-		// that write could save its old pre-fill against a pin the server
-		// still accepted and turn caching back on.
-		writeCounted(&b, boolPointerKey(p.PromptCacheEnabled))
-		writeCounted(&b, boolPointerKey(p.ReasoningEnabled))
-		if blurb := p.BlurbLLM; blurb != nil {
-			writeCounted(&b, blurb.Provider)
-			writeCounted(&b, blurb.Model)
-			writeSortedConfig(&b, blurb.Config)
-		}
-		b.WriteString("\x03")
-	}
-	for _, key := range sortedLayerKeys(p.LayerModels) {
-		lm := p.LayerModels[key]
-		writeCounted(&b, key)
-		writeCounted(&b, llmlayer.NormalizeProviderID(lm.ProviderID))
-		writeCounted(&b, lm.Model)
-		// RESOLVED, not raw, for the default row's two toggles.
-		//
-		// GET /llm/config states them explicitly on that row whatever the
-		// stored map says, filling an omission from the legacy project
-		// toggles — so the raw map and the shown configuration disagree in
-		// both directions. A legacy toggle write changed what the next
-		// editor sees while the raw row stood still (no bump, and a stale
-		// form could undo it), and a client echoing the GET response back
-		// added the stated keys and bumped the revision for a change nobody
-		// made (a 409 nobody earned).
-		writeSortedConfig(&b, resolvedRowConfig(p, key, lm))
-	}
-	return b.String()
-}
-
-// resolvedRowConfig renders a row's config with the DEFAULT row's two
-// toggles stated the way GET /llm/config states them, so the fingerprint
-// compares the configuration a client is shown rather than the map as typed.
-func resolvedRowConfig(p *models.Project, key string, lm llmlayer.LayerModel) map[string]string {
-	if key != llmlayer.DefaultLayer {
-		return lm.Config
-	}
-	return resolvedToggles(p.LLMLayerConfig(), lm)
-}
-
 // resolvedToggles states a row's two toggles as the given configuration
 // resolves them — which merges the entry's config over the project-level
 // fields, and is therefore what actually runs.
@@ -1517,41 +1445,33 @@ func resolvedToggles(cfg llmlayer.ProjectConfig, lm llmlayer.LayerModel) map[str
 	return out
 }
 
-// boolPointerKey renders a tri-state legacy toggle: unset is its own value,
-// because "not set here" resolves differently from either explicit choice.
-func boolPointerKey(v *bool) string {
-	if v == nil {
-		return "unset"
-	}
-	return boolConfigValue(*v)
-}
-
-func writeSortedConfig(b *strings.Builder, cfg map[string]string) {
-	keys := make([]string, 0, len(cfg))
-	for k := range cfg {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	b.WriteString(strconv.Itoa(len(keys)))
-	b.WriteString(":")
-	for _, k := range keys {
-		writeCounted(b, k)
-		writeCounted(b, cfg[k])
-	}
-}
-
-// writeCounted length-prefixes a string, so no value can impersonate a
-// delimiter.
+// llmConfigFingerprint identifies the configuration a client would be SHOWN
+// for this project.
 //
-// Config keys and values are arbitrary — a base_url, a model id, a PEM
-// certificate — and joining them with separators meant a value containing one
-// could fingerprint identically to a map with an extra field. An accepted
-// edit would then change the stored configuration without invalidating any
-// pin, which is the one thing this fingerprint exists to prevent.
-func writeCounted(b *strings.Builder, s string) {
-	b.WriteString(strconv.Itoa(len(s)))
-	b.WriteString(":")
-	b.WriteString(s)
+// Taken from the one rendering the GET endpoint uses, not from a second one
+// built to mirror it. The revision must move when what a client sees changes,
+// and what it sees is derived — halves seeded from the legacy fields, the
+// default row's toggles resolved from a merge, rows withheld when their
+// connection has moved. A mirror of that drifted from it in both directions
+// repeatedly: a legacy write moving the shown value while the revision stood
+// still, and an unchanged echo of the response bumping it for nothing. This
+// cannot drift, because there is only one renderer.
+//
+// The revision itself is zeroed before encoding: it is the answer, not part
+// of the question.
+//
+// json.Marshal is deterministic for this shape — Go sorts map keys, and the
+// slices keep their order — so equal configurations encode equal.
+func llmConfigFingerprint(p *models.Project) string {
+	shown := projectLLMConfigFor(p)
+	shown.Revision = 0
+	encoded, err := json.Marshal(shown)
+	if err != nil {
+		// Unreachable for this shape; a distinct value keeps a marshal
+		// failure from reading as "nothing changed" and skipping a bump.
+		return "unencodable"
+	}
+	return string(encoded)
 }
 
 // llmConfigRevisionConflict reports a save made against a configuration that

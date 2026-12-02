@@ -5,6 +5,7 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
@@ -132,10 +133,16 @@ func TestInteg_ProjectWrite_RevisionPinMatchesTheStoredValue(t *testing.T) {
 	}
 }
 
-// A write that names no LLM field must not write one: this document is
-// written whole, so a rename made from a stale read would otherwise replay
-// its own copy of the configuration over whatever landed in between.
-func TestInteg_ProjectWrite_LeavesTheConfigurationAloneWhenAsked(t *testing.T) {
+// A write carries only the fields its request CHANGED, for every field — not
+// a list someone remembered.
+//
+// This document is written whole by default, so a write made from a stale
+// read replays its own copy of everything it did not touch. That is one
+// hazard with as many entrances as there are fields and callers, and it was
+// found one entrance at a time over several review rounds. Diffing against
+// what the caller read closes all of them, so this test varies the field
+// rather than the caller.
+func TestInteg_ProjectWrite_CarriesOnlyWhatTheRequestChanged(t *testing.T) {
 	ctx := context.Background()
 	repo := NewProjectRepository(testDB)
 	p := revisionFixture(t, repo, "revision-leave-alone")
@@ -158,9 +165,13 @@ func TestInteg_ProjectWrite_LeavesTheConfigurationAloneWhenAsked(t *testing.T) {
 	}
 
 	// The rename lands second, holding the OLD configuration.
+	baseline, err := CaptureProjectBaseline(renamer)
+	if err != nil {
+		t.Fatalf("CaptureProjectBaseline: %v", err)
+	}
 	renamer.Name = "renamed from a stale read"
 	if err := repo.UpdateProjectWrite(ctx, p.ID, renamer, ProjectWriteOptions{
-		LeaveLLMConfigAlone: true,
+		Baseline: baseline,
 	}); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
@@ -269,9 +280,13 @@ func TestInteg_ProjectWrite_ReportsTheKeptConfiguration(t *testing.T) {
 		t.Fatalf("editor: %v", err)
 	}
 
+	baseline, err := CaptureProjectBaseline(renamer)
+	if err != nil {
+		t.Fatalf("CaptureProjectBaseline: %v", err)
+	}
 	renamer.Name = "renamed"
 	if err := repo.UpdateProjectWrite(ctx, p.ID, renamer, ProjectWriteOptions{
-		LeaveLLMConfigAlone: true,
+		Baseline: baseline,
 	}); err != nil {
 		t.Fatalf("rename: %v", err)
 	}
@@ -289,5 +304,148 @@ func TestInteg_ProjectWrite_ReportsTheKeptConfiguration(t *testing.T) {
 	}
 	if !renamer.LLMConfigured() {
 		t.Error("the response says the project still needs setup, moments after it was configured")
+	}
+}
+
+// The same property, over the FIELDS rather than over the callers: whatever
+// one request changes, a concurrent request that changed something else keeps
+// its own change. Stated once, for the whole document.
+func TestInteg_ProjectWrite_ConcurrentWritesKeepEachOthersFields(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+
+	cases := []struct {
+		name                string
+		mine                func(*models.Project)
+		yours               func(*models.Project)
+		mineKept, yoursKept func(*models.Project) bool
+	}{
+		{
+			name: "a rename against an LLM edit",
+			mine: func(p *models.Project) { p.Name = "mine" },
+			yours: func(p *models.Project) {
+				p.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "yours"}
+			},
+			mineKept:  func(p *models.Project) bool { return p.Name == "mine" },
+			yoursKept: func(p *models.Project) bool { return p.LayerModels[llmlayer.DefaultLayer].Model == "yours" },
+		},
+		{
+			name: "a prompts edit against an LLM edit",
+			mine: func(p *models.Project) { p.Prompts = &models.ProjectPrompts{Exploration: "mine"} },
+			yours: func(p *models.Project) {
+				p.LLMProviders = []llmlayer.ProviderEntry{{ID: llmlayer.DefaultProviderID, Provider: "ollama"}}
+			},
+			mineKept: func(p *models.Project) bool { return p.Prompts != nil && p.Prompts.Exploration == "mine" },
+			yoursKept: func(p *models.Project) bool {
+				return len(p.LLMProviders) == 1 && p.LLMProviders[0].Provider == "ollama"
+			},
+		},
+		{
+			name: "an LLM edit against a rename",
+			mine: func(p *models.Project) {
+				p.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "mine"}
+			},
+			yours:     func(p *models.Project) { p.Name = "yours" },
+			mineKept:  func(p *models.Project) bool { return p.LayerModels[llmlayer.DefaultLayer].Model == "mine" },
+			yoursKept: func(p *models.Project) bool { return p.Name == "yours" },
+		},
+		{
+			name:      "a domain edit against a warehouse edit",
+			mine:      func(p *models.Project) { p.Category = "mine" },
+			yours:     func(p *models.Project) { p.Warehouse = models.WarehouseConfig{Provider: "snowflake"} },
+			mineKept:  func(p *models.Project) bool { return p.Category == "mine" },
+			yoursKept: func(p *models.Project) bool { return p.Warehouse.Provider == "snowflake" },
+		},
+	}
+
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := revisionFixture(t, repo, fmt.Sprintf("scoped-write-%d", i))
+
+			// Both read the project.
+			mine, err := repo.GetByID(ctx, p.ID)
+			if err != nil {
+				t.Fatalf("GetByID: %v", err)
+			}
+			// Through the real helper, DEEP: the mutations below write
+			// into maps and slices, so a shallow copy would move with them
+			// and this test would pass while the diff dropped the edit.
+			myBaseline, err := CaptureProjectBaseline(mine)
+			if err != nil {
+				t.Fatalf("CaptureProjectBaseline: %v", err)
+			}
+			yours, _ := repo.GetByID(ctx, p.ID)
+			yourBaseline, err := CaptureProjectBaseline(yours)
+			if err != nil {
+				t.Fatalf("CaptureProjectBaseline: %v", err)
+			}
+
+			// Yours lands first.
+			c.yours(yours)
+			if err := repo.UpdateProjectWrite(ctx, p.ID, yours, ProjectWriteOptions{Baseline: yourBaseline}); err != nil {
+				t.Fatalf("yours: %v", err)
+			}
+			// Mine lands second, from the older read.
+			c.mine(mine)
+			if err := repo.UpdateProjectWrite(ctx, p.ID, mine, ProjectWriteOptions{Baseline: myBaseline}); err != nil {
+				t.Fatalf("mine: %v", err)
+			}
+
+			stored, err := repo.GetByID(ctx, p.ID)
+			if err != nil {
+				t.Fatalf("GetByID: %v", err)
+			}
+			if !c.mineKept(stored) {
+				t.Errorf("the second write's own change was lost: %+v", stored)
+			}
+			if !c.yoursKept(stored) {
+				t.Errorf("the second write reverted the first one's change: %+v", stored)
+			}
+			// And the response the second writer answers with is the stored
+			// truth, not the copy it was holding.
+			if !c.yoursKept(mine) {
+				t.Errorf("the response holds a stale copy: %+v", mine)
+			}
+		})
+	}
+}
+
+// A SHALLOW baseline is the mistake this helper exists to prevent, and it
+// fails in the direction that loses data silently — so the property is
+// pinned: the captured copy must not move when the project is mutated in
+// place afterwards.
+func TestInteg_CaptureProjectBaseline_IsDeep(t *testing.T) {
+	p := &models.Project{Name: "deep", Domain: "retail"}
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{"region": "us-east-1"}},
+	}
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	p.Profile = map[string]interface{}{"k": "v"}
+
+	baseline, err := CaptureProjectBaseline(p)
+	if err != nil {
+		t.Fatalf("CaptureProjectBaseline: %v", err)
+	}
+
+	// Exactly what the merge does: writes through the maps and slices it was
+	// handed, rather than replacing them.
+	p.LLMProviders[0].Provider = "ollama"
+	p.LLMProviders[0].Config["region"] = "eu-west-1"
+	p.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "haiku"}
+	p.Profile["k"] = "changed"
+
+	if baseline.LLMProviders[0].Provider != "bedrock" {
+		t.Error("the baseline's provider moved with the project")
+	}
+	if baseline.LLMProviders[0].Config["region"] != "us-east-1" {
+		t.Error("the baseline's connection config moved with the project")
+	}
+	if baseline.LayerModels[llmlayer.DefaultLayer].Model != "opus" {
+		t.Error("the baseline's layer models moved with the project")
+	}
+	if baseline.Profile["k"] != "v" {
+		t.Error("the baseline's profile moved with the project")
 	}
 }

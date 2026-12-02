@@ -81,16 +81,23 @@ func GetPrompts(projectRepo database.ProjectRepo, domainPackRepo database.Domain
 			// Seed prompts if not yet present (migration for old projects)
 			pack, err := domainPackRepo.GetBySlug(r.Context(), p.Domain)
 			if err == nil && pack != nil {
-				SeedProjectPrompts(p, pack)
-				// Prompts only: this path writes the whole project document
-				// from a read taken on a GET, so replaying its copy of the
-				// LLM configuration would restore the old providers and
-				// models under a newer revision — and the pin would then
-				// vouch for a configuration nobody saved.
-				if err := projectRepo.UpdateProjectWrite(r.Context(), id, p, database.ProjectWriteOptions{
-					LeaveLLMConfigAlone: true,
-				}); err != nil {
-					apilog.WithError(err).Warn("failed to seed project prompts")
+				// The project as read, so the write carries only the
+				// prompts this path actually seeds. Without it this write
+				// replays its copy of every other field — taken on a GET,
+				// so arbitrarily old — over whatever landed in between.
+				// Best-effort, as this whole seeding path is: the
+				// response is the prompts the caller asked for, and they
+				// are already in `p`.
+				baseline, berr := database.CaptureProjectBaseline(p)
+				if berr != nil {
+					apilog.WithError(berr).Warn("failed to snapshot project before seeding prompts")
+				} else {
+					SeedProjectPrompts(p, pack)
+					if err := projectRepo.UpdateProjectWrite(r.Context(), id, p, database.ProjectWriteOptions{
+						Baseline: baseline,
+					}); err != nil {
+						apilog.WithError(err).Warn("failed to seed project prompts")
+					}
 				}
 			}
 		}
@@ -117,10 +124,16 @@ func UpdatePrompts(projectRepo database.ProjectRepo) http.HandlerFunc {
 			return
 		}
 
-		// Update via project repo. Prompts only — see the seeding path above.
+		// Update via project repo, carrying only the prompts — see the
+		// seeding path above.
+		baseline, berr := database.CaptureProjectBaseline(p)
+		if berr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update prompts: "+berr.Error())
+			return
+		}
 		p.Prompts = &prompts
 		if err := projectRepo.UpdateProjectWrite(r.Context(), id, p, database.ProjectWriteOptions{
-			LeaveLLMConfigAlone: true,
+			Baseline: baseline,
 		}); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to update prompts: "+err.Error())
 			return

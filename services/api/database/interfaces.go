@@ -27,10 +27,22 @@ type ProjectWriteOptions struct {
 	// concurrent changes cannot publish different configurations under one
 	// revision — which would make a stale pin acceptable.
 	AdvanceLLMConfigRevision bool
-	// LeaveLLMConfigAlone omits every LLM field from the write. Set when the
-	// request named none of them: writing them back would replay this
-	// request's stale copy over whatever landed in between.
-	LeaveLLMConfigAlone bool
+	// Baseline is the project as the caller READ it, before merging the
+	// request onto it. When set, the write carries only the fields this
+	// request actually changed.
+	//
+	// This is what stops a write replaying its own stale copy of fields it
+	// never touched. The update handler reads the project, merges a request
+	// onto it and hands the whole struct back here — so without a baseline
+	// every write is a whole-document write, and a rename made from a read
+	// taken before someone else's save silently reverted it. That is one
+	// hazard with as many entrances as there are fields and callers; scoping
+	// the write to the diff closes all of them at once, and needs nothing
+	// from the caller except the truth about what it read.
+	//
+	// Nil means the old behaviour: write the document whole. Kept for the
+	// paths that legitimately own every field, such as a create.
+	Baseline *models.Project
 }
 
 type ProjectRepo interface {
@@ -38,11 +50,12 @@ type ProjectRepo interface {
 	GetByID(ctx context.Context, id string) (*models.Project, error)
 	List(ctx context.Context, limit, offset int) ([]*models.Project, error)
 	Update(ctx context.Context, id string, p *models.Project) error
-	// UpdateProjectWrite writes a project with the LLM-configuration options
-	// below, which exist because this document is written whole: a request
-	// that names no LLM field must not replay its stale copy of one, and the
-	// revision has to advance inside the atomic write rather than be set from
-	// a value the handler computed.
+	// UpdateProjectWrite writes a project, with the revision options below
+	// and against a BASELINE: the project as this request read it, before it
+	// merged anything onto it.
+	//
+	// The baseline is what makes the write field-scoped. See
+	// ProjectWriteOptions.Baseline.
 	UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts ProjectWriteOptions) error
 	Delete(ctx context.Context, id string) error
 	// DeleteCascade removes the project AND all rows in its
