@@ -401,3 +401,39 @@ describe('DefaultLayerModel — a catalogue-only answer is not an answer', () =>
     expect(await screen.findByRole('button', { name: 'Reload models' })).toBeInTheDocument();
   });
 });
+
+// --- review round 21 --------------------------------------------------
+
+// An enabled button in front of a call that does nothing is the same dead
+// end as a disabled Save with nothing saying why.
+//
+// "Reload models" was offered on the narrow question — is the list on screen
+// usable — while reloadModelsFor also asks whether the server can be asked
+// at all. For a connection the form has moved away from, or one whose
+// credential has not landed, it returns immediately: no request, no message,
+// no change. The card's own Check connection is the control that works
+// there, because it can use the draft.
+describe('DefaultLayerModel — the reload control is withheld when nothing can be asked', () => {
+  const RELOAD = /Reload models/i;
+
+  it('offers it for a stored connection whose list is empty', async () => {
+    renderCard();
+    expect(await screen.findByRole('button', { name: RELOAD })).toBeInTheDocument();
+  });
+
+  it('withholds it while the credential has not landed', async () => {
+    renderCard({ credentialsPending: ['default'] });
+    await act(async () => {});
+    expect(screen.queryByRole('button', { name: RELOAD })).not.toBeInTheDocument();
+  });
+
+  it('withholds it for a connection the form has moved away from', async () => {
+    renderCard({
+      entry: { id: 'default', provider: 'ollama', config: { base_url: 'http://new-host' } },
+      savedEntries: [{ id: 'default', provider: 'bedrock' }],
+      providers: [BEDROCK_META, { id: 'ollama', name: 'Ollama', description: '', auth_methods: [], config_fields: [] }],
+    });
+    await act(async () => {});
+    expect(screen.queryByRole('button', { name: RELOAD })).not.toBeInTheDocument();
+  });
+});

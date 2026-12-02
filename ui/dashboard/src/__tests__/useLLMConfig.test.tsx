@@ -1684,3 +1684,74 @@ describe('useLLMConfig.save — the credential badge is refreshed on a partial s
     expect(hook.result.current.secrets.map((x) => x.key)).toContain('llm-credentials');
   });
 });
+
+// --- review round 21 --------------------------------------------------
+
+// The Providers tab stays editable while a save is in flight, so a choice
+// made meanwhile was never in the payload. Forgetting the draft provenance
+// of every row left that newer choice untracked — and clearing the key
+// afterwards then no longer took it with it, so a later save could store a
+// model only the discarded key could reach.
+describe('useLLMConfig.save — a choice made during the save keeps its provenance', () => {
+  it('still clears it when the key it was picked under goes', async () => {
+    let release: (v: unknown) => void = () => {};
+    (api.updateProject as jest.Mock).mockImplementation(() => new Promise((res) => {
+      release = () => res({ id: 'p1', llm_config_revision: 2 });
+    }));
+    const hook = await loadedWith(CONFIGURED);
+
+    let saving: Promise<boolean> | undefined;
+    act(() => { saving = hook.result.current.save(); });
+    await waitFor(() => expect(api.updateProject).toHaveBeenCalled());
+
+    // A replacement credential and a model picked under it, mid-save.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'typed-mid-save' })),
+      );
+    });
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        exploration: { provider_id: 'default', model: 'only-the-mid-save-key-serves-this' },
+      });
+    });
+    await act(async () => { release({}); await saving; });
+
+    // The choice survives the save — it was never written.
+    expect(hook.result.current.layerModels['exploration']?.model)
+      .toBe('only-the-mid-save-key-serves-this');
+
+    // And it is still known to have come from that key, so it goes with it.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: '' })),
+      );
+    });
+    expect(hook.result.current.layerModels['exploration']?.model).toBe('');
+  });
+});
+
+// seeded_layer_models is new. A rolling deployment can put this dashboard in
+// front of the previous API, which answers `seeded: true` with a derived
+// default row and no per-half breakdown — and an absent field read as false
+// called that row STORED, which is the reading that unblocks the per-layer
+// save before anyone has confirmed the default.
+describe('useLLMConfig — a seeded row from an API that does not say which half', () => {
+  it('is still a seed, not a stored row', async () => {
+    const hook = await loadedWith({
+      seeded: true,
+      configured: false,
+      providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+      // No seeded_providers, no seeded_layer_models: the older shape.
+    });
+
+    expect(hook.result.current.hasStoredDefaultModel).toBe(false);
+    expect(hook.result.current.savedLayerModels).toEqual({});
+    // Which is what withholds the per-layer save: an override of a pair
+    // nobody has saved is an override of nothing.
+    expect(await hook.result.current.saveModels()).toBe(false);
+    expect(api.updateProject).not.toHaveBeenCalled();
+  });
+});

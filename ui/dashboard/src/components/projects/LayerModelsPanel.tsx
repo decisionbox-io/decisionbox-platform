@@ -28,6 +28,7 @@ import {
 import { LiveModelCombobox } from '@/components/common/LLMModelField';
 import { LayerConnectionTest } from './LayerConnectionTest';
 import { LayerModelFields } from './LayerModelFields';
+import { ReloadModelsButton } from './ReloadModelsButton';
 import {
   DEFAULT_LAYER as DEFAULT_LAYER_KEY, LAYER_TABLE_DESCRIPTIONS as TABLE_DESCRIPTIONS_LAYER,
   UseLiveLayerModels, useLiveLayerModels,
@@ -119,7 +120,7 @@ export function LayerModelsPanel({
   });
   const live = liveModels ?? ownLive;
   const {
-    modelsFor, needsReload, loadModelsFor, reloadModelsFor,
+    modelsFor, loadModelsFor,
     connectionKeyOf, selectModel, inheritAutofill, forgetAutofill, useAutoLoad,
   } = live;
 
@@ -323,15 +324,7 @@ export function LayerModelsPanel({
                       (next) => setRow(layer.key, next),
                     )}
                   />
-                  {needsReload(entryId, layer.key) && entryId && (
-                    <Button
-                      variant="subtle"
-                      size="compact-xs"
-                      onClick={() => { void reloadModelsFor(entryId, layer.key); }}
-                    >
-                      Reload models
-                    </Button>
-                  )}
+                  <ReloadModelsButton live={live} entryId={entryId} layer={layer.key} />
               </Stack>
               <LayerModelFields
                 row={effective}

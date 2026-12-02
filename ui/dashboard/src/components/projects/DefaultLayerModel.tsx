@@ -19,11 +19,12 @@
  * had already proved the connection worked.
  */
 
-import { Button, Stack, Text } from '@mantine/core';
+import { Stack, Text } from '@mantine/core';
 import { LLMProviderEntry, LayerModel, ProviderMeta } from '@/lib/api';
 import { LiveModelCombobox } from '@/components/common/LLMModelField';
 import { LayerModelFields } from './LayerModelFields';
 import { LayerConnectionTest } from './LayerConnectionTest';
+import { ReloadModelsButton } from './ReloadModelsButton';
 import { DEFAULT_LAYER, UseLiveLayerModels } from './useLiveLayerModels';
 
 export interface DefaultLayerModelProps {
@@ -89,15 +90,7 @@ export function DefaultLayerModel({
           value={row.model || ''}
           onChange={(val) => live.selectModel(DEFAULT_LAYER, row, val, liveModels, write)}
         />
-        {live.needsReload(entryId) && entry?.provider && (
-          <Button
-            variant="subtle"
-            size="compact-xs"
-            onClick={() => { void live.reloadModelsFor(entryId); }}
-          >
-            Reload models
-          </Button>
-        )}
+        {entry?.provider && <ReloadModelsButton live={live} entryId={entryId} />}
       </Stack>
       <LayerModelFields
         row={row}

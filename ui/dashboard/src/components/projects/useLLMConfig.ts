@@ -300,6 +300,8 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   savedIdsRef.current = savedIds;
   const credentialsPendingRef = useRef<string[]>([]);
   credentialsPendingRef.current = credentialsPending;
+  const layerModelsRef = useRef<Record<string, LayerModel>>({});
+  layerModelsRef.current = layerModels;
 
   const loadOnce = useRef(false);
   useEffect(() => {
@@ -314,14 +316,21 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         // The STORED rows, not the seeded ones: a derived default pair has
         // not been reviewed, and an override written against it would be an
         // override of something nobody chose.
-        setHasStoredDefaultModel(Boolean(!cfg.seeded_layer_models && cfg.layer_models?.[DEFAULT_LAYER]));
+        //
+        // `?? cfg.seeded` because seeded_layer_models is new: an older API
+        // answers a rolling deployment with `seeded: true` and no per-half
+        // breakdown, and reading the absent field as false called its
+        // derived row stored — which is the reading that unblocks the
+        // per-layer save before anyone has confirmed the default.
+        const rowsAreSeeded = cfg.seeded_layer_models ?? cfg.seeded;
+        setHasStoredDefaultModel(Boolean(!rowsAreSeeded && cfg.layer_models?.[DEFAULT_LAYER]));
         // Through the SAME transform the in-flight rows take, so the two are
         // comparable — the lesson savedEntries already learned. Raw, a
         // project whose entry carries a model-scoped setting looked edited
         // the moment it loaded, because materialiseEntrySettings had put that
         // setting on the form's row and not on this copy.
         setSavedLayerModels(
-          cfg.seeded_layer_models
+          rowsAreSeeded
             ? {}
             : materialiseEntrySettings(cfg.providers, cfg.layer_models || {}),
         );
@@ -501,6 +510,26 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     });
     setLayerModels(next);
   }, [layerModels, entryForms]);
+
+  /**
+   * Forgets the draft provenance of the rows a write stored — and only of
+   * those whose model is still the one that was written.
+   *
+   * Called after the write, where `written` is the payload and the ref is
+   * the form as it stands, which the two can differ by: the save is awaited,
+   * and the other tab is editable while it runs.
+   */
+  const forgetDraftChoicesWritten = useCallback((written: Record<string, LayerModel>) => {
+    const settled = Object.entries(written)
+      .filter(([layer, row]) => layerModelsRef.current[layer]?.model === row.model)
+      .map(([layer]) => layer);
+    if (settled.length === 0) return;
+    setPickedUnderDraft((prev) => {
+      const out = { ...prev };
+      for (const layer of settled) delete out[layer];
+      return out;
+    });
+  }, []);
 
   const entries = useMemo(() => entriesFrom(entryForms), [entryForms]);
 
@@ -686,9 +715,15 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setSavedIds(entries.map((e) => e.id));
       setSavedEntries(entries);
       setSavedLayerModels(layerModels);
-      // The rows are stored now, so no choice among them is draft-only any
-      // more — whatever happens to the credentials below.
-      setPickedUnderDraft({});
+      // The rows this write STORED are no longer draft-only choices —
+      // whatever happens to the credentials below.
+      //
+      // Only those, and only where the row still holds what was written.
+      // The Providers tab stays editable while a save is in flight, so a
+      // model picked under a replacement credential meanwhile was never in
+      // this payload; forgetting it wholesale left that choice untracked,
+      // and clearing the key afterwards no longer took it with them.
+      forgetDraftChoicesWritten(layerModels);
       setSeeded(false);
       setConfigured(true);
       setConfigRevision(nextRevision(saved, configRevision));
@@ -849,7 +884,8 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     } finally {
       setSaving(false);
     }
-  }, [projectId, entries, entryForms, layerModels, providers, validationError, configRevision, onSaved]);
+  }, [projectId, entries, entryForms, layerModels, providers, validationError,
+    configRevision, forgetDraftChoicesWritten, onSaved]);
 
   /**
    * saveModels persists the per-layer rows and NOTHING else.
@@ -879,9 +915,15 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setSavedGeneration((n) => n + 1);
       setConfigRevision(nextRevision(saved, configRevision));
       setSavedLayerModels(layerModels);
-      // The rows are stored now, so no choice among them is draft-only any
-      // more — whatever happens to the credentials below.
-      setPickedUnderDraft({});
+      // The rows this write STORED are no longer draft-only choices —
+      // whatever happens to the credentials below.
+      //
+      // Only those, and only where the row still holds what was written.
+      // The Providers tab stays editable while a save is in flight, so a
+      // model picked under a replacement credential meanwhile was never in
+      // this payload; forgetting it wholesale left that choice untracked,
+      // and clearing the key afterwards no longer took it with them.
+      forgetDraftChoicesWritten(layerModels);
       notifications.show({ title: 'Saved', message: 'Per-layer models updated', color: 'green' });
       onSaved?.(saved);
       return true;
@@ -891,7 +933,8 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     } finally {
       setSavingModels(false);
     }
-  }, [projectId, layerModels, validationError, hasStoredDefaultModel, modelsTabBlocked, configRevision, onSaved]);
+  }, [projectId, layerModels, validationError, hasStoredDefaultModel, modelsTabBlocked,
+    configRevision, forgetDraftChoicesWritten, onSaved]);
 
   return {
     loading, error, saving, seeded, configured, providers,
