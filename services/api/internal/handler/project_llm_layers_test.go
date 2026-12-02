@@ -3549,22 +3549,67 @@ func TestLLMConfigFingerprint_AgreesWithWhatTheClientIsShown(t *testing.T) {
 }
 
 // A client that round-trips the response back is the shape that exposed this
-// most often, so it gets its own case: nothing it echoes may move the
-// revision, and the revision field it echoes is not part of the question.
+// most often, so it gets its own case — exercised the way a client reaches
+// it, through the write.
+//
+// Poking the struct would not do: the renderer states both default-row
+// toggles whatever the stored map says, and keepInheritedDefaultToggles is
+// what stops an echo of them turning inheritance into a pin. Asserting
+// against the struct would be asserting about a state no request can produce.
 func TestLLMConfigFingerprint_AnEchoedResponseChangesNothing(t *testing.T) {
 	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
 	p := configuredProject(t, repo)
-	stored, _ := repo.GetByID(context.Background(), p.ID)
-	first := llmConfigFingerprint(stored)
+	before := getLLMConfig(t, h, p.ID)
 
-	shown := projectLLMConfigFor(stored)
-	echoed := *stored
-	echoed.LLMProviders = shown.Providers
-	echoed.LayerModels = shown.LayerModels
-	echoed.LLMConfigRevision += 3
+	body, err := json.Marshal(map[string]any{
+		"llm_providers": before.Providers,
+		"layer_models":  before.LayerModels,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if w := putProject(t, h, p.ID, string(body)); w.Code != http.StatusOK {
+		t.Fatalf("echo: %s", w.Body.String())
+	}
 
-	if llmConfigFingerprint(&echoed) != first {
-		t.Error("echoing the response back looks like a change, so it would earn another editor a 409 for nothing")
+	if got := getLLMConfig(t, h, p.ID).Revision; got != before.Revision {
+		t.Errorf("revision %d -> %d on an echo of the response, which would earn another editor a 409 for nothing",
+			before.Revision, got)
+	}
+}
+
+// And the other direction, which the rendering hides: dropping an explicit
+// toggle that happens to equal the inherited value DOES change the stored
+// configuration — the row stops following the project-level toggle — so it
+// has to move the revision even though the response renders identically.
+func TestLLMConfigFingerprint_NoticesAToggleThatStartsInheriting(t *testing.T) {
+	explicit := &models.Project{}
+	explicit.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	explicit.LLMProviders = []llmlayer.ProviderEntry{{ID: llmlayer.DefaultProviderID, Provider: "bedrock"}}
+	explicit.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {
+			ProviderID: llmlayer.DefaultProviderID, Model: "opus",
+			Config: map[string]string{gollm.PromptCacheKey: "true"},
+		},
+	}
+	explicit.LLMConfigVersion = llmlayer.ConfigVersion
+
+	inheriting := &models.Project{}
+	inheriting.LLM = explicit.LLM
+	inheriting.LLMProviders = explicit.LLMProviders
+	inheriting.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	inheriting.LLMConfigVersion = llmlayer.ConfigVersion
+
+	// The rendering is identical: true either way.
+	if projectLLMConfigFor(explicit).LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey] !=
+		projectLLMConfigFor(inheriting).LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey] {
+		t.Fatal("the fixture does not exercise the case: the two render differently")
+	}
+	if llmConfigFingerprint(explicit) == llmConfigFingerprint(inheriting) {
+		t.Error("set and inherited share a fingerprint, so a concurrent save could restore the explicit value")
 	}
 }
 

@@ -584,46 +584,83 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setEntrySettingsStored(false);
       onSaved?.(saved);
 
-      // The connections whose credential this save replaces, by connection
-      // key, so their discovered lists can be retired once it lands.
+      // One reconciliation of the form against what landed, not a success
+      // path and a failure path.
+      //
+      // Four separate defects came out of having two: a connection saved
+      // without a credential stayed `isNew`, so renaming it moved its id and
+      // orphaned the layers pointing at it; a pending id for a provider the
+      // user then removed blocked the per-layer tab until a reload, telling
+      // them to retry a credential they could no longer enter; and when one
+      // rotation landed while another failed, the one that landed kept
+      // showing the old key's models. Each half knew something the other
+      // did not. There is one pass now, it runs whatever happened, and only
+      // the notification and the return value look at whether anything
+      // failed.
+      // The connections whose credential this save replaces, with the entry
+      // each belongs to, so a list can be retired per rotation that landed.
       const rotated = entryForms
         .filter((f) => f.apiKey)
-        .map((f) => entriesFrom([f])[0])
-        .filter(Boolean)
-        .map((e) => connectionKeyFor(e));
+        .map((f) => ({ id: f.id, entry: entriesFrom([f])[0] }))
+        .filter(({ entry }) => Boolean(entry))
+        .map(({ id, entry }) => ({ id, key: connectionKeyFor(entry) }));
 
-      // Pending from here until each write lands: a connection whose key is
-      // in flight must not be probed, because the server would reach the
-      // stored host with the credential it still holds.
-      //
-      // Added to, never replaced. An entry whose replacement failed is still
-      // pending however many saves follow — the server has its new host and
-      // its old key, and only storing the key changes that. Clearing the
-      // whole list on any save marked such an entry ready again, which is
-      // the window this is for.
       const writes = pendingCredentialWrites(entryForms);
+      // Pending from the moment a write is in flight: a connection whose key
+      // is in flight must not be probed, because the server would reach the
+      // stored host with the credential it still holds.
       if (writes.length > 0) {
         setCredentialsPending((prev) => Array.from(new Set([...prev, ...writes.map((x) => x.id)])));
       }
 
-      // allSettled, not all: one entry's failure is not another's, and the
-      // one that landed should stop being pending.
+      // allSettled, not all: one entry's failure is not another's.
       const results = await Promise.allSettled(
         writes.map(({ key, value }) => api.setSecret(projectId, key, value)),
       );
-      const stored = writes.filter((_, i) => results[i].status === 'fulfilled').map((x) => x.id);
+      const landed = new Set(writes.filter((_, i) => results[i].status === 'fulfilled').map((x) => x.id));
       const failed = results.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
-      if (stored.length > 0) {
-        setCredentialsPending((prev) => prev.filter((id) => !stored.includes(id)));
-        setEntryForms((prev) => prev.map((f) => (
-          stored.includes(f.id) ? { ...f, apiKey: '', isNew: false } : f
-        )));
+      const savedIdSet = new Set(entries.map((e) => e.id));
+
+      // Every form the PUT persisted is saved now — which freezes its id,
+      // and is true whether or not it had a credential to write. Only a form
+      // still waiting on its own key keeps its draft.
+      setEntryForms((prev) => prev.map((f) => {
+        if (!savedIdSet.has(f.id)) return f;
+        const stillPending = writes.some((x) => x.id === f.id) && !landed.has(f.id);
+        if (stillPending) return { ...f, isNew: false };
+        return { ...f, apiKey: '', isNew: false };
+      }));
+
+      // Pending is what the server is actually holding wrong: the key
+      // landed, or the entry is gone, and either way there is nothing left
+      // to retry.
+      setCredentialsPending((prev) => prev.filter((id) => !landed.has(id) && savedIdSet.has(id)));
+
+      // A list discovered or fetched with the PREVIOUS credential is not an
+      // answer about this connection any more, and its identity has not
+      // changed, so nothing else would retire it. Done for the rotations
+      // that LANDED, whatever happened to the others.
+      const retired = rotated.filter(({ id }) => landed.has(id)).map(({ key }) => key);
+      if (retired.length > 0) {
+        setDiscoveredModels((prev) => {
+          const next = { ...prev };
+          for (const key of retired) delete next[key];
+          return next;
+        });
       }
+      if (landed.size > 0) {
+        // The signal that invalidates every per-connection model list. A
+        // credential is the one thing that changes what a connection answers
+        // without changing its identity, so this is the only thing that can
+        // retire a list fetched with the old one.
+        setSavedGeneration((n) => n + 1);
+      }
+
       if (failed) {
         const e = failed.reason as Error;
-        // The configuration IS saved; only the credential is not. Saying
-        // which is the difference between "press Save again" and "everything
-        // you typed is gone" — and the typed key is kept, so the retry is a
+        // The configuration IS saved; only a credential is not. Saying which
+        // is the difference between "press Save again" and "everything you
+        // typed is gone" — and the typed key is kept, so the retry is a
         // retry rather than a re-type.
         notifications.show({
           title: 'Configuration saved, credential not',
@@ -632,23 +669,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         });
         return false;
       }
-      // A list discovered with the PREVIOUS credential is not an answer about
-      // this connection any more, and the connection's identity has not
-      // changed, so nothing else would retire it: Reload could fetch a
-      // correct list and the stale discovery would still win.
-      if (rotated.length > 0) {
-        setDiscoveredModels((prev) => {
-          const next = { ...prev };
-          for (const key of rotated) delete next[key];
-          return next;
-        });
-      }
-      // The signal that invalidates every per-connection model list, bumped
-      // last: a credential is the one thing that changes what a connection
-      // answers without changing its identity, so bumping it before the
-      // secret write sent the refetch out with the old key and nothing
-      // re-fired afterwards.
-      setSavedGeneration((n) => n + 1);
+
       // Best-effort, and deliberately NOT part of whether the save
       // succeeded: listing secrets needs admin, while editing the
       // configuration does not. A member's valid save would otherwise be

@@ -1553,7 +1553,16 @@ func llmConfigFingerprint(p *models.Project) string {
 		// failure from reading as "nothing changed" and skipping a bump.
 		return "unencodable"
 	}
-	return string(encoded)
+	// Plus the one thing the rendering deliberately hides: WHICH of the
+	// default row's toggles are set rather than inherited.
+	//
+	// The renderer states both whatever the stored map says, because the form
+	// has to show what runs — so removing an explicit value that happens to
+	// equal the inherited one changes the stored configuration and renders
+	// identically. That is a real change: the row stops following the
+	// project-level toggle. Without it here, a concurrent save that read the
+	// explicit value passed the same revision check and put it back.
+	return string(encoded) + "\x00inherits:" + strings.Join(inheritedDefaultToggleKeys(p), ",")
 }
 
 // llmConfigRevisionConflict reports a save made against a configuration that

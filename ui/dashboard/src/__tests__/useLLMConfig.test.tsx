@@ -1108,3 +1108,99 @@ describe('useLLMConfig — a late answer from an abandoned draft is dropped', ()
     expect(hook.result.current.discoveredModels[key]).toHaveLength(1);
   });
 });
+
+// --- review round 13 --------------------------------------------------
+
+// One reconciliation of the form against what landed, so the four facts it
+// settles cannot drift apart: which forms are saved, whose key is still
+// missing, which lists are stale, and what to tell the user.
+describe('useLLMConfig.save — the form is reconciled once, whatever happened', () => {
+  // A connection saved without a credential — Ollama, or Bedrock on an IAM
+  // role — never entered the "its key landed" set, so its form stayed isNew
+  // and renaming it moved its id, orphaning the layers pointing at it.
+  it('freezes the id of a connection saved with no credential', async () => {
+    const hook = await loadedWith({
+      seeded: false, configured: true, revision: 1,
+      providers: [{ id: 'default', provider: 'bedrock', config: {} }],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+    });
+    act(() => {
+      hook.result.current.setEntryForms([
+        ...hook.result.current.entryForms,
+        { id: 'local', label: 'Local', provider: 'ollama', authMethod: '', config: {}, apiKey: '', isNew: true },
+      ]);
+    });
+    await act(async () => { await hook.result.current.save(); });
+
+    const added = hook.result.current.entryForms.find((f) => f.id === 'local');
+    expect(added?.isNew).toBe(false);
+    expect(api.setSecret).not.toHaveBeenCalled();
+  });
+
+  // Its id stayed in credentialsPending, which kept the per-layer tab
+  // disabled until a reload and told the user to retry a credential they
+  // could no longer enter.
+  it('stops waiting on a credential for a provider that is gone', async () => {
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const hook = await loadedWith({
+      seeded: false, configured: true, revision: 1,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: {} },
+      ],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+    });
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => (
+        f.id === 'cheap' ? { ...f, apiKey: 'a-key' } : f
+      )));
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.credentialsPending).toContain('cheap');
+
+    // Remove it and save again.
+    (api.setSecret as jest.Mock).mockResolvedValue({});
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.filter((f) => f.id !== 'cheap'));
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.credentialsPending).not.toContain('cheap');
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
+  });
+
+  // The rotation that landed must still retire its stale lists, even though
+  // a different entry's write failed.
+  it('retires the lists of the rotations that landed when another fails', async () => {
+    (api.setSecret as jest.Mock).mockImplementation((_p: string, key: string) => (
+      key === 'llm-credentials' ? Promise.resolve({}) : Promise.reject(new Error('403'))
+    ));
+    const hook = await loadedWith({
+      seeded: false, configured: true, revision: 1,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: {} },
+      ],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+    });
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-key' })),
+      );
+    });
+    const defaultKey = connectionKeyFor(hook.result.current.entries.find((e) => e.id === 'default')!);
+    act(() => {
+      hook.result.current.reportDiscoveredModels(
+        defaultKey, [{ id: 'what-the-old-key-saw' } as never],
+        hook.result.current.credentialDraftGeneration,
+      );
+    });
+    const generationBefore = hook.result.current.savedGeneration;
+
+    await act(async () => { await hook.result.current.save(); });
+
+    expect(hook.result.current.credentialsPending).not.toContain('default');
+    expect(hook.result.current.credentialsPending).toContain('cheap');
+    expect(hook.result.current.discoveredModels[defaultKey]).toBeUndefined();
+    expect(hook.result.current.savedGeneration).toBeGreaterThan(generationBefore);
+  });
+});

@@ -567,6 +567,9 @@ export default function ProjectSettingsPage() {
               && llmConfig.modelsTabBlocked && (
               <LLMSaveBlockedAlert
                 message={(() => {
+                  if (llmConfig.entryForms.some((f) => Boolean(f.apiKey))) {
+                    return 'A credential has been typed but not saved. The pickers here are showing what that key can reach, so a layer saved now could name a model the stored credential cannot — save it on LLM Providers first.';
+                  }
                   if (llmConfig.credentialsPending.length > 0) {
                     return 'A credential has not been stored yet. The connection is saved but its key is not, so a layer here would be stored against something the server cannot reach — press Save on LLM Providers again.';
                   }
