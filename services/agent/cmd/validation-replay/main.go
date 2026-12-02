@@ -230,16 +230,9 @@ func run() error {
 	if refuterLiveReasoning && refuterClient != nil {
 		refuterClient.SetReasoning(true)
 	}
-	// The effective per-half reasoning, for the report. A shared client is set
-	// by EITHER half's probe, so both halves then reason — and two probes of
-	// the same target can disagree when one of them times out, which is the
-	// case that would otherwise have the report contradict the request.
-	verifierReasoning := verifierSpec.Reasoning || verifierLiveReasoning
-	refuterReasoning := refuterSpec.Reasoning || refuterLiveReasoning
-	if refuterClient != nil && refuterClient == verifierClient {
-		shared := verifierReasoning || refuterReasoning
-		verifierReasoning, refuterReasoning = shared, shared
-	}
+	verifierReasoning, refuterReasoning := effectiveOptIns(
+		verifierSpec, refuterSpec, verifierLiveReasoning, refuterLiveReasoning,
+		refuterClient != nil && refuterClient == verifierClient)
 
 	// A typed nil in the map would satisfy llmFor's non-nil check and be
 	// called, so only the clients that were actually built go in — and the
@@ -481,6 +474,28 @@ func routedEndpointID(spec llmlayer.LayerSpec) string {
 		return ""
 	}
 	return strings.TrimSpace(spec.Config[llmlayer.EndpointIDConfigKey])
+}
+
+// effectiveOptIns reports what each half's CLIENT was actually set to, which
+// is not the same as what each half's probe answered.
+//
+// SetReasoning on a shared client applies to both halves, so either probe
+// reporting reasoning opts both in. And two probes of the SAME target can
+// disagree — liveModelCaps is best-effort and bounded, so one can time out
+// where the other succeeded — which is precisely the case where a per-half
+// answer would have the report contradict the request that was sent.
+//
+// Extracted so it can be tested with conflicting probe results; inline, the
+// only test of it passed the merged value in by hand and would have stayed
+// green with the merge deleted.
+func effectiveOptIns(verifierSpec, refuterSpec llmlayer.LayerSpec, verifierLive, refuterLive, shared bool) (verifier, refuter bool) {
+	verifier = verifierSpec.Reasoning || verifierLive
+	refuter = refuterSpec.Reasoning || refuterLive
+	if shared {
+		both := verifier || refuter
+		return both, both
+	}
+	return verifier, refuter
 }
 
 // optInFor returns the reasoning opt-in only when a client existed to carry

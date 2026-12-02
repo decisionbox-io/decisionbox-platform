@@ -165,16 +165,56 @@ func TestReplayLayerReportDistinguishesTheFallback(t *testing.T) {
 		t.Errorf("configured_output_bound_by = %q, want fallback — nobody configured 3,000", got.ConfiguredOutputBoundBy)
 	}
 	// An operator value that really was set still reports as the operator's.
+	//
+	// The envelope is pinned alongside it, deliberately: with a
+	// VALIDATION_REFUTER_TOKEN_CAP of 3,200 in the shell, the quarter-share
+	// correctly clips a configured 900 to 800 and the answer becomes
+	// `envelope` — a true result for that configuration and a fixture that
+	// moves with the environment. This is the same trap an earlier round
+	// found in these tests; a test about one knob has to pin the others.
 	t.Setenv("VALIDATION_REFUTER_MAX_OUTPUT", "900")
+	t.Setenv("VALIDATION_REFUTER_TOKEN_CAP", "20000")
 	opCfg, _ := verifier.LoadConfigFromEnv()
 	operatorSet := opCfg.Refuter.MaxOutputTokens > 0
-	opCfg.ApplyModelOutputCaps(0, 0)
 	if !operatorSet {
 		t.Fatal("premise: the env value should have reached the config")
 	}
-	op := replayLayerReport(llmlayer.LayerSpec{Provider: "litellm", Model: "an-alias"}, opCfg.Refuter, true, false, true, capSourceNone)
+	opCfg.ApplyModelOutputCaps(0, 0)
+	op := replayLayerReport(llmlayer.LayerSpec{Provider: "litellm", Model: "an-alias"}, opCfg.Refuter, true, false, operatorSet, capSourceNone)
 	if op.ConfiguredOutputBoundBy != "operator" {
 		t.Errorf("configured_output_bound_by = %q for a configured 900, want operator", op.ConfiguredOutputBoundBy)
+	}
+}
+
+// Two halves on one client share its reasoning setting, so either probe
+// opting in opts both in — and two probes of the same target can disagree
+// when one times out, which is exactly when a per-half answer would have the
+// report contradict the request that went out.
+func TestEffectiveOptInsMergeOnASharedClient(t *testing.T) {
+	plain := llmlayer.LayerSpec{Provider: "bedrock", Model: "m"}
+	opted := llmlayer.LayerSpec{Provider: "bedrock", Model: "m", Reasoning: true}
+
+	// The case that matters: one probe answered, the other did not, one
+	// client. Both halves reasoned, so both must say so.
+	v, r := effectiveOptIns(plain, plain, true, false, true)
+	if !v || !r {
+		t.Errorf("shared client with one probe reporting: got verifier=%v refuter=%v, want both true", v, r)
+	}
+	v, r = effectiveOptIns(plain, plain, false, true, true)
+	if !v || !r {
+		t.Errorf("shared client, the other probe reporting: got verifier=%v refuter=%v, want both true", v, r)
+	}
+	// Separate clients keep their own answers.
+	if v, r = effectiveOptIns(plain, plain, true, false, false); !v || r {
+		t.Errorf("separate clients: got verifier=%v refuter=%v, want true/false", v, r)
+	}
+	// The layer's own setting still counts, with or without a probe.
+	if v, r = effectiveOptIns(opted, plain, false, false, false); !v || r {
+		t.Errorf("layer setting: got verifier=%v refuter=%v, want true/false", v, r)
+	}
+	// And nothing anywhere stays nothing.
+	if v, r = effectiveOptIns(plain, plain, false, false, true); v || r {
+		t.Errorf("no setting and no probe: got verifier=%v refuter=%v, want both false", v, r)
 	}
 }
 

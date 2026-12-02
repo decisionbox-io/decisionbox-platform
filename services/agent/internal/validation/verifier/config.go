@@ -152,12 +152,15 @@ const (
 // validationOutputShare bounds the per-round output ceiling to a fraction of
 // the mode's token envelope.
 //
-// The loop reserves `forced-final prompt + MaxOutputTokens` out of TokenCap
-// before each round and stops early when that reserve does not fit. An output
-// ceiling taken straight from a 128K-output model would make the reserve
-// exceed the whole envelope, sending every document to its forced final round
-// with no evidence gathered — trading a truncated verdict for an uninformed
-// one. A quarter leaves the bundle and the tool history three quarters.
+// It caps what any ONE round may ask for. The reserve the loop sets aside for
+// the forced final is MinOutputTokens, not this ceiling (see that field) — a
+// distinction this comment used to get wrong, and which matters because it is
+// the difference between "a bigger ceiling buys fewer rounds" (it does not)
+// and "a bigger ceiling lets one round ask for more than the envelope can
+// hold" (it would). A single request sized from a 128K-output model would
+// swallow the whole envelope in one call, leaving nothing for the evidence
+// gathering the loop exists to do; a quarter leaves the bundle and the tool
+// history three quarters.
 const validationOutputShare = 4
 
 // minRoundOutputTokens is the least a NORMAL round may be granted.
