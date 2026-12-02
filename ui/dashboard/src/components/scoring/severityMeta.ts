@@ -169,7 +169,11 @@ export function severityWords(driver: SeverityDriver | undefined): string {
       if (amount) {
         return `${amount} was checked and holds, but nothing available could rank it, so this is ranked on its area's baseline.`;
       }
-      return "Nothing in this finding could be measured against your data, so it is ranked on its area's baseline.";
+      // Not "nothing could be measured": a checked count of four million
+      // produces this very driver, because a count is neither a currency nor
+      // a percentage and so sets no severity (TestAffectedCountCannotDriveSeverity).
+      // The finding may carry verified figures; none of them QUALIFIED.
+      return "No checked figure here qualified to set severity, so this is ranked on its area's baseline.";
     }
     default:
       return '';
@@ -199,20 +203,37 @@ export function weightWords(
   weight: number | undefined,
   source: { kind?: string; category?: string } | undefined,
   areaName?: string,
+  /**
+   * The stored magnitude and severity score, where the caller has them. The
+   * direction a weight moved the score is read from THESE, not inferred from
+   * the multiplier: a weight above 1 does not necessarily raise anything --
+   * magnitude 1.00 at 2x is still 1.00, because the clamp holds it there, and
+   * a small change can vanish into two decimal places. Without them the
+   * sentence states the weight and claims no direction.
+   */
+  magnitude?: number,
+  score?: number,
 ): string {
   if (weight === undefined || weight === 1) return '';
   const times = `${weight}×`;
-  // What the weight did to THIS finding, not how it ranks against others. A
-  // weight below 1 is legal, so "ranks above equally sized findings
-  // elsewhere" is false at 0.5× -- and the comparison was never the
-  // dashboard's to promise: it depends on every other finding's weight.
-  const effect = weight > 1 ? 'which raised its severity' : 'which lowered its severity';
+
+  // Compared as NUMBERS at the two decimals both are stored and shown at, so
+  // the sentence cannot claim a move the calculation does not display -- and
+  // cannot be fooled by a string comparison either.
+  let effect = '';
+  if (magnitude !== undefined && score !== undefined) {
+    const from = Math.round(magnitude * 100);
+    const to = Math.round(score * 100);
+    if (to > from) effect = ', which raised its severity';
+    else if (to < from) effect = ', which lowered its severity';
+  }
+
   if (source?.kind === 'area_override') {
     const area = areaName ? humaniseId(areaName) : 'this analysis area';
-    return `This project counts ${area} findings ${times}, ${effect}.`;
+    return `This project counts ${area} findings ${times}${effect}.`;
   }
   if (source?.kind === 'category' && source.category) {
-    return `This project counts ${humaniseId(source.category)} findings ${times}, ${effect}.`;
+    return `This project counts ${humaniseId(source.category)} findings ${times}${effect}.`;
   }
   return '';
 }

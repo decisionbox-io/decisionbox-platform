@@ -301,10 +301,11 @@ describe('ScoringBreakdown, severity axis', () => {
   it('names the area baseline when nothing could be measured', async () => {
     wrap(<ScoringBreakdown scoring={notQuantified()} axis="severity" />);
 
-    // On the default card, in the reader's words. This fixture states no
-    // amount either, so nothing was checked at all.
+    // On the default card: no checked figure QUALIFIED, which is not the same
+    // as nothing having been checked -- a verified count produces this very
+    // driver, because a count sets no severity.
     expect(screen.getByTestId('severity-words'))
-      .toHaveTextContent('Nothing in this finding could be measured against your data');
+      .toHaveTextContent('No checked figure here qualified to set severity');
 
     await openCalculation();
     expect(screen.getByText(/area baseline — not quantified/i)).toBeInTheDocument();
@@ -342,8 +343,11 @@ describe('ScoringBreakdown, severity axis', () => {
       axis="severity"
     />);
 
+    // The fixture's magnitude is 1.00 and its score is clamped to 1.00, so the
+    // weight moved nothing and the sentence claims no direction -- which is
+    // what the calculation below it shows.
     expect(screen.getByTestId('severity-weight-words')).toHaveTextContent(
-      'This project counts support ticket driven findings 2×, which raised its severity.',
+      'This project counts support ticket driven findings 2×.',
     );
     // The multiplier form is not on the default card.
     expect(screen.queryByText(/× 2 weight/)).not.toBeInTheDocument();
@@ -393,12 +397,12 @@ describe('ScoringBreakdown, severity axis', () => {
     const scoring = shareBanded({ area_weight: 1.5, weight_source: { kind: 'area_override' } });
     const { unmount } = wrap(<ScoringBreakdown scoring={scoring} axis="severity" analysisArea="payment-failure-analysis" />);
     expect(screen.getByTestId('severity-weight-words'))
-      .toHaveTextContent('This project counts payment failure analysis findings 1.5×, which raised its severity.');
+      .toHaveTextContent('This project counts payment failure analysis findings 1.5×');
     unmount();
 
     wrap(<ScoringBreakdown scoring={scoring} axis="severity" />);
     expect(screen.getByTestId('severity-weight-words'))
-      .toHaveTextContent('This project counts this analysis area findings 1.5×, which raised its severity.');
+      .toHaveTextContent('This project counts this analysis area findings 1.5×');
   });
 });
 
@@ -408,7 +412,7 @@ describe('ScoringBreakdown, priority axis', () => {
 
     expect(screen.getByTestId('priority-heading')).toHaveTextContent('Priority: Act now');
     expect(screen.getByTestId('priority-words'))
-      .toHaveTextContent('Top of the list: the impact is large and the evidence behind it is strong enough to act on.');
+      .toHaveTextContent('Top of the list: it rates high on severity and the evidence behind it is strong enough to act on.');
     expect(screen.queryByTestId('priority-cell')).not.toBeInTheDocument();
 
     await openCalculation();
@@ -425,14 +429,14 @@ describe('ScoringBreakdown, priority axis', () => {
       axis="priority"
     />);
     expect(screen.getByTestId('priority-words'))
-      .toHaveTextContent('The impact would be large, but the evidence behind it is not strong enough to act on yet');
+      .toHaveTextContent('It rates high on severity, but the evidence behind it is not strong enough to act on yet');
   });
 
   it.each([
-    ['medium', 'high', 'The impact is moderate and the evidence behind it is strong enough to act on.'],
-    ['medium', 'low', 'The impact is moderate, and the evidence behind it is not strong enough to act on yet.'],
-    ['low', 'medium', 'The impact is small, and the evidence behind it is strong enough to act on.'],
-    ['low', 'not_confirmed', 'The impact is small, and the evidence behind it is not strong enough to act on yet.'],
+    ['medium', 'high', 'It rates medium on severity and the evidence behind it is strong enough to act on.'],
+    ['medium', 'low', 'It rates medium on severity, and the evidence behind it is not strong enough to act on yet.'],
+    ['low', 'medium', 'It rates low on severity and the evidence behind it is strong enough to act on.'],
+    ['low', 'not_confirmed', 'It rates low on severity, and the evidence behind it is not strong enough to act on yet.'],
   ])('covers the %s severity / %s confidence cell', (severity, confidence, sentence) => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({
@@ -674,7 +678,7 @@ describe('a baseline band with a real amount beside it', () => {
     wrap(<ScoringBreakdown scoring={baselineWithAmount()} axis="severity" />);
     const words = screen.getByTestId('severity-words');
     expect(words).toHaveTextContent('₺2.40M was checked and holds, but nothing available could rank it');
-    expect(words).not.toHaveTextContent('Nothing in this finding could be measured');
+    expect(words).not.toHaveTextContent('No checked figure here qualified');
   });
 
   it('shows the amount in the breakdown and names no banding figure', async () => {
@@ -726,7 +730,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
     await user.hover(screen.getByTestId('priority-tier'));
     await waitFor(() => {
       expect(screen.getByTestId('priority-words'))
-        .toHaveTextContent('The impact would be large, but the evidence behind it is not strong enough to act on yet');
+        .toHaveTextContent('It rates high on severity, but the evidence behind it is not strong enough to act on yet');
     });
     // Specifically does NOT assert a refutation, for any of the three.
     expect(screen.queryByText(/contradict/i)).not.toBeInTheDocument();
@@ -736,7 +740,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
   // it says a different thing per band -- which is the half the priority
   // sentence deliberately does not carry.
   it.each([
-    ['low', 'weak or contradicts them'],
+    ['low', 'the evidence behind it is weak'],
     ['unverifiable', 'Nothing in the cited evidence could check this finding'],
   ])('the confidence card distinguishes the %s band', (band, sentence) => {
     wrap(<ScoringBreakdown

@@ -144,19 +144,24 @@ export function priorityWords(
   // document's claims. The matrix is right to trust it; the sentence must not
   // upgrade it to a full confirmation.
   const trusted = isTrustedConfidence(confidenceBand);
+  // "Rates high on severity", never "the impact is large". A severity band is
+  // a RATING, and it is not always a measurement: an unquantified finding on a
+  // 0.60 area baseline weighted 2.5x reaches High and Act now without anything
+  // about its impact having been measured at all -- and its own severity card
+  // says "not quantified" two lines down.
   switch (severityBand) {
     case 'high':
       return trusted
-        ? 'Top of the list: the impact is large and the evidence behind it is strong enough to act on.'
-        : 'The impact would be large, but the evidence behind it is not strong enough to act on yet — worth checking first.';
+        ? 'Top of the list: it rates high on severity and the evidence behind it is strong enough to act on.'
+        : 'It rates high on severity, but the evidence behind it is not strong enough to act on yet — worth checking first.';
     case 'medium':
       return trusted
-        ? 'The impact is moderate and the evidence behind it is strong enough to act on.'
-        : 'The impact is moderate, and the evidence behind it is not strong enough to act on yet.';
+        ? 'It rates medium on severity and the evidence behind it is strong enough to act on.'
+        : 'It rates medium on severity, and the evidence behind it is not strong enough to act on yet.';
     case 'low':
       return trusted
-        ? 'The impact is small, and the evidence behind it is strong enough to act on.'
-        : 'The impact is small, and the evidence behind it is not strong enough to act on yet.';
+        ? 'It rates low on severity and the evidence behind it is strong enough to act on.'
+        : 'It rates low on severity, and the evidence behind it is not strong enough to act on yet.';
     default:
       // A band this build does not know -- a newer engine's. The tier label
       // and its gloss still render; inventing a sentence for a band whose

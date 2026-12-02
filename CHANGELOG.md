@@ -33,7 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   What counted against a confidence score is now described by **what it was about**: the figures it cites, the rows behind it, or a claim about rank or count. The single sentence it replaced counted all five of the engine's deductions as figures, which was false for three of them.
 
-- **The affected count is no longer displayed anywhere.** `affected_count` is an integer the analysis model writes about its own finding. No run carries a population denominator to turn it into a share, so it ranked nothing and measured nothing — and it sat in a right-hand column of both insight lists, beside a severity the platform now derives from figures it re-checked, reading as though it were evidence of the same kind. It is gone from both lists and both sort pickers (a list sorted by it was sorted by a number nothing else on the page explained) and from the insight and recommendation detail pages.
+- **The affected count is no longer displayed anywhere.** `affected_count` is an integer the analysis model writes about its own finding. Nothing recomputes it and no run carries a population denominator to turn it into a share, so it measured nothing a reader could compare — and it sat in a right-hand column of both insight lists, beside a severity the platform now derives from figures it re-checked, reading as though it were evidence of the same kind. It is gone from both lists and both sort pickers (a list sorted by it was sorted by a number nothing else on the page explained) and from the insight and recommendation detail pages.
+
+  **The display and the sort go; the agent's own use of it does not.** It still decides which insights the validator checks first when a run reaches its validation cap (`indicesByAffectedDesc`), which is a reasonable thing to spend a budget on and is not a claim put in front of a reader.
 
   **It is still stored, still served, and the analysis prompts still ask for it.** This is a display change: a document keeps the field, `GET /api/v1/projects/{id}/insights` keeps serving it, and anything that asks for it by name still gets it.
 

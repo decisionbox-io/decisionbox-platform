@@ -206,7 +206,7 @@ describe('the "How this was scored" breakdown', () => {
     wrap(<ScoringBreakdown scoring={scored({ confidence_band: 'medium' })} axis="confidence" />);
     expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Medium');
     expect(screen.getByTestId('confidence-words'))
-      .toHaveTextContent('Its claims were checked against your warehouse rows, with some of it unconfirmed.');
+      .toHaveTextContent('Checked against your warehouse rows, and the evidence behind it is mixed.');
     // Two figure docks, described as figures and with no count: the engine
     // charges one deduction however many figures failed.
     expect(screen.getByTestId('confidence-dock-words-0'))

@@ -101,18 +101,27 @@ export function formatDock(amount: number): string {
 // verdict would use. The engine's own `confidence_reason` is still stored and
 // still rendered, but behind the disclosure: it is written for someone reading
 // the arithmetic, and these cards are read by someone deciding whether to act.
-
-// No sentence here states how many claims agreed, and that is the point: the
-// band is a verdict minus deductions, not a tally. A `partial` verdict docked
-// twice for row quality lands in `low` with nothing refuted at all, so "most
-// of them did not agree" would report a contradiction that never happened --
-// and `medium` is reachable both from a partial verdict and from a confirmed
-// one that took deductions. Each band's wording has to be true of every way
-// into it.
+//
+// Each sentence describes the BAND -- how far a reader can trust the finding
+// -- and nothing about what the checks found. Two rounds of review went on
+// this, and the reason is that the band does not carry what a sentence about
+// the checks would need:
+//
+//   - a High score survives a refuted figure (the shipped v2 parity case
+//     scores 85% with its only figure refuted), so "its claims held up" is
+//     false there;
+//   - a Medium score is reachable from a confirmed verdict that took
+//     evidence-quality deductions, so "some of it unconfirmed" is false there;
+//   - a Low score is reachable from a partial verdict docked twice with
+//     nothing refuted, so "contradicts" is false there.
+//
+// The document already says what happened, in its stored verdict and in each
+// deduction's own label, and the calculation shows both. The band's job here
+// is to say how much weight to put on it.
 const BAND_SENTENCE: Record<string, string> = {
-  high: 'Its claims were checked against your warehouse rows and held up.',
-  medium: 'Its claims were checked against your warehouse rows, with some of it unconfirmed.',
-  low: 'Its claims were checked against your warehouse rows, and what came back is weak or contradicts them.',
+  high: 'Checked against your warehouse rows, and the evidence behind it is strong.',
+  medium: 'Checked against your warehouse rows, and the evidence behind it is mixed.',
+  low: 'Checked against your warehouse rows, and the evidence behind it is weak.',
   unverifiable: 'Nothing in the cited evidence could check this finding, so we cannot say either way.',
   // `not_confirmed` is deliberately absent. Nothing has checked the finding,
   // and NoValidationCard already owns that case with its "Run validation"

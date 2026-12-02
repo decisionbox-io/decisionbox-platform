@@ -119,7 +119,10 @@ function PrioritySummary({ scoring }: { scoring: Scoring }) {
 function SeveritySummary({ scoring, analysisArea }: { scoring: Scoring; analysisArea?: string }) {
   const meta = severityMeta(scoring.severity_band);
   const driver = severityWords(scoring.severity_driver);
-  const weight = weightWords(scoring.area_weight, scoring.weight_source, analysisArea);
+  const weight = weightWords(
+    scoring.area_weight, scoring.weight_source, analysisArea,
+    scoring.magnitude_score, scoring.severity_score,
+  );
   return (
     <>
       <AxisHeading axis="Severity" value={meta.short} testId="severity-heading" />
@@ -176,9 +179,19 @@ function SeverityDerivation({ scoring, engine, reason }: {
   // the multiplication suggests.
   const product = magnitude * weight;
   const clamped = product > 1 + 1e-9;
-  const weightLabel = weight === 1
-    ? ''
-    : `× ${weight}${scoring.weight_source?.category ? ` (${scoring.weight_source.category})` : ''}`;
+  // An explicitly configured 1x is SHOWN here, though the summary stays quiet
+  // about it: an area that sets its own weight to 1 is overriding a heavier
+  // category, which is a decision someone made and which the customization
+  // guide promises this card will attribute. An unconfigured 1x (the engine's
+  // default) is not a weight and shows nothing.
+  const weightSourceWords = scoring.weight_source?.kind === 'area_override'
+    ? ' (set for this area)'
+    : scoring.weight_source?.category
+      ? ` (${scoring.weight_source.category})`
+      : '';
+  const configuredWeight = weight !== 1 || scoring.weight_source?.kind === 'area_override'
+    || scoring.weight_source?.kind === 'category';
+  const weightLabel = configuredWeight ? `× ${weight}${weightSourceWords}` : '';
 
   return (
     <>

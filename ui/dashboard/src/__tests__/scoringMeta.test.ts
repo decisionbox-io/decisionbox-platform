@@ -161,12 +161,23 @@ describe('matrixCellWords', () => {
 // what lets one tier cover several cells without describing the wrong one.
 describe('priorityWords', () => {
   it('distinguishes trusted from untrusted evidence at every severity', () => {
-    expect(priorityWords('high', 'high')).toMatch(/Top of the list/);
-    expect(priorityWords('high', 'low')).toMatch(/would be large, but the evidence behind it is not strong enough/);
-    expect(priorityWords('medium', 'medium')).toMatch(/moderate and the evidence behind it is strong enough/);
-    expect(priorityWords('medium', 'unverifiable')).toMatch(/moderate, and the evidence behind it is not strong enough/);
-    expect(priorityWords('low', 'high')).toMatch(/small, and the evidence behind it is strong enough/);
-    expect(priorityWords('low', 'not_confirmed')).toMatch(/small, and the evidence behind it is not strong enough/);
+    expect(priorityWords('high', 'high')).toMatch(/Top of the list: it rates high on severity/);
+    expect(priorityWords('high', 'low')).toMatch(/rates high on severity, but the evidence behind it is not strong enough/);
+    expect(priorityWords('medium', 'medium')).toMatch(/rates medium on severity and the evidence behind it is strong enough/);
+    expect(priorityWords('medium', 'unverifiable')).toMatch(/rates medium on severity, and the evidence behind it is not strong enough/);
+    expect(priorityWords('low', 'high')).toMatch(/rates low on severity and the evidence behind it is strong enough/);
+    expect(priorityWords('low', 'not_confirmed')).toMatch(/rates low on severity, and the evidence behind it is not strong enough/);
+  });
+
+  // The band is a RATING and not always a measurement: an unquantified
+  // finding on a 0.60 area baseline weighted 2.5x reaches High and Act now
+  // with nothing about its impact measured, while its own severity card says
+  // "not quantified". So no sentence here describes the impact.
+  it.each(['high', 'medium', 'low'])('describes the rating, not the impact, for %s', (band) => {
+    for (const conf of ['high', 'low']) {
+      expect(priorityWords(band, conf)).toMatch(/rates \w+ on severity/);
+      expect(priorityWords(band, conf)).not.toMatch(/the impact is|impact would be/);
+    }
   });
 
   // Never "confirmed", in either direction. The trusted half of the matrix is
@@ -221,7 +232,17 @@ describe('severityWords', () => {
       figure: { figure_id: 'f2', display: '₺2.40M', value: 2400000, unit: 'currency', currency: '₺', verdict: 'holds' },
     }))).toBe('Driven by ₺2.40M at stake, re-checked against your warehouse rows.');
     expect(severityWords(driver({ kind: 'baseline', quantified: false, figure: undefined })))
-      .toMatch(/Nothing in this finding could be measured/);
+      .toMatch(/No checked figure here qualified to set severity/);
+  });
+
+  // Not "nothing could be measured": a CHECKED count of four million produces
+  // exactly this driver, because a count is neither a currency nor a
+  // percentage and so sets no severity. The finding can carry verified
+  // figures; none of them qualified.
+  it('does not claim a baseline finding was unmeasurable', () => {
+    const words = severityWords(driver({ kind: 'baseline', quantified: false, figure: undefined }));
+    expect(words).not.toMatch(/could be measured|unmeasur/i);
+    expect(words).toMatch(/qualified to set severity/);
   });
 
   // A baseline-banded document can carry a CHECKED amount: with no amount
@@ -243,7 +264,7 @@ describe('severityWords', () => {
 
 describe('weightWords', () => {
   it('states a weight as the business fact, humanising the id', () => {
-    expect(weightWords(2, { kind: 'category', category: 'support-ticket-driven' }))
+    expect(weightWords(2, { kind: 'category', category: 'support-ticket-driven' }, undefined, 0.25, 0.5))
       .toBe('This project counts support ticket driven findings 2×, which raised its severity.');
   });
 
@@ -251,20 +272,42 @@ describe('weightWords', () => {
   // A weight below 1 is legal, so a promise to outrank equally sized findings
   // elsewhere is false at 0.5× -- and the comparison depends on every other
   // finding's weight, which this card cannot see.
-  it('says what the weight did, in the direction it did it', () => {
-    expect(weightWords(0.5, { kind: 'category', category: 'engagement' }))
+  // The direction comes from the STORED numbers, never from the multiplier.
+  it('says what the weight did, read from the magnitude and the score', () => {
+    expect(weightWords(0.5, { kind: 'category', category: 'engagement' }, undefined, 0.6, 0.3))
       .toBe('This project counts engagement findings 0.5×, which lowered its severity.');
-    expect(weightWords(3, { kind: 'category', category: 'compliance' })).toMatch(/raised its severity/);
-    expect(weightWords(0.9, { kind: 'category', category: 'compliance' })).toMatch(/lowered its severity/);
+    expect(weightWords(3, { kind: 'category', category: 'compliance' }, undefined, 0.25, 0.75))
+      .toMatch(/raised its severity/);
     for (const w of [0.5, 2, 3]) {
-      expect(weightWords(w, { kind: 'category', category: 'compliance' })).not.toMatch(/ranks above/);
+      expect(weightWords(w, { kind: 'category', category: 'compliance' }, undefined, 0.6, 0.3))
+        .not.toMatch(/ranks above/);
     }
   });
 
+  // A weight above 1 does not necessarily raise anything: magnitude 1.00 at 2x
+  // is still 1.00, because the clamp holds it there -- and the calculation
+  // right below says so. Claiming a rise the arithmetic contradicts is the one
+  // thing this card must not do.
+  it('claims no direction when the score did not move', () => {
+    expect(weightWords(2, { kind: 'category', category: 'compliance' }, undefined, 1, 1))
+      .toBe('This project counts compliance findings 2×.');
+    // Nor when the move vanishes into the two decimals both are shown at.
+    // The engine stores both rounded to 2dp, so this is a guard against a
+    // future caller handing over unrounded values rather than a case the
+    // current data produces.
+    expect(weightWords(1.01, { kind: 'category', category: 'compliance' }, undefined, 0.5, 0.502))
+      .toBe('This project counts compliance findings 1.01×.');
+  });
+
+  it('claims no direction when the caller has no stored values to read', () => {
+    expect(weightWords(2, { kind: 'category', category: 'compliance' }))
+      .toBe('This project counts compliance findings 2×.');
+  });
+
   it('names the area for an override, and degrades without one', () => {
-    expect(weightWords(1.5, { kind: 'area_override' }, 'payment-failure-analysis'))
+    expect(weightWords(1.5, { kind: 'area_override' }, 'payment-failure-analysis', 0.4, 0.6))
       .toBe('This project counts payment failure analysis findings 1.5×, which raised its severity.');
-    expect(weightWords(1.5, { kind: 'area_override' }))
+    expect(weightWords(1.5, { kind: 'area_override' }, undefined, 0.4, 0.6))
       .toBe('This project counts this analysis area findings 1.5×, which raised its severity.');
   });
 
@@ -287,19 +330,22 @@ describe('weightWords', () => {
 });
 
 describe('confidenceWords', () => {
-  it('says what the check found, per band', () => {
-    expect(confidenceWords('high')).toMatch(/checked against your warehouse rows and held up/);
-    expect(confidenceWords('medium')).toMatch(/with some of it unconfirmed/);
-    expect(confidenceWords('low')).toMatch(/weak or contradicts them/);
+  it('says how much to trust the finding, per band', () => {
+    expect(confidenceWords('high')).toMatch(/the evidence behind it is strong/);
+    expect(confidenceWords('medium')).toMatch(/the evidence behind it is mixed/);
+    expect(confidenceWords('low')).toMatch(/the evidence behind it is weak/);
     expect(confidenceWords('unverifiable')).toMatch(/could check this finding/);
   });
 
-  // No band states how many claims agreed, and none can: the band is a verdict
-  // minus deductions, not a tally. A `partial` verdict docked twice for row
-  // quality lands in `low` with nothing refuted, and `medium` is reachable
-  // both from a partial verdict and from a confirmed one that took deductions.
-  it.each(['high', 'medium', 'low', 'unverifiable'])('asserts no agreement rate for %s', (band) => {
-    expect(confidenceWords(band)).not.toMatch(/most of them|all of them|\d+ of/);
+  // Each sentence is about the BAND and says nothing about what the checks
+  // found, because the band does not carry it: a High score survives a refuted
+  // figure (85% in the shipped v2 parity case), a Medium is reachable from a
+  // confirmed verdict that took evidence-quality deductions, and a Low from a
+  // partial verdict docked twice with nothing refuted. The stored verdict and
+  // each deduction's own label say what happened, inside the calculation.
+  it.each(['high', 'medium', 'low', 'unverifiable'])('claims nothing about the checks for %s', (band) => {
+    const w = confidenceWords(band);
+    expect(w).not.toMatch(/most of them|all of them|\d+ of|held up|agreed|contradict/i);
   });
 
   it('says nothing for a band that has its own surface, or none this build knows', () => {
