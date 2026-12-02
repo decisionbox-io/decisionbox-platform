@@ -1094,9 +1094,16 @@ Get one recommendation. Same rules as a single insight.
 
 ## Feedback
 
+A rating belongs to its author. Every record is keyed by
+`(discovery_id, target_type, target_id, user_id)`, so one reader's thumb never
+replaces another's, and the endpoints report a finding as **the caller's own
+rating plus the totals** rather than as rows.
+
 ### POST /api/v1/discoveries/{runId}/feedback
 
-Submit feedback on an insight, recommendation, or exploration step.
+Record the caller's rating of an insight, recommendation, or exploration step.
+Requires `viewer` — a rating is the reader's own opinion, not project
+configuration.
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback \
@@ -1123,23 +1130,119 @@ curl -X POST http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/f
 | Field | Required | Values | Description |
 |-------|----------|--------|-------------|
 | `target_type` | Yes | `insight`, `recommendation`, `exploration_step` | What is being rated |
-| `target_id` | Yes | string | ID of the target (insight ID, recommendation index, step number) |
+| `target_id` | Yes | string | ID of the target (insight ID, recommendation ID, step number) |
 | `rating` | Yes | `like`, `dislike` | The rating |
-| `comment` | No | string | Optional comment (typically with dislikes) |
+| `comment` | No | string | Optional comment (typically with dislikes), up to 2000 characters |
 
-Feedback is upserted — one rating per (discovery, target_type, target_id). Submitting again replaces the previous rating.
+`target_id` is limited to 200 characters — it is part of the stored key — and a
+longer `target_id` or `comment` is a `400`. Both limits are counted in
+Unicode characters, not bytes or UTF-16 units. The dashboard caps the comment
+field at the same bound, counted the same way, so a reader cannot write one the
+API will refuse and an emoji costs one character on both sides.
+
+Upserted per reader: submitting again replaces **your own** previous rating of
+that target and nobody else's.
+
+Writes are authorised against the project the run belongs to, resolved from the
+stored discovery rather than from the request body: a reader a project excludes
+through `allowed_roles` gets a `403`, because a rating steers what the next
+discovery run investigates and avoids.
+
+The response is the finding as it now stands, so a client can update both what
+it says about you and what it says about everyone from one call:
+
+```json
+{
+  "data": {
+    "discovery_id": "507f1f77bcf86cd799439013",
+    "target_type": "insight",
+    "target_id": "churn-1",
+    "mine": {
+      "id": "507f1f77bcf86cd799439014",
+      "user_id": "auth0|abc123",
+      "rating": "like",
+      "created_at": "2026-12-01T10:30:00Z"
+    },
+    "likes": 8,
+    "dislikes": 1
+  }
+}
+```
 
 ### GET /api/v1/discoveries/{runId}/feedback
 
-List all feedback for a discovery.
+List one entry per **rated** target of a discovery run, in `(target_type,
+target_id)` order. A target nobody has rated is absent rather than reported as
+empty. Requires `viewer`.
 
 ```bash
 curl http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback
 ```
 
+Each entry has the shape shown above. `mine` is `null` — present and null,
+never absent — when the caller has not rated that target, so a client can tell
+"no rating of mine" from "a field I do not recognise"; `likes` and `dislikes`
+count every reader.
+
+No other reader's row is returned, so a reader's free-text comment is visible
+only to its author and to the database.
+
+### DELETE /api/v1/discoveries/{runId}/feedback
+
+Withdraw the caller's **own** rating of one target. Requires `viewer`: the
+delete is keyed on the caller, so it cannot reach anyone else's rating.
+
+```bash
+curl -X DELETE http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback \
+  -H "Content-Type: application/json" \
+  -d '{"target_type": "insight", "target_id": "churn-1"}'
+```
+
+Idempotent: withdrawing a rating you do not have returns `200` with the
+finding's current state, because that is the state you asked for. The response
+is the same shape as above, with the totals after the withdrawal.
+
+### GET /api/v1/discoveries/{runId}/feedback/records
+
+List every feedback **record** of a run — authors and comments included.
+Requires `admin`, because it names who rated what and carries their free text,
+which the aggregate listing above deliberately does not. Like the writes, it is
+authorised against the project the run belongs to, so an admin of another
+organisation gets a `403` rather than another org's readers and their comments.
+
+```bash
+curl http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback/records
+```
+
+```json
+{
+  "data": [
+    {
+      "id": "507f1f77bcf86cd799439014",
+      "project_id": "507f1f77bcf86cd799439011",
+      "discovery_id": "507f1f77bcf86cd799439013",
+      "user_id": "auth0|abc123",
+      "target_type": "insight",
+      "target_id": "churn-1",
+      "rating": "dislike",
+      "comment": "This metric definition is wrong for our game",
+      "created_at": "2026-12-01T10:30:00Z"
+    }
+  ]
+}
+```
+
+Sorted by `(target_type, target_id, user_id)`. This is where the `id` the
+delete below takes comes from: the aggregate reads carry no other reader's
+record, so for anyone else's rating — and for a rating written before ratings
+had authors, which no reader's `mine` returns — this is the only way to learn
+it.
+
 ### DELETE /api/v1/feedback/{id}
 
-Delete a feedback entry.
+Delete one feedback record by its id, **whoever wrote it**. Requires `admin`.
+This is how another reader's rating is removed. Get the `id` from the records
+listing above.
 
 ```bash
 curl -X DELETE http://localhost:8080/api/v1/feedback/507f1f77bcf86cd799439014
@@ -1398,6 +1501,10 @@ Reverse lookup used by the dashboard's Add-to-list menu. Returns an array of lis
 ## Read Marks
 
 Per-user state for which insights and recommendations the caller has already opened.
+
+Every route here requires only `viewer`, for the same reason the feedback
+routes do: each record is keyed by `(project_id, user_id, target_type,
+target_id)`, so a caller admitted by the route can only ever mark its own.
 
 ### POST /api/v1/projects/{id}/reads
 

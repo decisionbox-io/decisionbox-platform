@@ -17,6 +17,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A tenant filter on a non-SQL datasource is refused at project create and edit.** The executor checks a filter by reading its predicate in the query text, which it cannot do in another language, so such a datasource refused every query. It is now refused when saved, with the reason.
 
+### Changed
+
+- **Feedback on a finding is now one record per reader, not one shared record per finding.** `feedback` rows gain `user_id` and are keyed by `(discovery_id, target_type, target_id, user_id)`, enforced by a new `uq_feedback_target_user` unique index. The old index covered only the first three fields and was unique, so the second reader to rate a finding silently overwrote the first — their comment included — and no interface could honestly say "you marked this useful", because the only fact on record was what the finding was rated. [Details](docs/reference/api.md#feedback).
+
+  `GET /api/v1/discoveries/{runId}/feedback` **changes shape**: it returns one entry per rated target — `{discovery_id, target_type, target_id, mine, likes, dislikes}` — instead of the rows. `mine` is the caller's own rating or an explicit `null`; the totals count every reader. `POST` and the new `DELETE` return the same entry for the target they touched, so a card updates both what it says about you and what it says about everyone from the response of the click that changed them. A client reading the old array shape has to move with it: per-reader data cannot be delivered through a shape with no reader in it. The rows are no longer served at all, which also means a reader's free-text comment is visible to its author and to the database, and to nobody else — a listing of rows would have handed every viewer every colleague's.
+
+  Both the writes and that admin read are authorised against the project the run belongs to — resolved from the stored discovery, never from the request body — because these routes are keyed by run id and so sit outside the project-ACL middleware, the same gap `POST /api/v1/runs/{runId}/resume` and its siblings each close by hand. The `admin` floor is not a substitute: project access checks organisation isolation *before* it admits an admin, so an admin of another organisation clears the role gate and still has to be refused.
+
+  `GET /api/v1/discoveries/{runId}/feedback/records` is the un-aggregated read, `admin`-only: it names every reader and carries their free text, and it is how an admin learns the `id` that `DELETE /api/v1/feedback/{id}` takes — which the aggregate reads deliberately do not supply, since they carry no other reader's record.
+
+  `DELETE /api/v1/discoveries/{runId}/feedback` withdraws the caller's own rating, addressed by target rather than by row id and keyed on the caller, so it cannot reach anyone else's; it is idempotent, because withdrawing a rating you do not have is the state you asked for. `DELETE /api/v1/feedback/{id}` stays `admin`-only and is still how another reader's rating is removed.
+
+  **Upgrading:** the unique index the old schema relied on is dropped on startup, matched by key pattern rather than by name. That step is not optional — `InitDatabase` created that index on every startup, so every deployment has it, and while it is there a second reader's rating is rejected. A rating stored before this release keeps whatever it had: it carries no author, so it counts toward the totals, belongs to nobody, and an admin can remove it through `DELETE /api/v1/feedback/{id}`.
+
+  The agent folds each finding's readers into one line of `{{PREVIOUS_CONTEXT}}` and renders the split with it ("marked not useful by 3 of 4 readers"). Per-reader rows would otherwise repeat a finding once per reader and list a finding its readers disagree about under *both* "disliked (AVOID)" and "liked (MONITOR)". An even split reads as MONITOR, since AVOID tells the next run to suppress a line of enquiry.
+
+  It matters more now that rating is open to `viewer`: the old role floor kept an excluded viewer out of the write path incidentally, and a rating is not inert — it steers what the next run investigates and avoids. `target_id` is bounded at 200 characters (it is part of the stored key) and `comment` at 2000 (it is rendered into the next run's prompt), both counted in characters rather than bytes, and the dashboard caps its comment field at the same bound.
+
+- **Rating a finding and marking one read no longer require `member`.** `POST`/`DELETE /api/v1/discoveries/{runId}/feedback` and `POST`/`DELETE /api/v1/projects/{id}/reads` are now open to `viewer`. Both are the reader reacting to a finding rather than changing project configuration, and both key every write on the caller, so the tier gate only has to admit someone who could own one. The old floor collected the signal from the smallest group and left out the readers it exists to hear from: most business readers can only ever be viewers.
+
 ### Fixed
 
 - **A capped result lost its truncation caveat behind a middleware that re-exposes `QueryRunner`.** The row-cap check now looks through the wrapper, as the row-offset check already did.

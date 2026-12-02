@@ -137,7 +137,7 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	// same path as POST /api/v1/projects/{id}/discover, reusing all
 	// lifecycle/schema-index gating, run reservation, and policy checks.
 	discoverytrigger.Register(discoveries.StartRun)
-	feedback := handler.NewFeedbackHandler(feedbackRepo)
+	feedback := handler.NewFeedbackHandler(feedbackRepo, discoveryRepo, projectRepo)
 	pricing := handler.NewPricingHandler(pricingRepo)
 	secretsHandler := handler.NewSecretsHandler(secretProvider, projectRepo)
 	testConn := handler.NewTestConnectionHandler(projectRepo, agentRunner)
@@ -314,9 +314,25 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	mux.HandleFunc("POST /api/v1/validation-jobs/{jid}/cancel", withRole(member, validationJobs.Cancel))
 	mux.HandleFunc("GET /api/v1/discoveries/{did}/validation-jobs", withRole(viewer, validationJobs.ListByDoc))
 
-	// Feedback — member for submit, viewer for read, admin for delete
-	mux.HandleFunc("POST /api/v1/discoveries/{runId}/feedback", withRole(member, feedback.Submit))
+	// Feedback — viewer throughout, except deleting someone ELSE's rating.
+	//
+	// A rating is the reader's own opinion of a finding, not project
+	// configuration, and the handler keys every write on the caller — so the
+	// tier gate only has to admit someone who could own a rating. Submit used
+	// to be member, which collected the signal from the smallest group and
+	// left out the business readers it exists to hear from; most of them can
+	// only ever be viewers.
+	//
+	// Withdraw is addressed by TARGET, not by row id, and deletes by a key
+	// that carries the author — so a viewer cannot reach anyone else's.
+	// DELETE /feedback/{id} stays admin: that is the one that CAN.
+	mux.HandleFunc("POST /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.Submit))
 	mux.HandleFunc("GET /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.List))
+	mux.HandleFunc("DELETE /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.Withdraw))
+	// The un-aggregated read, admin-only: it names every reader and carries
+	// their free text, and it is how an admin learns the id of the row the
+	// delete below addresses.
+	mux.HandleFunc("GET /api/v1/discoveries/{runId}/feedback/records", withRole(admin, feedback.ListRecords))
 	mux.HandleFunc("DELETE /api/v1/feedback/{id}", withRole(admin, feedback.Delete))
 
 	// Search — viewer
@@ -356,9 +372,14 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	mux.HandleFunc("DELETE /api/v1/projects/{id}/lists/{listId}/items/{bookmarkId}", withRole(member, lists.RemoveBookmark))
 	mux.HandleFunc("GET /api/v1/projects/{id}/bookmarks", withRole(viewer, lists.ListsContaining))
 
-	// Read marks — viewer for read, member for write
-	mux.HandleFunc("POST /api/v1/projects/{id}/reads", withRole(member, reads.MarkRead))
-	mux.HandleFunc("DELETE /api/v1/projects/{id}/reads", withRole(member, reads.MarkUnread))
+	// Read marks — viewer throughout, for the same reason as feedback above:
+	// a read mark is the reader's own place in a list, and the repository keys
+	// every write on (project, caller, target), so a viewer admitted here can
+	// only ever mark its OWN. Marking something read is also the same kind of
+	// act as rating it — both are the reader reacting to a finding — so
+	// gating one at member while the other sits at viewer would be arbitrary.
+	mux.HandleFunc("POST /api/v1/projects/{id}/reads", withRole(viewer, reads.MarkRead))
+	mux.HandleFunc("DELETE /api/v1/projects/{id}/reads", withRole(viewer, reads.MarkUnread))
 	mux.HandleFunc("GET /api/v1/projects/{id}/reads", withRole(viewer, reads.ListReadIDs))
 
 	// Pricing — viewer for read, admin for update

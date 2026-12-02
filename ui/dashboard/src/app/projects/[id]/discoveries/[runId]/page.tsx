@@ -22,7 +22,7 @@ import { InsightValidationBadge } from '@/components/validation/InsightValidatio
 import UnreadDot from '@/components/common/UnreadDot';
 import QuestionsDrawer from '@/components/common/QuestionsDrawer';
 import { useReadSet } from '@/lib/readState';
-import { api, ApiError, DiscoveryResult, Feedback, Insight, Recommendation, ExplorationStep, AnalysisLogStep, ValidationLogEntry, DiscoveryQuestion } from '@/lib/api';
+import { api, ApiError, DiscoveryResult, Insight, Recommendation, ExplorationStep, AnalysisLogStep, ValidationLogEntry, DiscoveryQuestion, TargetFeedback } from '@/lib/api';
 import { recommendationEmptyReason } from '@/lib/recommendationEmptyReason';
 import { restatedToggleLabel, splitRestated } from '@/lib/restated';
 
@@ -34,7 +34,7 @@ export default function DiscoveryDetailPage() {
   const { id, runId } = useParams<{ id: string; runId: string }>();
   const [discovery, setDiscovery] = useState<DiscoveryResult | null>(null);
   const [project, setProject] = useState<{ name: string; domain: string; category: string } | null>(null);
-  const [feedbackMap, setFeedbackMap] = useState<Record<string, Feedback>>({});
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, TargetFeedback>>({});
   // Per-step / per-area / per-result logs are no longer embedded on the
   // discovery doc — fetch them from the dedicated split-log endpoints. Each
   // is independently optional (the panels render only when populated), so
@@ -62,7 +62,7 @@ export default function DiscoveryDetailPage() {
       api.getDiscoveryById(runId).then(setDiscovery),
       api.getProject(id).then(p => setProject({ name: p.name, domain: p.domain, category: p.category })),
       api.listFeedback(runId).then((fb) => {
-        const map: Record<string, Feedback> = {};
+        const map: Record<string, TargetFeedback> = {};
         (fb || []).forEach((f) => { map[`${f.target_type}:${f.target_id}`] = f; });
         setFeedbackMap(map);
       }).catch(() => {}),
@@ -116,7 +116,7 @@ export default function DiscoveryDetailPage() {
     return () => clearInterval(timer);
   }, [loading, discovery, id]);
 
-  const handleFeedbackUpdate = (targetType: string, targetId: string, fb: Feedback | null) => {
+  const handleFeedbackUpdate = (targetType: string, targetId: string, fb: TargetFeedback | null) => {
     const key = `${targetType}:${targetId}`;
     setFeedbackMap((prev) => {
       const next = { ...prev };
@@ -494,7 +494,7 @@ export default function DiscoveryDetailPage() {
 function InsightRow({ insight, projectId, runId, idx, isRead, feedback, onFeedbackUpdate }: {
   insight: Insight; projectId: string; runId: string; idx: number;
   isRead: boolean;
-  feedback?: Feedback; onFeedbackUpdate: (fb: Feedback | null) => void;
+  feedback?: TargetFeedback; onFeedbackUpdate: (fb: TargetFeedback | null) => void;
 }) {
   return (
     <tr id={insight.id ? `insight-${insight.id}` : undefined}
@@ -547,7 +547,7 @@ function RecommendationCard({ rec, projectId, discoveryId, idx, insights, isRead
   rec: Recommendation; projectId: string; discoveryId: string; idx: number;
   insights: Insight[];
   isRead: boolean;
-  feedback?: Feedback | null; onFeedbackUpdate?: (fb: Feedback | null) => void;
+  feedback?: TargetFeedback | null; onFeedbackUpdate?: (fb: TargetFeedback | null) => void;
 }) {
   const effortColors: Record<string, { bg: string; color: string }> = {
     low: { bg: '#EAF3DE', color: '#3B6D11' },
