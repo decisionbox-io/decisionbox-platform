@@ -939,9 +939,20 @@ type LayerReport struct {
 	Provider   string `json:"provider"`
 	Model      string `json:"model,omitempty"`
 	// EndpointID is set only for a layer pointed at a user-deployed
-	// endpoint. The rest of the connection config is deliberately not
-	// reported: it carries credentials and base URLs.
+	// endpoint, on a provider that dispatches on one. The rest of the
+	// connection config is deliberately not reported: it carries credentials
+	// and base URLs.
 	EndpointID string `json:"endpoint_id,omitempty"`
+	// ModelChosenByProvider marks the case where this layer named no model
+	// and nothing else explains it: the provider picked its own default.
+	//
+	// A blank `model` is legitimate for an endpoint-backed layer, because the
+	// endpoint selects it — so without this flag, a blank model on a provider
+	// that ignores `endpoint_id` (OpenAI defaults to its own model, for
+	// instance) reads as "endpoint-backed" when it is really "nobody said",
+	// and the cap attributed to a generic default is a guess about a model
+	// the report never names.
+	ModelChosenByProvider bool `json:"model_chosen_by_provider,omitempty"`
 	// Ran is false for a half this --mode did not exercise, or a refuter
 	// disabled by configuration. Its budget is still reported, because the
 	// resolution ran and a reader comparing two invocations needs it.
@@ -1003,6 +1014,7 @@ func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, o
 		Provider:                spec.Provider,
 		Model:                   spec.Model,
 		EndpointID:              routedEndpointID(spec),
+		ModelChosenByProvider:   strings.TrimSpace(spec.Model) == "" && routedEndpointID(spec) == "",
 		Ran:                     ran,
 		ClientReasoningOptIn:    optInFor(ran, optIn),
 		TokenCap:                mode.TokenCap,

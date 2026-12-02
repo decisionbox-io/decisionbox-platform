@@ -152,6 +152,33 @@ func TestReplayLayerReportOnlyNamesARoutedEndpoint(t *testing.T) {
 	}
 }
 
+// A blank model is legitimate for an endpoint-backed layer and a
+// misconfiguration anywhere else — and the two look identical in the report
+// unless it says which. A provider that ignores `endpoint_id` picks its own
+// default, so the cap attributed to a generic figure is a guess about a model
+// the report never names.
+func TestReplayLayerReportFlagsAProviderChosenModel(t *testing.T) {
+	cfg := resolvedConfig(t, 0)
+	endpointCfg := map[string]string{llmlayer.EndpointIDConfigKey: "ep-1"}
+
+	// Endpoint-backed on a provider that routes on it: the endpoint selects
+	// the model, so a blank one is expected and not flagged.
+	vertex := replayLayerReport(llmlayer.LayerSpec{Provider: "vertex-ai", Config: endpointCfg}, cfg.Verifier, true, false, false, capSourceCatalog)
+	if vertex.ModelChosenByProvider {
+		t.Error("an endpoint-backed layer's blank model is the endpoint's choice, not the provider's default")
+	}
+	// Same stray key on a provider that ignores it: nobody named a model.
+	openai := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Config: endpointCfg}, cfg.Verifier, true, false, false, capSourceGenericDefault)
+	if !openai.ModelChosenByProvider {
+		t.Error("a blank model on a provider that ignores endpoint_id must be flagged; the provider picked its own")
+	}
+	// A named model is never flagged.
+	named := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Model: "gpt-4o"}, cfg.Verifier, true, false, false, capSourceCatalog)
+	if named.ModelChosenByProvider {
+		t.Error("a layer that named its model must not be flagged")
+	}
+}
+
 // A ceiling nobody configured is not an operator override. outputConstraintFor
 // answers `operator` for the fallback too — right for the remedy message,
 // where that knob is what would replace it, wrong for a field claiming to say
