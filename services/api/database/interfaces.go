@@ -9,11 +9,54 @@ import (
 )
 
 // ProjectRepo abstracts project CRUD operations for handler unit testing.
+// ProjectWriteOptions are the LLM-configuration concerns of a project write.
+//
+// They are options on the WRITE rather than properties of the project because
+// each is about what this particular request may do, which the document
+// cannot say.
+type ProjectWriteOptions struct {
+	// ExpectLLMConfigRevision, when set, makes the write apply only while the
+	// stored llm_config_revision still equals it, and returns
+	// ErrLLMConfigRevisionConflict otherwise. The handler compares the
+	// revision too, against the document it read — but that alone leaves a
+	// window one request wide in which two saves both pass and the second
+	// silently replaces the first.
+	ExpectLLMConfigRevision *int
+	// AdvanceLLMConfigRevision increments the stored revision as part of the
+	// write. Set when this request CHANGED the configuration, so that two
+	// concurrent changes cannot publish different configurations under one
+	// revision — which would make a stale pin acceptable.
+	AdvanceLLMConfigRevision bool
+	// Baseline is the project as the caller READ it, before merging the
+	// request onto it. When set, the write carries only the fields this
+	// request actually changed.
+	//
+	// This is what stops a write replaying its own stale copy of fields it
+	// never touched. The update handler reads the project, merges a request
+	// onto it and hands the whole struct back here — so without a baseline
+	// every write is a whole-document write, and a rename made from a read
+	// taken before someone else's save silently reverted it. That is one
+	// hazard with as many entrances as there are fields and callers; scoping
+	// the write to the diff closes all of them at once, and needs nothing
+	// from the caller except the truth about what it read.
+	//
+	// Nil means the old behaviour: write the document whole. Kept for the
+	// paths that legitimately own every field, such as a create.
+	Baseline *models.Project
+}
+
 type ProjectRepo interface {
 	Create(ctx context.Context, p *models.Project) error
 	GetByID(ctx context.Context, id string) (*models.Project, error)
 	List(ctx context.Context, limit, offset int) ([]*models.Project, error)
 	Update(ctx context.Context, id string, p *models.Project) error
+	// UpdateProjectWrite writes a project, with the revision options below
+	// and against a BASELINE: the project as this request read it, before it
+	// merged anything onto it.
+	//
+	// The baseline is what makes the write field-scoped. See
+	// ProjectWriteOptions.Baseline.
+	UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts ProjectWriteOptions) error
 	Delete(ctx context.Context, id string) error
 	// DeleteCascade removes the project AND all rows in its
 	// project-scoped child collections + feedback by discovery_id.

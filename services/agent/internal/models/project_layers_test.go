@@ -17,6 +17,10 @@ func TestPerLayerFieldStorageNames(t *testing.T) {
 		"LLMProviders":     "llm_providers,omitempty",
 		"LayerModels":      "layer_models,omitempty",
 		"LLMConfigVersion": "llm_config_version,omitempty",
+		// The conditional-write pin. Only the API writes it, which is
+		// exactly why the agent's copy needs the same name: a typo there
+		// is silent, and the field would simply never load.
+		"LLMConfigRevision": "llm_config_revision,omitempty",
 	}
 	rt := reflect.TypeOf(Project{})
 	for name, tag := range want {

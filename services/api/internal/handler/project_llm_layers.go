@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -265,6 +266,133 @@ func llmProviderRemovalConflict(existing, incoming *models.Project) string {
 	return "cannot remove a provider still in use: " + strings.Join(parts, "; ") + " — reassign those layers first"
 }
 
+// llmProviderRepointConflict reports the STORED layer rows a providers-only
+// write would leave naming a model their connection no longer serves.
+//
+// The sibling of llmProviderRemovalConflict, for the edit that keeps an entry
+// and moves the deployment underneath it. Repointing a connection does not
+// touch the rows on it, and validation only asks that a model be non-empty,
+// so the write succeeded and every layer on that entry asked the new endpoint
+// for the old endpoint's model — on a project that stayed runnable, because
+// rows are present and so the version stamp survives. Measured on a
+// configured Bedrock project repointed to Ollama: configured stayed true and
+// the row kept anthropic.claude-haiku-4-5-20251001-v1:0.
+//
+// Returns "" when the repoint is acceptable.
+func llmProviderRepointConflict(
+	storedEntries []llmlayer.ProviderEntry,
+	storedRows map[string]llmlayer.LayerModel,
+	incoming *models.Project,
+	// afterMerge is what the entries resolve to once this write lands, for a
+	// request that clears the list and leaves the resolver to synthesise them
+	// from the legacy block.
+	afterMerge []llmlayer.ProviderEntry,
+) string {
+	// Only STORED rows can be stranded. With none, "connections stored, no
+	// models" is the gated, unrunnable state the settings page opens in, and
+	// there is nothing pointing at the connection to invalidate.
+	if len(storedRows) == 0 {
+		return ""
+	}
+
+	// Trimmed as well as normalised, because normalizeLLMLayerConfig has not
+	// run yet: NormalizeProviderID only maps "" onto the reserved id, and its
+	// caller is what trims. An id arriving as " default" would miss here and
+	// then become "default" on the way to storage, so the guard would skip
+	// the very row the write strands.
+	canonical := func(id string) string {
+		return llmlayer.NormalizeProviderID(strings.TrimSpace(id))
+	}
+	// The entries as STORED, captured before the caller merged this request's
+	// legacy fields onto the project. A document with rows and no entries of
+	// its own resolves them through project.llm — which the merge has already
+	// overwritten — so reading them now would compare the request against
+	// itself and wave through a repoint that strands every row.
+	before := map[string]llmlayer.ProviderEntry{}
+	for _, e := range storedEntries {
+		before[canonical(e.ID)] = e
+	}
+	// What the rows will resolve through AFTER this write, which is not
+	// always what the request listed: clearing llm_providers leaves the
+	// resolver synthesising entries from the legacy block, and
+	// applyLLMLayerUpdate materialises exactly those when rows are present.
+	// Reading the request's list alone meant an empty one skipped every row,
+	// and a cleared list plus a different legacy block repointed a configured
+	// project while keeping its old model ids.
+	resolved := incoming.LLMProviders
+	if len(resolved) == 0 {
+		resolved = afterMerge
+	}
+	after := map[string]llmlayer.ProviderEntry{}
+	for _, e := range resolved {
+		after[canonical(e.ID)] = e
+	}
+
+	stranded := map[string][]string{}
+	for key, lm := range storedRows {
+		id := canonical(lm.ProviderID)
+		b, had := before[id]
+		a, kept := after[id]
+		// A removal is a different mistake with a different message, and
+		// llmProviderRemovalConflict reports that one.
+		if !had || !kept {
+			continue
+		}
+		if !entryRepointsRow(b, a, lm) {
+			continue
+		}
+		stranded[id] = append(stranded[id], key)
+	}
+	if len(stranded) == 0 {
+		return ""
+	}
+
+	ids := make([]string, 0, len(stranded))
+	for id := range stranded {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		sort.Strings(stranded[id])
+		parts = append(parts, fmt.Sprintf("%q is still used by %s", id, strings.Join(stranded[id], ", ")))
+	}
+	return "cannot repoint a provider still in use: " + strings.Join(parts, "; ") +
+		" — send layer_models with this write so those layers name a model the new connection serves"
+}
+
+// entryRepointsRow reports whether an entry's edit moves the deployment a
+// row's model was chosen from.
+//
+// The provider slug and the endpoint, and nothing else. A model belongs to
+// the provider it was picked from, and an endpoint serves its own model, so
+// either change leaves the stored model describing something that is no
+// longer there. A region, a base URL or a TLS setting does not: it reaches
+// the same catalogue, and refusing those would reject providers-only writes
+// that are correct today.
+//
+// The same partition the dashboard applies when it clears a row's model on an
+// entry edit, so the two ends agree on what invalidates a model.
+func entryRepointsRow(before, after llmlayer.ProviderEntry, row llmlayer.LayerModel) bool {
+	if strings.TrimSpace(before.Provider) != strings.TrimSpace(after.Provider) {
+		return true
+	}
+	// The endpoint the row RESOLVES to, before and after. The row's config is
+	// merged over the entry's, so a row that sets the key at all wins —
+	// including setting it to empty, which is how a row opts out of an
+	// entry's dedicated endpoint. Asking only whether the row's value is
+	// non-empty read that opt-out as "absent" and refused a providers-only
+	// change whose effective endpoint for this row did not move.
+	return mergedEndpoint(before, row) != mergedEndpoint(after, row)
+}
+
+func mergedEndpoint(entry llmlayer.ProviderEntry, row llmlayer.LayerModel) string {
+	if v, set := row.Config[llmlayer.EndpointIDConfigKey]; set {
+		return strings.TrimSpace(v)
+	}
+	return strings.TrimSpace(entry.Config[llmlayer.EndpointIDConfigKey])
+}
+
 // dualWriteLegacyLLM mirrors the resolved layer configuration back onto the
 // legacy fields, so an agent or background worker image
 // older than this release keeps reading a truthful single-provider setup.
@@ -519,14 +647,213 @@ type projectLLMConfigResponse struct {
 	Version int `json:"version"`
 	// RequiredVersion is llmlayer.ConfigVersion.
 	RequiredVersion int `json:"required_version"`
+	// Revision is the project's llm_config_revision — the conditional-write
+	// pin. A client sends it back as if_llm_config_revision so a save made
+	// from a stale page is refused rather than applied over whatever has
+	// landed since.
+	Revision int `json:"revision"`
 	// Providers and LayerModels are the project's stored configuration, or —
 	// for an unconfigured project — the values SEEDED from its legacy fields,
 	// which is what makes the forced trip through settings a review rather
 	// than a seventeen-row data-entry exercise.
 	Providers   []llmlayer.ProviderEntry       `json:"providers"`
 	LayerModels map[string]llmlayer.LayerModel `json:"layer_models"`
-	// Seeded reports that the values above are derived and not yet saved.
+	// Seeded reports that EITHER half above is derived and not yet saved.
+	// Kept as one flag because that is what it has always meant to a client;
+	// the two below say which.
 	Seeded bool `json:"seeded"`
+	// SeededProviders and SeededLayerModels report the halves separately.
+	//
+	// The halves are seeded independently, so a project can have stored
+	// connections and a derived default model, or the reverse. Reporting one
+	// flag for both left a client unable to tell the user which values it
+	// was asking them to review.
+	SeededProviders   bool `json:"seeded_providers"`
+	SeededLayerModels bool `json:"seeded_layer_models"`
+}
+
+// seedProjectLLMConfig fills whichever half of the configuration is not
+// stored from the project's legacy fields.
+//
+// Each half independently, because they are stored independently: a PUT may
+// carry llm_providers alone, and seeding only while BOTH halves were empty
+// meant storing either one stood the other's seed down permanently. A legacy
+// project whose connections had been written that way then lost the
+// pre-filled model the seed was there to let someone review, and had to pick
+// one nobody had chosen.
+//
+// The ROWS half additionally requires that the legacy model can belong to the
+// connection the seeded row would name. The seeded default row names the
+// reserved entry, and the legacy model was chosen for whatever project.llm
+// pointed at — so where stored connections have since moved off that
+// provider, pre-filling it would offer one provider's model id against
+// another's endpoint. Leaving it blank asks the one question that has an
+// honest answer.
+func seedProjectLLMConfig(project *models.Project, resp *projectLLMConfigResponse) {
+	if len(resp.Providers) > 0 && len(resp.LayerModels) > 0 {
+		return
+	}
+	// Derived from a configuration whose entries still carry the legacy
+	// model-scoped settings.
+	//
+	// SeedFromLegacy partitions the entries it resolves and materialises the
+	// two toggles from what the layer RESOLVES to — both of which read the
+	// stored entries. A providers-only write stores connection fields only,
+	// so a legacy blurb_llm.config.prompt_cache of false resolved as the
+	// project default of true and the pre-fill offered to turn caching ON for
+	// table descriptions. Restoring the settings before the derivation lets
+	// the partition and the resolution both see them, instead of putting them
+	// back afterwards and racing the toggles.
+	derive := project.LLMLayerConfig()
+	derive.Providers = withLegacyModelConfig(derive.Providers, project)
+	entries, rows := derive.SeedFromLegacy()
+
+	if len(resp.Providers) == 0 && len(entries) > 0 {
+		// Unstripped when the ROWS are stored. SeedFromLegacy partitions the
+		// pair it returns, moving each entry's model-scoped half onto the
+		// rows it also derives — but those rows are not used when real ones
+		// exist, so a legacy token cap ended up in neither half of the form
+		// and an unchanged save deleted a live setting. Handing the entries
+		// over whole lets the dashboard's own materialisation move them onto
+		// the stored rows, which is what it is for.
+		if len(resp.LayerModels) > 0 {
+			resp.Providers = project.EffectiveLLMProviders()
+		} else {
+			resp.Providers = entries
+		}
+		resp.SeededProviders = true
+	}
+	if len(resp.LayerModels) == 0 && len(rows) > 0 {
+		if kept := seedableRows(project, resp.Providers, rows); len(kept) > 0 {
+			resp.LayerModels = kept
+			resp.SeededLayerModels = true
+		}
+	}
+	resp.Seeded = resp.SeededProviders || resp.SeededLayerModels
+}
+
+// sameConnection reports whether two entries describe the same deployment,
+// comparing the WHOLE connection rather than the provider and endpoint alone.
+//
+// Stricter than the repoint guard on purpose, and for the opposite reason. The
+// guard is a REFUSAL, so it only fires where a model is certainly invalidated
+// and a region change is left alone. This is a SUGGESTION, and the cost of
+// withholding one is a blank field the user fills in, while the cost of a
+// wrong one is a model id saved against a deployment that cannot serve it —
+// two Ollama hosts serve whatever each has installed, so they are not
+// interchangeable however alike their entries look.
+func sameConnection(a, b llmlayer.ProviderEntry) bool {
+	if strings.TrimSpace(a.Provider) != strings.TrimSpace(b.Provider) {
+		return false
+	}
+	return llmlayer.ConfigKey(gollm.ProviderConfig(llmlayer.ConnectionConfig(a.Config))) ==
+		llmlayer.ConfigKey(gollm.ProviderConfig(llmlayer.ConnectionConfig(b.Config)))
+}
+
+// withLegacyModelConfig restores onto each stored entry the model-scoped
+// settings the legacy fields still carry for the same connection.
+//
+// A providers-only write stores an entry's connection fields only — the
+// dashboard's partition strips the rest — while project.llm.config and
+// project.blurb_llm.config keep what was there before. Those settings are
+// still LIVE: the resolver merges an entry's config under every row on it. So
+// deriving a pre-fill from the stored entries alone dropped a token cap or a
+// wire override, and resolved a toggle to the project default instead of the
+// value the slot actually ran with.
+//
+// Only where the entry says nothing itself, and only for a connection the
+// legacy fields describe: a stored value is newer and wins.
+func withLegacyModelConfig(entries []llmlayer.ProviderEntry, project *models.Project) []llmlayer.ProviderEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	legacy := map[string]map[string]string{
+		llmlayer.DefaultProviderID: llmlayer.ModelConfig(project.LLM.Config),
+	}
+	legacyProvider := map[string]string{
+		llmlayer.DefaultProviderID: project.LLM.Provider,
+	}
+	if b := project.BlurbLLM; b != nil {
+		legacy[llmlayer.BlurbProviderID] = llmlayer.ModelConfig(b.Config)
+		legacyProvider[llmlayer.BlurbProviderID] = b.Provider
+	}
+
+	out := make([]llmlayer.ProviderEntry, 0, len(entries))
+	for _, e := range entries {
+		id := llmlayer.NormalizeProviderID(e.ID)
+		source := legacy[id]
+		if len(source) > 0 && strings.TrimSpace(legacyProvider[id]) == strings.TrimSpace(e.Provider) {
+			cfg := make(map[string]string, len(source)+len(e.Config))
+			for k, v := range source {
+				cfg[k] = v
+			}
+			for k, v := range e.Config {
+				cfg[k] = v
+			}
+			e.Config = cfg
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// seedableRows keeps the derived rows whose model was chosen for the
+// connection the row would name, and drops the rest.
+//
+// Per row, not once for the default. Each derived row carries a model taken
+// from the legacy fields, and the connection it names may be a STORED one
+// that has moved since: a providers-only write that gives Vertex AI a
+// dedicated endpoint leaves project.llm naming the publisher catalogue, and
+// pre-filling that publisher model id against the endpoint offers a value
+// that cannot serve. A row naming an entry the project does not have at all —
+// the legacy blurb slot, where the stored entries have no "blurb" — would be
+// refused on save with a message about an id nobody typed.
+//
+// Everything is kept by construction when the entries were seeded from the
+// same legacy fields, so this only withholds a pre-fill that would be wrong.
+func seedableRows(
+	project *models.Project,
+	entries []llmlayer.ProviderEntry,
+	rows map[string]llmlayer.LayerModel,
+) map[string]llmlayer.LayerModel {
+	byID := map[string]llmlayer.ProviderEntry{}
+	for _, e := range entries {
+		byID[llmlayer.NormalizeProviderID(e.ID)] = e
+	}
+	// What the LEGACY fields say each reserved slot's connection is, which is
+	// what the derived models were chosen against. EffectiveProviders answers
+	// with the stored entries when there are any, so the synthesis is asked
+	// for explicitly by clearing them on a copy.
+	legacyOnly := project.LLMLayerConfig()
+	legacyOnly.Providers = nil
+	legacy := map[string]llmlayer.ProviderEntry{}
+	for _, e := range legacyOnly.EffectiveProviders() {
+		legacy[llmlayer.NormalizeProviderID(e.ID)] = e
+	}
+
+	out := map[string]llmlayer.LayerModel{}
+	for key, lm := range rows {
+		id := llmlayer.NormalizeProviderID(lm.ProviderID)
+		entry, present := byID[id]
+		if !present {
+			continue
+		}
+		was, known := legacy[id]
+		if !known {
+			continue
+		}
+		if !sameConnection(entry, was) {
+			continue
+		}
+		out[key] = lm
+	}
+	// A row set without the default row is not a configuration the settings
+	// page can show, and validation requires that row — so an incomplete
+	// pre-fill is no pre-fill.
+	if _, ok := out[llmlayer.DefaultLayer]; !ok {
+		return nil
+	}
+	return out
 }
 
 // GetProjectLLMConfig returns the per-layer configuration for the settings
@@ -546,17 +873,31 @@ func (h *ProjectsHandler) GetProjectLLMConfig(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	writeJSON(w, http.StatusOK, projectLLMConfigFor(project))
+}
+
+// projectLLMConfigFor builds the per-layer configuration as this endpoint
+// reports it: the stored halves, each seeded from the legacy fields where it
+// is not stored, with the default row's toggles stated explicitly.
+//
+// Extracted because the REVISION is a fingerprint of exactly this. The
+// revision has to move when the configuration a client is SHOWN changes, and
+// a second rendering built to mirror this one drifted from it in both
+// directions, round after round — a legacy toggle write that moved the shown
+// value without moving the revision, a client echoing this response back and
+// bumping it for no change, a seeded half, a resolved toggle, a synthesised
+// entry. Two renderings cannot be kept in agreement by care. One can only
+// agree with itself.
+func projectLLMConfigFor(project *models.Project) projectLLMConfigResponse {
 	resp := projectLLMConfigResponse{
 		Configured:      project.LLMConfigured(),
 		Version:         project.LLMConfigVersion,
 		RequiredVersion: llmlayer.ConfigVersion,
+		Revision:        project.LLMConfigRevision,
 		Providers:       project.LLMProviders,
 		LayerModels:     project.LayerModels,
 	}
-	if len(resp.Providers) == 0 && len(resp.LayerModels) == 0 {
-		resp.Providers, resp.LayerModels = project.LLMLayerConfig().SeedFromLegacy()
-		resp.Seeded = true
-	}
+	seedProjectLLMConfig(project, &resp)
 	if resp.LayerModels == nil {
 		resp.LayerModels = map[string]llmlayer.LayerModel{}
 	}
@@ -564,7 +905,7 @@ func (h *ProjectsHandler) GetProjectLLMConfig(w http.ResponseWriter, r *http.Req
 		resp.Providers = []llmlayer.ProviderEntry{}
 	}
 	resp.LayerModels = withEffectiveDefaultToggles(project, resp.LayerModels)
-	writeJSON(w, http.StatusOK, resp)
+	return resp
 }
 
 // withEffectiveDefaultToggles states the default row's two booleans
@@ -625,21 +966,55 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 	r *http.Request,
 	existing, incoming *models.Project,
 	sentFields map[string]json.RawMessage,
+	// before is the stored configuration as it was BEFORE the caller merged
+	// the request's legacy fields onto `existing`. Taking it here would be
+	// too late: project.llm has already moved, and both the fingerprint and
+	// the repoint guard read through it.
+	before llmPreMergeState,
 ) (bool, []llmlayer.ProviderEntry) {
 	// Managed mode: managedai.Apply has already replaced the incoming
 	// per-layer configuration with the gateway preset wholesale, so there is
 	// nothing user-supplied left to guard and nothing optional about applying
 	// it — a managed project is configured by construction whether or not the
 	// request mentioned the fields.
+	// The precondition is judged before the managed-mode return: a malformed
+	// one is a client error whatever the deployment does with the
+	// configuration afterwards, and documenting a 400 that a managed
+	// deployment answers 200 to would be a lie about the API.
+	if status, msg := llmConfigRevisionConflict(existing, before.pin); msg != "" {
+		writeError(w, status, msg)
+		return false, nil
+	}
+
 	if managedai.Enabled() {
 		existing.LLMProviders = incoming.LLMProviders
 		existing.LayerModels = incoming.LayerModels
 		existing.LLMConfigVersion = incoming.LLMConfigVersion
+		// The gateway preset replaces the configuration wholesale, and the
+		// first write after it is enabled or changed moves what every client
+		// is shown. Skipping the bump here left a client holding the old
+		// revision able to pass a precondition against a configuration it
+		// has never seen. The advance itself happens in the write.
 		return true, nil
 	}
 
 	_, providersSent := sentFields["llm_providers"]
 	_, layersSent := sentFields["layer_models"]
+
+	// The conditional write, checked before anything is merged.
+	//
+	// Honoured whenever a pin is SENT, whatever else the body carries. It is
+	// tempting to scope this to requests that name an LLM field, on the
+	// grounds that nothing else can disturb the configuration — but the
+	// update handler reads the project, merges the request onto it and writes
+	// the whole document back, so an unrelated edit made from a stale read
+	// writes its stale copy of the LLM fields too. A pin on such a request is
+	// therefore a meaningful assertion, and refusing it is what makes the
+	// guard cover the write rather than only the fields.
+	//
+	// A client that sends no pin keeps the unconditional behaviour it has
+	// always had. Judged above, before the managed-mode return.
+
 	if !providersSent && !layersSent {
 		// Nothing per-layer in this request — but a client may still have
 		// sent the LEGACY llm block, and on a configured project that block
@@ -698,6 +1073,9 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 			}
 			dualWriteLegacyLLM(existing)
 		}
+		// Outside the configured-only branch above: on a project with no
+		// stored rows that branch does not run at all, and yet the legacy
+		// write has just moved the values the settings page is shown. The
 		return true, nil
 	}
 
@@ -709,12 +1087,32 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 			writeError(w, http.StatusBadRequest, msg)
 			return false, nil
 		}
+		// Only for a write that does NOT carry the rows. A request sending
+		// both halves has said what the rows are, and validateLLMLayerConfig
+		// below judges them — the settings page repoints and re-chooses in
+		// one request, which is the shape this refusal asks for.
+		if !layersSent {
+			// What a CLEARED list leaves behind: the resolver's synthesis
+			// from the legacy block, which is also what
+			// applyLLMLayerUpdate materialises below. existing.LLMProviders
+			// still holds the stored list at this point, so asking it
+			// would answer about the configuration being replaced.
+			synthesised := existing.LLMLayerConfig()
+			synthesised.Providers = nil
+			if msg := llmProviderRepointConflict(
+				before.entries, existing.LayerModels, incoming, synthesised.EffectiveProviders(),
+			); msg != "" {
+				writeError(w, http.StatusBadRequest, msg)
+				return false, nil
+			}
+		}
 		existing.LLMProviders = incomingCopy
 	}
 	if layersSent {
 		existing.LayerModels = incoming.LayerModels
 	}
 	normalizeLLMLayerConfig(existing)
+	keepInheritedDefaultToggles(existing, before.inheritedDefaultToggleKeys)
 
 	if msg := validateLLMLayerConfig(existing); msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
@@ -835,6 +1233,406 @@ func mirrorLegacyLLMOntoDefaultLayer(p *models.Project) {
 	}
 }
 
+// llmPreMergeState is what the update handler captures about a project BEFORE
+// it merges a request onto it: the fingerprint the revision bump compares
+// against, and the provider entries the repoint guard judges from.
+//
+// Both read through project.llm for a project with no entries of its own, and
+// the merge rewrites that field — so both have to be taken first or they
+// compare the request against itself.
+type llmPreMergeState struct {
+	fingerprint string
+	entries     []llmlayer.ProviderEntry
+	// pin is the revision the request asserted, parsed ONCE: nil when it
+	// asserted none. Carried here so the comparison the handler makes and
+	// the expectation the write enforces cannot disagree about what was
+	// sent.
+	pin *int
+	// revision is what this request actually READ, which is what an
+	// unpinned configuration write is held to.
+	revision int
+	// inheritedDefaultToggleKeys are the default row's toggles that were
+	// INHERITED rather than set, before this request.
+	//
+	// Kept so a write that merely echoes what GET stated cannot silently
+	// turn inheritance into a pin. See keepInheritedDefaultToggles.
+	inheritedDefaultToggleKeys []string
+}
+
+func captureLLMPreMergeState(p *models.Project, pin *int) llmPreMergeState {
+	return llmPreMergeState{
+		fingerprint:                llmConfigFingerprint(p),
+		entries:                    p.EffectiveLLMProviders(),
+		pin:                        pin,
+		revision:                   p.LLMConfigRevision,
+		inheritedDefaultToggleKeys: inheritedDefaultToggleKeys(p),
+	}
+}
+
+// inheritedDefaultToggleKeys reports which of the default row's two toggles
+// were INHERITED rather than set, before this request touched anything.
+func inheritedDefaultToggleKeys(p *models.Project) []string {
+	row := p.LayerModels[llmlayer.DefaultLayer]
+	var out []string
+	for _, key := range []string{gollm.PromptCacheKey, gollm.ReasoningEnabledKey} {
+		if _, set := row.Config[key]; !set {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// keepInheritedDefaultToggles drops a default-row toggle this write would
+// turn from inherited into explicit without changing its value.
+//
+// GET /llm/config states both toggles on that row whatever the stored map
+// says, so the form shows what runs. A client that round-trips the response
+// back — which is what a careful one does, and what the dashboard does — then
+// sends them as explicit row values, and storing them PINS what was
+// inheritance. Nothing visible changes, so nothing tells anyone: the next
+// change to the project-level toggle moves what every other layer resolves
+// and leaves this row behind.
+//
+// Only where the row did not already set the key, and only where dropping it
+// leaves the row resolving to the SAME value against the configuration this
+// write produces. A different value is a real choice and is kept.
+//
+// Resolved rather than compared against what it used to inherit: inheritance
+// does not come from one place. A project-level toggle and an entry's own
+// config both feed it, and which wins depends on whether rows exist — so on
+// the first save of a project with stored connections and no rows, the value
+// a row was inheriting and the value it would inherit afterwards differ, and
+// dropping the key on the strength of the old one discarded a real setting.
+// Asking the merged configuration is the only question that stays correct
+// while the configuration itself is changing.
+func keepInheritedDefaultToggles(p *models.Project, inheritedKeys []string) {
+	if len(inheritedKeys) == 0 || len(p.LayerModels) == 0 {
+		return
+	}
+	row, ok := p.LayerModels[llmlayer.DefaultLayer]
+	if !ok || len(row.Config) == 0 {
+		return
+	}
+	for _, key := range inheritedKeys {
+		value, set := row.Config[key]
+		if !set {
+			continue
+		}
+		// Would the row resolve to this anyway with the key gone?
+		delete(row.Config, key)
+		p.LayerModels[llmlayer.DefaultLayer] = row
+		spec, err := p.LayerSpecUnchecked(llmlayer.DefaultLayer)
+		resolves := ""
+		if err == nil {
+			switch key {
+			case gollm.PromptCacheKey:
+				resolves = boolConfigValue(spec.PromptCache)
+			case gollm.ReasoningEnabledKey:
+				resolves = boolConfigValue(spec.Reasoning)
+			}
+		}
+		if err != nil || resolves != value {
+			// It would not: the value is load-bearing, so put it back.
+			row.Config[key] = value
+			p.LayerModels[llmlayer.DefaultLayer] = row
+		}
+	}
+	if len(row.Config) == 0 {
+		row.Config = nil
+		p.LayerModels[llmlayer.DefaultLayer] = row
+	}
+}
+
+// llmWriteExpectation is the revision the WRITE must still find stored.
+//
+// The client's assertion when it made one — it may be older than this
+// request's own read, and it is the one the client wants checked. Otherwise
+// the revision this request read, but only for a write that touches the
+// configuration: that is what stops an unpinned write landing on a
+// configuration it never saw and reverting it under a revision someone else
+// is holding.
+//
+// Nothing for a write that does not persist an LLM field, since it cannot
+// disturb one.
+//
+// Managed mode is NOT exempt. The gateway preset is authoritative, but the
+// write still persists the configuration — including the two project toggles,
+// which a rename reads and writes back — so an unpinned managed write could
+// restore a stale one after a concurrent change had advanced the revision,
+// and the same revision would then identify two configurations. Being held to
+// what it read costs nothing when nothing else is writing.
+func llmWriteExpectation(before llmPreMergeState, persistsLLMConfig bool) *int {
+	if before.pin != nil {
+		return before.pin
+	}
+	if !persistsLLMConfig {
+		return nil
+	}
+	read := before.revision
+	return &read
+}
+
+// llmConfigAdvances reports whether the write should advance the revision.
+//
+// On a real change, and only on a real change — deliberately, because the two
+// alternatives are mutually exclusive and this is the one that serves users.
+//
+// Advancing on every write that NAMES an LLM field, pinned or not, would also
+// be defensible: such a request was composed from a read this handler cannot
+// reconcile atomically, so if the configuration moved in between, the write
+// lands with the older one and publishes it under a revision an editor
+// already holds. But the cost falls on the wrong person. A client that sends
+// no pin has opted out of concurrency control; making its no-op write bump
+// the revision hands a 409 to every OTHER editor for a change nobody made,
+// and "reload and re-apply" is then a lie. A round trip of GET /llm/config
+// into a PUT — which is exactly what a careful API client does — is such a
+// no-op.
+//
+// So an unpinned client gets what it asked for and no more, and a pinned one
+// is told the truth. That is the trade.
+func llmConfigAdvances(p *models.Project, before llmPreMergeState) bool {
+	return llmConfigFingerprint(p) != before.fingerprint
+}
+
+// llmConfigFieldNames are the request fields that write some part of the LLM
+// configuration. A request that names none must not write one.
+var llmConfigFieldNames = []string{
+	"llm_providers", "layer_models", "llm", "blurb_llm",
+	"prompt_cache_enabled", "reasoning_enabled",
+}
+
+// llmFieldSent reports whether a request named any part of the LLM
+// configuration.
+func llmFieldSent(sentFields map[string]json.RawMessage) bool {
+	for _, k := range llmConfigFieldNames {
+		if _, ok := sentFields[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// guardedFieldNames are the request fields some guard asks about by name.
+// Every one of them is matched by the SAME comparison, in both directions:
+// here, where a spelling is mapped onto the name the guards index by, and in
+// ambiguousLLMConfigRevisionPin, which counts them.
+//
+// Two comparisons meant a spelling could be counted by one and missed by the
+// other. strings.EqualFold folds ſ onto s and K onto k, which ToLower leaves
+// alone — so `if_llm_config_reviſion` was recognised as a pin by the duplicate
+// check and then read as absent by the parser, and a conditional write the
+// client asked for was quietly downgraded to the revision the server had
+// just read.
+var guardedFieldNames = append(append([]string{}, llmConfigFieldNames...),
+	"if_llm_config_revision", "warehouses")
+
+// canonicalSentField maps one raw key onto the name the guards index by.
+//
+// EqualFold decides it, and it is the ONLY thing that may produce a guarded
+// name. Lower-casing cannot: ToLower folds the dotted İ onto i where
+// EqualFold does not, so `İf_llm_config_revision` would land on the name the
+// parser reads while the duplicate-pin check — which counts with EqualFold —
+// never saw it. A body carrying that and a properly spelled pin would then
+// have one pin by the count and two candidate values, and which won was map
+// iteration order. Go's own decoder does not match that spelling either, so
+// such a key keeps the spelling it was sent with and reaches no guard.
+func canonicalSentField(k string) string {
+	for _, name := range guardedFieldNames {
+		if strings.EqualFold(k, name) {
+			return name
+		}
+	}
+	lower := strings.ToLower(k)
+	for _, name := range guardedFieldNames {
+		if lower == name {
+			return k
+		}
+	}
+	return lower
+}
+
+// canonicaliseSentFields maps the keys of the "what did the client send" map
+// onto the names the guards index by, so every guard agrees with the decoder
+// that bound the body — and with every other guard.
+func canonicaliseSentFields(sent map[string]json.RawMessage) map[string]json.RawMessage {
+	out := make(map[string]json.RawMessage, len(sent))
+	for k, v := range sent {
+		canonical := canonicalSentField(k)
+		// An exact-case key wins, as it does in the decoder.
+		if _, taken := out[canonical]; taken && canonical != k {
+			continue
+		}
+		out[canonical] = v
+	}
+	return out
+}
+
+// ambiguousLLMConfigRevisionPin reports a body that names the precondition
+// more than once, in any spelling.
+//
+// Only one can be honoured. Two different cases leave the winner to map
+// iteration order, and two IDENTICAL keys are collapsed by the decoder with
+// the last one silently winning — so the same body could save or conflict
+// depending on nothing the client can see. A request asking for a
+// conditional write deserves a refusal it can read.
+//
+// Counted from the raw TOKENS rather than from a decoded map, because
+// decoding is what loses the duplicate.
+func ambiguousLLMConfigRevisionPin(body []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return "" // not an object; the body decode reports it
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return ""
+	}
+	seen := 0
+	depth := 0
+	for dec.More() || depth > 0 {
+		t, terr := dec.Token()
+		if terr != nil {
+			return ""
+		}
+		if delim, ok := t.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth < 0 {
+					return ""
+				}
+			}
+			continue
+		}
+		// A string at the top level, in key position, is a field name.
+		if depth > 0 {
+			continue
+		}
+		key, ok := t.(string)
+		if !ok {
+			continue
+		}
+		// The same comparison canonicaliseSentFields folds with, so a
+		// spelling counted here is a spelling the parser will find.
+		if strings.EqualFold(key, "if_llm_config_revision") {
+			seen++
+		}
+		// Skip its value, whatever shape it is.
+		if !dec.More() {
+			break
+		}
+		var discard json.RawMessage
+		if derr := dec.Decode(&discard); derr != nil {
+			return ""
+		}
+	}
+	if seen > 1 {
+		return "if_llm_config_revision: sent more than once — use exactly that spelling, once"
+	}
+	return ""
+}
+
+// llmConfigFingerprint identifies the configuration a client would be SHOWN
+// for this project.
+//
+// Taken from the one rendering the GET endpoint uses, not from a second one
+// built to mirror it. The revision must move when what a client sees changes,
+// and what it sees is derived — halves seeded from the legacy fields, the
+// default row's toggles resolved from a merge, rows withheld when their
+// connection has moved. A mirror of that drifted from it in both directions
+// repeatedly: a legacy write moving the shown value while the revision stood
+// still, and an unchanged echo of the response bumping it for nothing. This
+// cannot drift, because there is only one renderer.
+//
+// The revision itself is zeroed before encoding: it is the answer, not part
+// of the question.
+//
+// json.Marshal is deterministic for this shape — Go sorts map keys, and the
+// slices keep their order — so equal configurations encode equal.
+func llmConfigFingerprint(p *models.Project) string {
+	shown := projectLLMConfigFor(p)
+	shown.Revision = 0
+	encoded, err := json.Marshal(shown)
+	if err != nil {
+		// Unreachable for this shape; a distinct value keeps a marshal
+		// failure from reading as "nothing changed" and skipping a bump.
+		return "unencodable"
+	}
+	// Plus the one thing the rendering deliberately hides: WHICH of the
+	// default row's toggles are set rather than inherited.
+	//
+	// The renderer states both whatever the stored map says, because the form
+	// has to show what runs — so removing an explicit value that happens to
+	// equal the inherited one changes the stored configuration and renders
+	// identically. That is a real change: the row stops following the
+	// project-level toggle. Without it here, a concurrent save that read the
+	// explicit value passed the same revision check and put it back.
+	return string(encoded) + "\x00inherits:" + strings.Join(inheritedDefaultToggleKeys(p), ",")
+}
+
+// llmConfigRevisionConflict reports a save made against a configuration that
+// has since moved.
+//
+// The pin comes from the REQUEST, not from the document this handler just
+// read. The hazard is a stale editor — a page loaded before someone else
+// configured the project, whose save would replace their stored rows with the
+// ones it was holding — and only the client knows which configuration its
+// form was built from. (domain_packs pins from the document the server read,
+// which closes a different window: that handler's own read-modify-write.)
+//
+// Absent from the body, there is no assertion to check and the write proceeds
+// as it always has, so no existing client is affected.
+//
+// Returns the status to refuse with and a user-facing message, or (0, "") to
+// proceed. A malformed pin is the CLIENT's mistake and gets a 400: answering
+// 409 would tell the user to reload a page whose next save would be refused
+// the same way.
+func llmConfigRevisionConflict(existing *models.Project, pin *int) (int, string) {
+	if pin == nil {
+		return 0, ""
+	}
+	if *pin == existing.LLMConfigRevision {
+		return 0, ""
+	}
+	return http.StatusConflict, llmConfigRevisionConflictMessage
+}
+
+// llmConfigRevisionConflictMessage is shared by the comparison above and by
+// the conditional write, which can refuse the same request a moment later.
+const llmConfigRevisionConflictMessage = "this project's LLM configuration was changed by someone else while you were editing it — reload and re-apply your change"
+
+// parseLLMConfigRevisionPin reads the revision a request asserted.
+//
+// Parsed once, here, so the comparison the handler makes and the expectation
+// the write enforces cannot disagree about what was sent — two readings of
+// the same field was how a malformed value ended up refused by one and
+// ignored by the other.
+//
+// An explicit null is a client error, not an omission. A client that
+// serialises a missing revision as null is asking for a conditional write and
+// would otherwise get an unconditional one, silently losing the protection it
+// asked for.
+func parseLLMConfigRevisionPin(sentFields map[string]json.RawMessage) (*int, string) {
+	raw, sent := sentFields["if_llm_config_revision"]
+	if !sent {
+		return nil, ""
+	}
+	// Checked before Unmarshal, which treats a JSON null as a no-op and
+	// leaves the int at zero — so a null read as "revision 0", which is the
+	// revision of every project that has never been configured. That is an
+	// assertion the client never made, and on such a project it would pass.
+	if !isNonNullJSON(raw) {
+		return nil, "if_llm_config_revision: must be a number — send the revision this page loaded, or omit the field"
+	}
+	var pin int
+	if err := json.Unmarshal(raw, &pin); err != nil {
+		return nil, "if_llm_config_revision: must be a number — send the revision this page loaded"
+	}
+	return &pin, ""
+}
+
 // stampLLMConfigVersion records that this project has been configured for the
 // current layer vocabulary. Saving the configuration is what clears the gate.
 func stampLLMConfigVersion(p *models.Project) {
@@ -908,6 +1706,11 @@ func (h *ProjectsHandler) neutraliseProviderSecrets(ctx context.Context, project
 //
 // Writes the error response and returns false on refusal.
 func applyLLMLayerCreate(w http.ResponseWriter, r *http.Request, p *models.Project) bool {
+	// Server-owned, so a body cannot assert one. POST decodes the whole
+	// project, and a client cloning one from its GET response would otherwise
+	// carry the source project's revision into the new project — and the bump
+	// below would increment that rather than start from nothing.
+	p.LLMConfigRevision = 0
 	normalizeLLMLayerConfig(p)
 	if msg := validateLLMLayerConfig(p); msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
@@ -940,6 +1743,17 @@ func applyLLMLayerCreate(w http.ResponseWriter, r *http.Request, p *models.Proje
 	}
 	stampLLMConfigVersion(p)
 	dualWriteLegacyLLM(p)
+	// A created project's configuration is its first revision, so an editor
+	// that loads it straight away has a pin to send back. Compared against an
+	// EMPTY project, so a project created with no LLM configuration at all —
+	// or one whose derived seed was just rejected above — is left at 0 with
+	// nothing to pin.
+	//
+	// Create writes the document outright rather than merging onto a stored
+	// one, so there is no atomic increment to defer to here.
+	if llmConfigFingerprint(p) != llmConfigFingerprint(&models.Project{}) {
+		p.LLMConfigRevision = 1
+	}
 	return true
 }
 

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/decisionbox-io/decisionbox/services/api/database"
 	"github.com/decisionbox-io/decisionbox/services/api/internal/runner"
 	"github.com/decisionbox-io/decisionbox/services/api/models"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 // Compile-time checks: mocks satisfy interfaces.
@@ -130,6 +132,92 @@ func (m *mockProjectRepo) List(_ context.Context, limit, offset int) ([]*models.
 	return result, nil
 }
 
+// UpdateProjectWrite mirrors the real repository's behaviours: the
+// compare-and-set, the atomic increment, and the baseline diff that scopes a
+// write to what its request changed. Modelling any of them as a plain write
+// would let the handler tests pass while the guards they are about did
+// nothing.
+//
+// The diff is modelled field-by-field through the same marshal the real one
+// uses, so a field the request did not change keeps the STORED value rather
+// than this request's copy of it.
+func (m *mockProjectRepo) UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts database.ProjectWriteOptions) error {
+	m.mu.Lock()
+	stored, ok := m.projects[id]
+	current := 0
+	var snapshot models.Project
+	if ok {
+		current = stored.LLMConfigRevision
+		snapshot = *stored
+	}
+	m.mu.Unlock()
+
+	if ok && opts.ExpectLLMConfigRevision != nil && current != *opts.ExpectLLMConfigRevision {
+		return database.ErrLLMConfigRevisionConflict
+	}
+	if ok && opts.Baseline != nil {
+		merged, err := mergeUnchangedFromStored(p, opts.Baseline, &snapshot)
+		if err != nil {
+			return err
+		}
+		*p = *merged
+	}
+	if opts.AdvanceLLMConfigRevision {
+		p.LLMConfigRevision = current + 1
+	}
+	return m.Update(ctx, id, p)
+}
+
+// mergeUnchangedFromStored rebuilds the project the write would produce: this
+// request's value for every field it changed against its baseline, and the
+// STORED value for every field it did not.
+func mergeUnchangedFromStored(want, baseline, stored *models.Project) (*models.Project, error) {
+	raw := func(v *models.Project) (map[string]interface{}, error) {
+		b, err := bson.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var out map[string]interface{}
+		return out, bson.Unmarshal(b, &out)
+	}
+	wantDoc, err := raw(want)
+	if err != nil {
+		return nil, err
+	}
+	baseDoc, err := raw(baseline)
+	if err != nil {
+		return nil, err
+	}
+	outDoc, err := raw(stored)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range wantDoc {
+		before, had := baseDoc[k]
+		if had && reflect.DeepEqual(before, v) {
+			continue // untouched: the stored value stands
+		}
+		outDoc[k] = v
+	}
+	// Whatever the baseline had and this request cleared is removed, which is
+	// what $unset does in the real write.
+	for k := range baseDoc {
+		if _, still := wantDoc[k]; !still {
+			delete(outDoc, k)
+		}
+	}
+	encoded, err := bson.Marshal(outDoc)
+	if err != nil {
+		return nil, err
+	}
+	var merged models.Project
+	if err := bson.Unmarshal(encoded, &merged); err != nil {
+		return nil, err
+	}
+	merged.ID = want.ID
+	return &merged, nil
+}
+
 func (m *mockProjectRepo) Update(_ context.Context, id string, p *models.Project) error {
 	if m.updateErr != nil {
 		return m.updateErr
@@ -141,7 +229,15 @@ func (m *mockProjectRepo) Update(_ context.Context, id string, p *models.Project
 	}
 	p.UpdatedAt = time.Now()
 	stored := *p
+	// The revision is RAISED, never set — the real repository applies it with
+	// $max. Storing whatever it is handed would let a stale writer rewind it
+	// here while production kept it monotonic, which is the opposite of what
+	// a mock is for.
+	if prev := m.projects[id]; prev != nil && prev.LLMConfigRevision > stored.LLMConfigRevision {
+		stored.LLMConfigRevision = prev.LLMConfigRevision
+	}
 	m.projects[id] = &stored
+	p.LLMConfigRevision = stored.LLMConfigRevision
 	return nil
 }
 

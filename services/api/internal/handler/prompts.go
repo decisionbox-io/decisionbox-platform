@@ -81,9 +81,23 @@ func GetPrompts(projectRepo database.ProjectRepo, domainPackRepo database.Domain
 			// Seed prompts if not yet present (migration for old projects)
 			pack, err := domainPackRepo.GetBySlug(r.Context(), p.Domain)
 			if err == nil && pack != nil {
-				SeedProjectPrompts(p, pack)
-				if err := projectRepo.Update(r.Context(), id, p); err != nil {
-					apilog.WithError(err).Warn("failed to seed project prompts")
+				// The project as read, so the write carries only the
+				// prompts this path actually seeds. Without it this write
+				// replays its copy of every other field — taken on a GET,
+				// so arbitrarily old — over whatever landed in between.
+				// Best-effort, as this whole seeding path is: the
+				// response is the prompts the caller asked for, and they
+				// are already in `p`.
+				baseline, berr := database.CaptureProjectBaseline(p)
+				if berr != nil {
+					apilog.WithError(berr).Warn("failed to snapshot project before seeding prompts")
+				} else {
+					SeedProjectPrompts(p, pack)
+					if err := projectRepo.UpdateProjectWrite(r.Context(), id, p, database.ProjectWriteOptions{
+						Baseline: baseline,
+					}); err != nil {
+						apilog.WithError(err).Warn("failed to seed project prompts")
+					}
 				}
 			}
 		}
@@ -110,9 +124,17 @@ func UpdatePrompts(projectRepo database.ProjectRepo) http.HandlerFunc {
 			return
 		}
 
-		// Update via project repo
+		// Update via project repo, carrying only the prompts — see the
+		// seeding path above.
+		baseline, berr := database.CaptureProjectBaseline(p)
+		if berr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update prompts: "+berr.Error())
+			return
+		}
 		p.Prompts = &prompts
-		if err := projectRepo.Update(r.Context(), id, p); err != nil {
+		if err := projectRepo.UpdateProjectWrite(r.Context(), id, p, database.ProjectWriteOptions{
+			Baseline: baseline,
+		}); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to update prompts: "+err.Error())
 			return
 		}
