@@ -207,11 +207,12 @@ func run() error {
 	// gets its calls rejected here and returns `unverifiable` where
 	// production returned a verdict, and a replay that substituted the
 	// no-information fallback would ask for more than production ever did.
-	verifierModelCap, verifierLiveReasoning := replayModelCaps(ctx, verifierProv, verifierSpec)
+	verifierModelCap, verifierLiveReasoning, verifierCapSource := replayModelCaps(ctx, verifierProv, verifierSpec)
 	refuterModelCap := 0
 	refuterLiveReasoning := false
+	refuterCapSource := capSourceNone
 	if cfg.RefuterEnabled {
-		refuterModelCap, refuterLiveReasoning = replayModelCaps(ctx, refuterProv, refuterSpec)
+		refuterModelCap, refuterLiveReasoning, refuterCapSource = replayModelCaps(ctx, refuterProv, refuterSpec)
 	}
 	cfg.ApplyModelOutputCaps(verifierModelCap, refuterModelCap)
 	// Live detection only ever widens, exactly as buildLayerSet applies it:
@@ -309,13 +310,12 @@ func run() error {
 		// report has to state what the client was set to, not what one
 		// probe happened to answer.
 		//
-		// The budget-resolved flags are asymmetric for a reason: the
-		// verifier's model cap is looked up unconditionally above (the
-		// catalogue answers without a client), while the refuter's lookup is
-		// skipped entirely when the refuter is switched off — so its ceiling
-		// is then the documented fallback and not this model's cap.
-		VerifierLayer:  replayLayerReport(verifierSpec, cfg.Verifier, verifierClient != nil, verifierReasoning, true),
-		RefuterLayer:   replayLayerReport(refuterSpec, cfg.Refuter, refuterClient != nil, refuterReasoning, cfg.RefuterEnabled),
+		// output_cap_source says where each half's model cap came from, which
+		// the ceiling alone cannot: a refuter switched off is never looked up
+		// at all, and an uncatalogued model is answered with a generic figure
+		// that is a guess rather than its cap.
+		VerifierLayer:  replayLayerReport(verifierSpec, cfg.Verifier, verifierClient != nil, verifierReasoning, verifierCapSource),
+		RefuterLayer:   replayLayerReport(refuterSpec, cfg.Refuter, refuterClient != nil, refuterReasoning, refuterCapSource),
 		Warehouse:      project.Warehouse.Provider + ":" + project.Warehouse.Datasets[0],
 		RefuterEnabled: cfg.RefuterEnabled,
 		RunCaps:        runCaps,
@@ -402,7 +402,7 @@ func run() error {
 // It answers the model's cap, not the final budget: the operator override and
 // the clamp against it are Config.ApplyModelOutputCaps's job, the same way
 // production applies them.
-func replayModelCaps(ctx context.Context, p *countingProvider, spec llmlayer.LayerSpec) (outputCap int, reasoning bool) {
+func replayModelCaps(ctx context.Context, p *countingProvider, spec llmlayer.LayerSpec) (outputCap int, reasoning bool, source string) {
 	// Start from the CATALOG cap, then clamp by the layer's override — the
 	// order resolveModelBudget uses. LayerSpec.OutputCeiling returns the
 	// override in preference to the catalog, which is right for a caller
@@ -411,12 +411,49 @@ func replayModelCaps(ctx context.Context, p *countingProvider, spec llmlayer.Lay
 	// where production asks for 4,096, and collect a rejection for a run that
 	// succeeded.
 	base := gollm.GetMaxOutputTokens(spec.Provider, spec.Model)
+	source = capSourceCatalog
+	if base <= 0 {
+		source = capSourceNone
+	} else if !catalogedModel(spec.Provider, spec.Model) {
+		// The registry answers with a generic figure for a model it does not
+		// know, which is a guess and not this model's cap. Saying so is the
+		// difference between "the ceiling is what this model allows" and "the
+		// ceiling is what we assume when we cannot tell" — and a replay of an
+		// uncatalogued gateway alias is exactly the case where an operator
+		// most needs to know which they are reading.
+		source = capSourceGenericDefault
+	}
 	live, liveReasoning := liveModelCaps(ctx, p, spec.Model)
 	if live > 0 {
 		base = live
+		source = capSourceLive
 	}
-	return gollm.ClampMaxTokens(base, gollm.MaxOutputOverride(gollm.ProviderConfig(spec.Config))), liveReasoning
+	return gollm.ClampMaxTokens(base, gollm.MaxOutputOverride(gollm.ProviderConfig(spec.Config))), liveReasoning, source
 }
+
+// catalogedModel reports whether the registry has an entry for this exact
+// (provider, model) with an output cap of its own, as opposed to answering
+// from a provider-level or package-level default.
+//
+// GetMaxOutputTokens never fails: an unknown model gets a generic figure. That
+// is right for budgeting and wrong for reporting, which is the only reason
+// this exists.
+func catalogedModel(provider, model string) bool {
+	meta, ok := gollm.GetProviderMeta(provider)
+	if !ok {
+		return false
+	}
+	e, found := meta.FindModel(model)
+	return found && e.MaxOutputTokens > 0
+}
+
+// Where a layer's model output cap came from.
+const (
+	capSourceLive           = "live_metadata"
+	capSourceCatalog        = "catalog"
+	capSourceGenericDefault = "generic_default"
+	capSourceNone           = "not_resolved"
+)
 
 // liveModelCaps asks the endpoint what it will actually accept and whether it
 // reasons, or zero values when it cannot say. Best-effort and bounded: a replay must not hang on a
@@ -832,48 +869,65 @@ type LayerReport struct {
 	// disabled by configuration. Its budget is still reported, because the
 	// resolution ran and a reader comparing two invocations needs it.
 	Ran bool `json:"ran"`
-	// Reasoning is whether the half asked its model for reasoning effort —
-	// the layer's own setting, widened by live detection exactly as
-	// production widens it.
-	Reasoning bool `json:"reasoning"`
+	// ClientReasoningOptIn is whether this half's CLIENT asked for a
+	// reasoning effort — the layer's setting, widened by live detection
+	// exactly as production widens it.
+	//
+	// It is deliberately not called `reasoning`, because false does NOT mean
+	// the request did no reasoning. On the Anthropic wire an empty effort is
+	// resolved to the deployment default by anthropicwire.OutputConfig, so a
+	// reasoning model with this toggle off still thinks, and still bills that
+	// thinking inside output_tokens. A field named `reasoning: false` beside a
+	// verdict truncated by reasoning tokens would send a reader looking in
+	// precisely the wrong place.
+	ClientReasoningOptIn bool `json:"client_reasoning_opt_in"`
 	// TokenCap is the half's whole envelope; MaxOutputTokens the per-round
 	// output ceiling resolved from the model and bounded by that envelope;
 	// MinOutputTokens what each round reserves out of it for the forced
 	// final verdict, and therefore the floor that verdict can land on.
-	TokenCap        int    `json:"token_cap"`
-	MaxOutputTokens int    `json:"max_output_tokens"`
-	MinOutputTokens int    `json:"min_output_tokens"`
-	MaxRounds       int    `json:"max_rounds"`
-	OutputBoundBy   string `json:"output_bound_by"`
-	// BudgetResolved is false when this half's model cap was never looked
-	// up — a refuter switched off by configuration is never probed, so its
-	// ceiling falls back to the documented literal. Without this flag the
-	// report presents that fallback as a model-resolved budget, and turning
-	// the refuter off appears to change the model's output cap.
-	BudgetResolved bool `json:"budget_resolved"`
+	TokenCap        int `json:"token_cap"`
+	MaxOutputTokens int `json:"max_output_tokens"`
+	MinOutputTokens int `json:"min_output_tokens"`
+	MaxRounds       int `json:"max_rounds"`
+	// ConfiguredOutputBoundBy says which of the three constraints set the
+	// ceiling AT STARTUP: the operator's value, the envelope's share, or the
+	// model.
+	//
+	// It is not what cut off any particular verdict, and the name says so.
+	// The forced final floors on the reserve once the envelope is spent, and
+	// the adaptive context-overflow retry can lower the budget mid-call — so
+	// a refuter configured for 4,500 reports `operator` while the call that
+	// actually failed was handed 3,000, and raising the operator's value
+	// would move nothing. Each verdict's own `overall_reason` carries the
+	// limit that was in force for it.
+	ConfiguredOutputBoundBy string `json:"configured_output_bound_by"`
+	// OutputCapSource says where this half's model output cap came from:
+	// live metadata, a catalog entry, a generic default for a model the
+	// registry does not know, or no lookup at all (a refuter switched off is
+	// never probed). Without it, a guess and a fact read the same.
+	OutputCapSource string `json:"output_cap_source"`
 }
 
 // replayLayerReport renders one half's resolved layer and budget.
 //
-// reasoning is the EFFECTIVE setting the client was given, not one probe's
-// answer, and budgetResolved says whether this half's model cap was looked up
-// at all. Both are passed in rather than derived here, because both depend on
-// decisions made outside one layer: client sharing, and whether the half was
-// going to run.
-func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, reasoning, budgetResolved bool) LayerReport {
+// optIn is the EFFECTIVE reasoning setting the client was given, not one
+// probe's answer, and capSource says where the model cap came from. Both are
+// passed in rather than derived here, because both depend on decisions made
+// outside one layer: client sharing, and whether the half was looked up.
+func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, optIn bool, capSource string) LayerReport {
 	return LayerReport{
-		ProviderID:      spec.ProviderID,
-		Provider:        spec.Provider,
-		Model:           spec.Model,
-		EndpointID:      strings.TrimSpace(spec.Config[llmlayer.EndpointIDConfigKey]),
-		Ran:             ran,
-		Reasoning:       reasoning,
-		TokenCap:        mode.TokenCap,
-		MaxOutputTokens: mode.MaxOutputTokens,
-		MinOutputTokens: mode.MinOutputTokens,
-		MaxRounds:       mode.MaxRounds,
-		OutputBoundBy:   mode.OutputBound.String(),
-		BudgetResolved:  budgetResolved,
+		ProviderID:              spec.ProviderID,
+		Provider:                spec.Provider,
+		Model:                   spec.Model,
+		EndpointID:              strings.TrimSpace(spec.Config[llmlayer.EndpointIDConfigKey]),
+		Ran:                     ran,
+		ClientReasoningOptIn:    optIn,
+		TokenCap:                mode.TokenCap,
+		MaxOutputTokens:         mode.MaxOutputTokens,
+		MinOutputTokens:         mode.MinOutputTokens,
+		MaxRounds:               mode.MaxRounds,
+		ConfiguredOutputBoundBy: mode.OutputBound.String(),
+		OutputCapSource:         capSource,
 	}
 }
 

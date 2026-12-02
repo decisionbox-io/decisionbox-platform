@@ -2,6 +2,7 @@ package validation
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -10,23 +11,16 @@ import (
 // verifier-vs-refuter combinations × 2 refuterDisabled values = 128 cells,
 // plus the nil edge cases.
 //
-// StatusSkippedDuplicate belongs here even though the consolidation phase
-// stamps it straight onto the document, bypassing Combine() entirely: the
-// agent's finaliser rewrites Overall only when it is empty or fails
-// IsKnown(), and IsKnown() accepts skipped_duplicate — so a model that emits
-// it as its top-level verdict has it preserved, and Combine() is handed it.
+// It is KnownStatuses() rather than a second hand-written list, which is the
+// whole point: the finaliser preserves any Overall that IsKnown() accepts, so
+// "reachable by Combine" and "accepted by IsKnown" are the same set, and a
+// list maintained separately drifts. StatusSkippedDuplicate is how that drift
+// was discovered — the consolidation phase stamps it straight onto the
+// document, bypassing Combine() entirely, but a model emitting it as its
+// top-level verdict has it preserved and handed to Combine() all the same.
 // Both sides fall through to the conservative branches, which is the right
 // answer and now a tested one.
-var allStatuses = []Status{
-	StatusConfirmed,
-	StatusSupported,
-	StatusRejected,
-	StatusPartial,
-	StatusUnverifiable,
-	StatusValidationDisabled,
-	StatusSkippedBudgetCap,
-	StatusSkippedDuplicate,
-}
+var allStatuses = KnownStatuses()
 
 // TestCombineMatrix exhausts every cell of the 8×8×2 = 128-cell truth
 // table. The expected outcome is derived from the rules in plan
@@ -183,18 +177,34 @@ func TestCombineNilRefuterDisabled(t *testing.T) {
 // matrix size the plan documents (128 cells), so a future Status added
 // without updating allStatuses won't silently shrink the test.
 //
-// It pins the count rather than deriving it, which is the point: a new Status
-// makes this fail, and whoever adds it then has to decide whether Combine()
-// can be handed it. The bar for "cannot" is high — a status is reachable as
-// long as the finaliser's IsKnown() gate accepts it, whatever the phase that
-// usually sets it does — so the default answer is to add it here and raise
-// the count. What this guard will not allow is leaving the question unasked.
+// The first assertion is the one that matters, and it is a SET comparison
+// against what IsKnown accepts, not a count: a ninth status added to the
+// canonical set grows the matrix automatically, and a ninth status added to
+// IsKnown by any other route fails here. Pinning the count alone is what let
+// skipped_duplicate slip through — the guard passed because the number it
+// pinned was still the number it had been told to expect.
+//
+// The size assertion is kept as a separate check on the figure the
+// architecture note documents, so the prose and the test cannot disagree
+// silently either.
 func TestCombineMatrixCount(t *testing.T) {
-	if got := len(allStatuses); got != 8 {
-		t.Fatalf("allStatuses has %d entries; expected 8 — every Status that can reach Combine() must be added to keep matrix coverage", got)
+	known := KnownStatuses()
+	if len(allStatuses) != len(known) {
+		t.Fatalf("the matrix walks %d statuses but IsKnown accepts %d; every status the finaliser can preserve reaches Combine()",
+			len(allStatuses), len(known))
+	}
+	for i := range known {
+		if !slices.Contains(allStatuses, known[i]) {
+			t.Fatalf("IsKnown accepts %q but the matrix does not walk it", known[i])
+		}
+	}
+	for i := range allStatuses {
+		if !allStatuses[i].IsKnown() {
+			t.Fatalf("the matrix walks %q, which IsKnown rejects", allStatuses[i])
+		}
 	}
 	if got := len(allStatuses) * len(allStatuses) * 2; got != 128 {
-		t.Fatalf("matrix size = %d cells; expected 128", got)
+		t.Fatalf("matrix size = %d cells; the architecture note documents 128 — update both together", got)
 	}
 }
 

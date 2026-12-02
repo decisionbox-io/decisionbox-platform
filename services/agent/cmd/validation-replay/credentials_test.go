@@ -242,7 +242,7 @@ func TestReplayOutputBudget_FollowsWhatTheEndpointReports(t *testing.T) {
 	budget := func(p *countingProvider, sp llmlayer.LayerSpec, configured int) int {
 		cfg := verifier.DefaultConfig()
 		cfg.Verifier.MaxOutputTokens = configured
-		cap, _ := replayModelCaps(context.Background(), p, sp)
+		cap, _, _ := replayModelCaps(context.Background(), p, sp)
 		cfg.ApplyModelOutputCaps(cap, 0)
 		return cfg.Verifier.MaxOutputTokens
 	}
@@ -303,14 +303,14 @@ func TestReplayModelCaps_CarriesLiveReasoning(t *testing.T) {
 
 	t.Run("a reporting endpoint's reasoning flag is carried", func(t *testing.T) {
 		p := &countingProvider{Provider: reportingProvider{out: 64000, reasoning: true}}
-		if _, reasoning := replayModelCaps(context.Background(), p, spec); !reasoning {
+		if _, reasoning, _ := replayModelCaps(context.Background(), p, spec); !reasoning {
 			t.Error("live reasoning was not carried through")
 		}
 	})
 
 	t.Run("an endpoint that cannot say reports nothing", func(t *testing.T) {
 		p := &countingProvider{Provider: stubProvider{}}
-		if _, reasoning := replayModelCaps(context.Background(), p, spec); reasoning {
+		if _, reasoning, _ := replayModelCaps(context.Background(), p, spec); reasoning {
 			t.Error("reasoning claimed for a provider that cannot answer")
 		}
 	})
@@ -334,7 +334,7 @@ func TestReplayModelCaps_ClampsTheOverrideToTheCatalogue(t *testing.T) {
 	}
 	// No live metadata (Bedrock does not report any), so the catalogue answers.
 	p := &countingProvider{Provider: stubProvider{}}
-	got, _ := replayModelCaps(context.Background(), p, spec)
+	got, _, _ := replayModelCaps(context.Background(), p, spec)
 	if got != catalogCap {
 		t.Errorf("cap = %d, want the catalogue's %d — production would not ask for the 8000 override", got, catalogCap)
 	}

@@ -34,13 +34,16 @@ func TestReplayLayerReportNamesTheHalfThatRan(t *testing.T) {
 		Provider:   "bedrock",
 		Model:      "us.anthropic.claude-opus-5-5",
 		Reasoning:  true,
-	}, cfg.Refuter, true, true, true)
+	}, cfg.Refuter, true, true, capSourceCatalog)
 
 	if got.ProviderID != "bedrock-reasoning" || got.Provider != "bedrock" || got.Model != "us.anthropic.claude-opus-5-5" {
 		t.Errorf("entry/provider/model = %q/%q/%q, want the refuter layer's own", got.ProviderID, got.Provider, got.Model)
 	}
-	if !got.Ran || !got.Reasoning || !got.BudgetResolved {
-		t.Errorf("ran=%v reasoning=%v budget_resolved=%v, want all true", got.Ran, got.Reasoning, got.BudgetResolved)
+	if !got.Ran || !got.ClientReasoningOptIn {
+		t.Errorf("ran=%v client_reasoning_opt_in=%v, want both true", got.Ran, got.ClientReasoningOptIn)
+	}
+	if got.OutputCapSource != capSourceCatalog {
+		t.Errorf("output_cap_source = %q, want %q", got.OutputCapSource, capSourceCatalog)
 	}
 	// The budget a reader needs to tell a truncation's cause: on a
 	// 128K-output model the envelope binds, and the forced final floors on
@@ -49,8 +52,8 @@ func TestReplayLayerReportNamesTheHalfThatRan(t *testing.T) {
 		t.Errorf("budget = cap:%d max:%d min:%d, want 20000/5000/3000",
 			got.TokenCap, got.MaxOutputTokens, got.MinOutputTokens)
 	}
-	if got.OutputBoundBy != "envelope" {
-		t.Errorf("output_bound_by = %q, want envelope — the model's cap is far above the share", got.OutputBoundBy)
+	if got.ConfiguredOutputBoundBy != "envelope" {
+		t.Errorf("configured_output_bound_by = %q, want envelope — the model's cap is far above the share", got.ConfiguredOutputBoundBy)
 	}
 	if got.EndpointID != "" {
 		t.Errorf("endpoint_id = %q, want empty for a model-named layer", got.EndpointID)
@@ -65,7 +68,7 @@ func TestReplayLayerReportIdentifiesAnEndpoint(t *testing.T) {
 		ProviderID: "vertex-b",
 		Provider:   "vertex-ai",
 		Config:     map[string]string{llmlayer.EndpointIDConfigKey: " 4815162342 ", "base_url": "https://private"},
-	}, cfg.Verifier, true, false, true)
+	}, cfg.Verifier, true, false, capSourceGenericDefault)
 	if got.EndpointID != "4815162342" {
 		t.Errorf("endpoint_id = %q, want the trimmed endpoint id", got.EndpointID)
 	}
@@ -83,16 +86,22 @@ func TestReplayLayerReportIdentifiesAnEndpoint(t *testing.T) {
 	}
 }
 
-// The reported reasoning setting is the one the client was given, which a
-// shared client makes a decision about both halves rather than one.
-func TestReplayLayerReportReportsTheEffectiveReasoning(t *testing.T) {
+// The reported opt-in is the one the client was given, which a shared client
+// makes a decision about both halves rather than one. The field is named for
+// the opt-in and not for "reasoning" because false does not mean the provider
+// did none: an empty effort on the Anthropic wire resolves to the deployment
+// default.
+func TestReplayLayerReportReportsTheEffectiveOptIn(t *testing.T) {
 	cfg := resolvedConfig(t, 0)
-	got := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Model: "an-alias"}, cfg.Verifier, true, true, true)
-	if !got.Reasoning {
+	got := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Model: "an-alias"}, cfg.Verifier, true, true, capSourceNone)
+	if !got.ClientReasoningOptIn {
 		t.Error("a layer whose client was set to reason must say so")
 	}
-	if got.OutputBoundBy != "operator" {
-		t.Errorf("output_bound_by = %q, want operator — an unresolvable model cap falls back", got.OutputBoundBy)
+	if got.ConfiguredOutputBoundBy != "operator" {
+		t.Errorf("configured_output_bound_by = %q, want operator — an unresolvable model cap falls back", got.ConfiguredOutputBoundBy)
+	}
+	if got.OutputCapSource != capSourceNone {
+		t.Errorf("output_cap_source = %q, want %q", got.OutputCapSource, capSourceNone)
 	}
 }
 
@@ -101,38 +110,56 @@ func TestReplayLayerReportReportsTheEffectiveReasoning(t *testing.T) {
 // budget that was never resolved from a model must not read as one that was.
 func TestReplayLayerReportMarksAHalfThatDidNotRun(t *testing.T) {
 	cfg := resolvedConfig(t, 128000)
-	got := replayLayerReport(llmlayer.LayerSpec{Provider: "bedrock", Model: "m"}, cfg.Refuter, false, false, false)
+	got := replayLayerReport(llmlayer.LayerSpec{Provider: "bedrock", Model: "m"}, cfg.Refuter, false, false, capSourceNone)
 	if got.Ran {
 		t.Error("ran must be false for a half that was never built")
 	}
-	if got.BudgetResolved {
-		t.Error("budget_resolved must be false when the model cap was never looked up")
+	if got.OutputCapSource != capSourceNone {
+		t.Errorf("output_cap_source = %q; a half that was never looked up must say so", got.OutputCapSource)
 	}
 	if got.MaxOutputTokens == 0 {
 		t.Error("the resolved budget is still reported for a half that did not run")
 	}
 }
 
+// catalogedModel is what separates a cap from a guess, so it must not call a
+// generic default a catalog answer.
+func TestCatalogedModel(t *testing.T) {
+	if !catalogedModel("bedrock", "us.anthropic.claude-opus-5-5") {
+		t.Error("a model with its own catalog entry must report as catalogued")
+	}
+	if catalogedModel("bedrock", "some-alias-nobody-catalogued") {
+		t.Error("an uncatalogued model must not borrow the provider's default as its own cap")
+	}
+	if catalogedModel("a-provider-that-is-not-registered", "m") {
+		t.Error("an unregistered provider cannot have catalogued anything")
+	}
+}
+
 // The report is read as JSON by whoever asked for --out, so the keys are part
 // of its contract — and the values have to belong to the layer they are filed
-// under. A key-presence check would pass a report that filed the verifier's
-// metadata under both layers, which is the exact failure the single `llm`
-// field used to have.
-func TestMVPReportRoundTripsEachLayerSeparately(t *testing.T) {
+// under.
+//
+// Asserted against the LITERAL keys, decoded into a map, deliberately.
+// Round-tripping through MVPReport cannot catch a layer mix-up: swapping the
+// two struct tags makes marshal and unmarshal apply the same swap and undo
+// the error, so the test would pass while every reader of the file saw the
+// refuter's model under `verifier_layer`. This is the external behaviour.
+func TestMVPReportFilesEachLayerUnderItsOwnKey(t *testing.T) {
 	in := MVPReport{
 		ProjectID:   "p",
 		DiscoveryID: "d",
 		VerifierLayer: LayerReport{
 			ProviderID: "entry-v", Provider: "bedrock", Model: "verifier-model",
-			Ran: true, Reasoning: true, BudgetResolved: true,
+			Ran: true, ClientReasoningOptIn: true, OutputCapSource: capSourceCatalog,
 			TokenCap: 30000, MaxOutputTokens: 7500, MinOutputTokens: 4000,
-			MaxRounds: 8, OutputBoundBy: "envelope",
+			MaxRounds: 8, ConfiguredOutputBoundBy: "envelope",
 		},
 		RefuterLayer: LayerReport{
 			ProviderID: "entry-r", Provider: "vertex-ai", EndpointID: "ep-9",
-			Ran: false, Reasoning: false, BudgetResolved: false,
+			Ran: false, ClientReasoningOptIn: false, OutputCapSource: capSourceNone,
 			TokenCap: 20000, MaxOutputTokens: 3000, MinOutputTokens: 3000,
-			MaxRounds: 6, OutputBoundBy: "operator",
+			MaxRounds: 6, ConfiguredOutputBoundBy: "operator",
 		},
 	}
 	b, err := json.Marshal(in)
@@ -143,26 +170,60 @@ func TestMVPReportRoundTripsEachLayerSeparately(t *testing.T) {
 		t.Errorf(`report JSON still carries the legacy "llm" key: %s`, b)
 	}
 
-	var out MVPReport
-	if err := json.Unmarshal(b, &out); err != nil {
-		t.Fatalf("unmarshal: %v", err)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(b, &top); err != nil {
+		t.Fatalf("unmarshal into a map: %v", err)
 	}
-	if out.VerifierLayer != in.VerifierLayer {
-		t.Errorf("verifier_layer round-tripped as %+v, want %+v", out.VerifierLayer, in.VerifierLayer)
+	wire := map[string]map[string]any{}
+	for _, key := range []string{"verifier_layer", "refuter_layer"} {
+		raw, ok := top[key]
+		if !ok {
+			t.Fatalf("report JSON has no %q key: %s", key, b)
+		}
+		layer := map[string]any{}
+		if err := json.Unmarshal(raw, &layer); err != nil {
+			t.Fatalf("unmarshal %s: %v", key, err)
+		}
+		wire[key] = layer
 	}
-	if out.RefuterLayer != in.RefuterLayer {
-		t.Errorf("refuter_layer round-tripped as %+v, want %+v", out.RefuterLayer, in.RefuterLayer)
+	for key, want := range map[string]struct{ entry, model, endpoint, bound, capSrc string }{
+		"verifier_layer": {"entry-v", "verifier-model", "", "envelope", capSourceCatalog},
+		"refuter_layer":  {"entry-r", "", "ep-9", "operator", capSourceNone},
+	} {
+		got, ok := wire[key]
+		if !ok {
+			t.Fatalf("report JSON has no %q key: %s", key, b)
+		}
+		if got["provider_id"] != want.entry {
+			t.Errorf("%s.provider_id = %v, want %q", key, got["provider_id"], want.entry)
+		}
+		if want.model == "" {
+			if _, present := got["model"]; present {
+				t.Errorf("%s carries model %v; an endpoint-backed layer names none", key, got["model"])
+			}
+		} else if got["model"] != want.model {
+			t.Errorf("%s.model = %v, want %q", key, got["model"], want.model)
+		}
+		if want.endpoint == "" {
+			if _, present := got["endpoint_id"]; present {
+				t.Errorf("%s carries endpoint_id %v for a model-named layer", key, got["endpoint_id"])
+			}
+		} else if got["endpoint_id"] != want.endpoint {
+			t.Errorf("%s.endpoint_id = %v, want %q", key, got["endpoint_id"], want.endpoint)
+		}
+		if got["configured_output_bound_by"] != want.bound {
+			t.Errorf("%s.configured_output_bound_by = %v, want %q", key, got["configured_output_bound_by"], want.bound)
+		}
+		if got["output_cap_source"] != want.capSrc {
+			t.Errorf("%s.output_cap_source = %v, want %q", key, got["output_cap_source"], want.capSrc)
+		}
 	}
-	// And the two are genuinely distinct in the wire form, so a report that
-	// filed one layer's values under both keys would fail here.
-	if out.VerifierLayer == out.RefuterLayer {
-		t.Error("both layers decoded to the same value; the fixture no longer distinguishes them")
-	}
-	if out.RefuterLayer.Model != "" {
-		t.Errorf("an endpoint-backed layer reported model %q; it names none", out.RefuterLayer.Model)
-	}
-	if out.VerifierLayer.EndpointID != "" {
-		t.Errorf("a model-named layer reported endpoint_id %q", out.VerifierLayer.EndpointID)
+	// The old field names must be gone from the wire, not merely renamed in Go:
+	// a reader following the previous shape would silently see nothing.
+	for _, gone := range []string{"reasoning", "budget_resolved", "output_bound_by"} {
+		if _, present := wire["verifier_layer"][gone]; present {
+			t.Errorf("verifier_layer still carries the old key %q", gone)
+		}
 	}
 }
 
