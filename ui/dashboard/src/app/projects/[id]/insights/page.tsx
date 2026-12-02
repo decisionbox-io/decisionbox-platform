@@ -405,7 +405,7 @@ export default function InsightsListPage() {
                   </td>
                   <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
                     <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity}
-                      showDriver={false} labelForm="short" />
+                      showDriver={false} labelForm="short" analysisArea={insight.analysis_area} />
                   </td>
                   <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
                     <AreaBadge area={insight.analysis_area} />

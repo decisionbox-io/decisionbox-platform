@@ -59,41 +59,15 @@ const FALLBACK: PriorityMeta = {
   tone: 'grey',
 };
 
-// investigateGloss specialises the Investigate tier by what the evidence
-// actually did, because the three untrusted confidence bands got there for
-// three different reasons and only one of them is "nobody looked".
-//
-// The `low` wording says "weak OR contradicts", and the disjunction is not
-// vagueness. That band is reachable two ways: a rejected verdict, where the
-// warehouse really did contradict a headline claim, and a partial verdict
-// docked below the cutoff by source-quality caveats, where nothing was
-// refuted at all. The band cannot tell those apart, so a gloss keyed on it
-// must cover both — saying "contradicts" alone reports refuted evidence for a
-// finding that merely rests on weak rows, which is the mirror image of the
-// mistake this specialisation was added to fix.
-//
-// It is the same phrasing the confidence band's own gloss uses, deliberately:
-// one description of a band, not two.
-const investigateGloss: Record<string, string> = {
-  low: 'Severe if true, and what was checked is weak or contradicts it.',
-  unverifiable: 'Severe if true, and nothing in the cited evidence could check it.',
-  not_confirmed: 'Severe if true, and nothing has checked it yet.',
-};
-
-export function priorityMeta(
-  tier: string | undefined,
-  // The document's confidence band, where the caller has one. Omitted by a
-  // surface that renders a tier without a document behind it -- the run
-  // header's tally -- which then gets the wording that covers all three.
-  confidenceBand?: ConfidenceBand | string,
-): PriorityMeta {
+// The gloss is about the TIER and nothing else now. It used to be specialised
+// for `investigate` by the document's confidence band, because that one tier
+// holds a severe finding nothing could check and a severe finding the
+// warehouse contradicted, and the tier's own wording had to cover both.
+// priorityWords below does that job properly -- keyed on both bands, for all
+// six cells rather than one tier -- so the specialisation went with it.
+export function priorityMeta(tier: string | undefined): PriorityMeta {
   if (!tier) return FALLBACK;
-  const meta = META[tier] ?? FALLBACK;
-  if (tier === 'investigate' && confidenceBand) {
-    const specific = investigateGloss[confidenceBand];
-    if (specific) return { ...meta, gloss: specific };
-  }
-  return meta;
+  return META[tier] ?? FALLBACK;
 }
 
 // tierOrder ranks the tiers for a client-side sort, highest first.
@@ -141,4 +115,47 @@ export function matrixCellWords(
     ? 'evidence that held up'
     : 'evidence that did not hold up, or was never checked';
   return `${severityBand} severity × ${trust}`;
+}
+
+// --- Plain-language copy for the breakdown's default view (#527 R2.3) ---
+
+/**
+ * Why a finding is where it is on the list, keyed on the two bands that put it
+ * there rather than on the tier.
+ *
+ * On the two inputs, not the tier, because one tier covers several cells: the
+ * matrix collapses three untrusted confidence bands into one column, so
+ * `investigate` holds a severe finding nobody checked and a severe finding the
+ * warehouse contradicted. A sentence keyed on the tier would have to describe
+ * both at once, which is how the old `matrixCellWords` ended up saying
+ * "high severity × evidence that did not hold up, or was never checked".
+ *
+ * The same partition the engine uses (isTrustedConfidence), so the sentence
+ * and the tier cannot disagree about whether a finding was confirmed.
+ */
+export function priorityWords(
+  severityBand: SeverityBand | string | undefined,
+  confidenceBand: ConfidenceBand | string | undefined,
+): string {
+  if (!severityBand) return '';
+  const confirmed = isTrustedConfidence(confidenceBand);
+  switch (severityBand) {
+    case 'high':
+      return confirmed
+        ? 'Top of the list: the impact is large and we confirmed it against your data.'
+        : 'The impact would be large, but we could not confirm it against your data — worth checking before acting on it.';
+    case 'medium':
+      return confirmed
+        ? 'The impact is moderate and we confirmed it against your data.'
+        : 'The impact is moderate and we could not confirm it against your data.';
+    case 'low':
+      return confirmed
+        ? 'The impact is small, and we confirmed it against your data.'
+        : 'The impact is small and we could not confirm it against your data.';
+    default:
+      // A band this build does not know -- a newer engine's. The tier label
+      // and its gloss still render; inventing a sentence for a band whose
+      // meaning is not known here would be the one thing worse than silence.
+      return '';
+  }
 }

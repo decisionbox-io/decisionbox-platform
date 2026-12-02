@@ -22,7 +22,7 @@ export function PriorityBadge({
   scoring: Scoring;
   size?: 'xs' | 'sm' | 'md';
 }) {
-  const meta = priorityMeta(scoring.priority_tier, scoring.confidence_band);
+  const meta = priorityMeta(scoring.priority_tier);
 
   return (
     <HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>

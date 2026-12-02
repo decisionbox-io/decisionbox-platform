@@ -132,3 +132,68 @@ export function isLegacySeverityWord(severity: string | undefined): boolean {
 }
 
 export type { SeverityBand };
+
+// --- Plain-language copy for the breakdown's default view (#527 R2.4) ---
+
+/**
+ * What drove the band, in the reader's terms: the money, the share, or the
+ * admission that nothing could be measured.
+ *
+ * The figure's own `display` string, which the engine formatted with the
+ * document's currency and precision — never re-formatted here, because two
+ * renderings of one number is how a hover ends up disagreeing with the row
+ * above it.
+ */
+export function severityWords(driver: SeverityDriver | undefined): string {
+  if (!driver) return '';
+  switch (driver.kind) {
+    case 'share': {
+      const shown = driver.figure?.display;
+      return shown ? `Driven by ${shown} of what we examined, re-checked against your warehouse rows.` : '';
+    }
+    case 'amount': {
+      const shown = driver.figure?.display ?? driver.amount?.display;
+      return shown ? `Driven by ${shown} at stake, re-checked against your warehouse rows.` : '';
+    }
+    case 'baseline':
+      return "Nothing in this finding could be measured against your data, so it is ranked on its area's baseline.";
+    default:
+      return '';
+  }
+}
+
+/**
+ * A category or area id as a reader should see it: `support-ticket-driven`
+ * reads "support ticket driven".
+ *
+ * The id, humanised, and not a label — the stored scoring block carries the
+ * category's id and no label, and the analysis area is not on it at all. A
+ * label would mean a fetch of the project's taxonomy per page, for thirty
+ * badges, to say a word the id already says.
+ */
+export function humaniseId(id: string): string {
+  return id.replace(/[_-]+/g, ' ');
+}
+
+/**
+ * The weight as the business fact it is, or '' when there is nothing to say.
+ *
+ * A weight of 1 produces no sentence: nothing is weighted, and "counts them 1×"
+ * is engine noise dressed as information.
+ */
+export function weightWords(
+  weight: number | undefined,
+  source: { kind?: string; category?: string } | undefined,
+  areaName?: string,
+): string {
+  if (weight === undefined || weight === 1) return '';
+  const times = `${weight}×`;
+  if (source?.kind === 'area_override') {
+    const area = areaName ? humaniseId(areaName) : 'this analysis area';
+    return `This project counts ${area} findings ${times}.`;
+  }
+  if (source?.kind === 'category' && source.category) {
+    return `This project counts ${humaniseId(source.category)} findings ${times} — so it ranks above equally sized findings elsewhere.`;
+  }
+  return '';
+}

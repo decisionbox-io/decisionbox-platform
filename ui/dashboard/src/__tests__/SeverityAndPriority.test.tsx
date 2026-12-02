@@ -232,25 +232,51 @@ describe('PriorityCell', () => {
   });
 });
 
+// Every number is behind "Show the calculation" (#527 R2), so a test of the
+// arithmetic opens it first and a test of the default card does not.
+async function openCalculation() {
+  await userEvent.click(await screen.findByTestId('scoring-disclosure'));
+}
+
 // --- The breakdown ---------------------------------------------------------
 
 describe('ScoringBreakdown, severity axis', () => {
-  it('shows magnitude, the weight and what set it, the final and the cutoff', async () => {
+  it('shows magnitude, the final and the cutoff crossed', async () => {
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    await openCalculation();
 
     expect(screen.getByTestId('severity-magnitude')).toHaveTextContent('1.00');
-    expect(screen.getByTestId('severity-weight')).toBeInTheDocument();
-    expect(screen.getByText(/× 1 weight \(default\)/)).toBeInTheDocument();
     expect(screen.getByTestId('severity-final')).toHaveTextContent('1.00');
+    // A weight of 1 is not a weight: the row is omitted rather than stating
+    // a multiplication by one.
+    expect(screen.queryByTestId('severity-weight')).not.toBeInTheDocument();
 
-    // The cutoff comes from the engine the document says scored it.
+    // The cutoff comes from the engine the document says scored it, as a
+    // parenthetical on the score it explains.
     await waitFor(() => {
       expect(screen.getByTestId('severity-cutoff')).toHaveTextContent('at or above 66%');
     });
   });
 
-  it('shows the checked figure behind the number, with its verdict', () => {
+  it('answers the axis question on the default card, with no engine quantity on it', async () => {
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+
+    expect(screen.getByTestId('severity-heading')).toHaveTextContent('Severity: High');
+    expect(screen.getByTestId('severity-words'))
+      .toHaveTextContent('Driven by 34.00% of what we examined, re-checked against your warehouse rows.');
+
+    for (const id of ['severity-magnitude', 'severity-final', 'severity-cutoff', 'severity-weight',
+      'severity-banded-by', 'severity-amount', 'scoring-engine']) {
+      expect(screen.queryByTestId(id)).not.toBeInTheDocument();
+    }
+    // And no stray engine arithmetic in the prose either.
+    expect(screen.queryByText(/Magnitude|at or above|\(holds\)/)).not.toBeInTheDocument();
+    await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
+  });
+
+  it('shows the checked figure behind the number, with its verdict', async () => {
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    await openCalculation();
 
     // The figure that banded it, and the amount, as two separate lines —
     // because with amount bands unconfigured they are two different figures,
@@ -264,6 +290,7 @@ describe('ScoringBreakdown, severity axis', () => {
     // ₺2.4M banded off a share. An absolute money cutoff is a property of a
     // business, so the engine ships none, and the breakdown has to say so.
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    await openCalculation();
 
     await waitFor(() => {
       expect(screen.getByTestId('severity-no-amount-bands'))
@@ -271,9 +298,14 @@ describe('ScoringBreakdown, severity axis', () => {
     });
   });
 
-  it('names the area baseline when nothing could be measured', () => {
+  it('names the area baseline when nothing could be measured', async () => {
     wrap(<ScoringBreakdown scoring={notQuantified()} axis="severity" />);
 
+    // On the default card, in the reader's words.
+    expect(screen.getByTestId('severity-words'))
+      .toHaveTextContent('Nothing in this finding could be measured against your data');
+
+    await openCalculation();
     expect(screen.getByText(/area baseline — not quantified/i)).toBeInTheDocument();
     expect(screen.queryByTestId('severity-banded-by')).not.toBeInTheDocument();
   });
@@ -283,6 +315,7 @@ describe('ScoringBreakdown, severity axis', () => {
     // needs is on the document; only the cutoff line is not, so that line
     // goes and nothing else does.
     wrap(<ScoringBreakdown scoring={shareBanded({ engine_version: 99 })} axis="severity" />);
+    await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
     expect(screen.queryByTestId('severity-cutoff')).not.toBeInTheDocument();
@@ -292,57 +325,181 @@ describe('ScoringBreakdown, severity axis', () => {
   it('survives a calibration it cannot fetch', async () => {
     (api.getScoringEngines as jest.Mock).mockRejectedValue(new Error('offline'));
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
     expect(screen.getByTestId('severity-magnitude')).toHaveTextContent('1.00');
     expect(screen.queryByTestId('severity-cutoff')).not.toBeInTheDocument();
   });
 
-  it('shows the weight source when a category set it', () => {
+  // The weight as the business fact, on the default card, and as the
+  // arithmetic inside the calculation. Both, because the sentence is what a
+  // reader acts on and the row is what reconciles.
+  it('states a category weight as a business fact, and as arithmetic inside', async () => {
     wrap(<ScoringBreakdown
-      scoring={shareBanded({ area_weight: 2, weight_source: { kind: 'category', category: 'compliance' } })}
+      scoring={shareBanded({ area_weight: 2, weight_source: { kind: 'category', category: 'support-ticket-driven' } })}
       axis="severity"
     />);
-    expect(screen.getByText(/× 2 weight \(compliance\)/)).toBeInTheDocument();
+
+    expect(screen.getByTestId('severity-weight-words')).toHaveTextContent(
+      'This project counts support ticket driven findings 2× — so it ranks above equally sized findings elsewhere.',
+    );
+    // The multiplier form is not on the default card.
+    expect(screen.queryByText(/× 2 weight/)).not.toBeInTheDocument();
+
+    await openCalculation();
+    expect(screen.getByText('× 2 (support-ticket-driven)')).toBeInTheDocument();
+    await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
+  });
+
+  // The clamp, which the old card hid: a magnitude of 1.00 at ×2 is 2.00 and
+  // the score is held to 1.00. Showing the 1.00 alone left the arithmetic not
+  // adding up for the one reader who went looking for it.
+  it('renders the clamp as the pre-clamp product and the cap', async () => {
+    wrap(<ScoringBreakdown
+      scoring={shareBanded({ area_weight: 2, severity_score: 1, weight_source: { kind: 'category', category: 'compliance' } })}
+      axis="severity"
+    />);
+    await openCalculation();
+
+    expect(screen.getByText('× 2 (compliance)')).toBeInTheDocument();
+    expect(screen.getByTestId('severity-weight')).toHaveTextContent('= 2.00');
+    expect(screen.getByTestId('severity-cap')).toHaveTextContent('capped at 1.00');
+    expect(screen.getByTestId('severity-final')).toHaveTextContent('1.00');
+    await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
+  });
+
+  // Uncapped, the product is not restated: the score row IS the product, and
+  // a second rendering of it is a second chance to disagree.
+  it('states no cap when the product was not clamped', async () => {
+    wrap(<ScoringBreakdown
+      scoring={shareBanded({ magnitude_score: 0.25, area_weight: 2, severity_score: 0.5,
+        severity_band: 'medium', weight_source: { kind: 'category', category: 'compliance' } })}
+      axis="severity"
+    />);
+    await openCalculation();
+
+    expect(screen.queryByTestId('severity-cap')).not.toBeInTheDocument();
+    expect(screen.getByTestId('severity-magnitude')).toHaveTextContent('0.25');
+    expect(screen.getByTestId('severity-final')).toHaveTextContent('0.50');
+    await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
+  });
+
+  // An area override says the AREA was weighted, not the category, and the
+  // stored block names no area -- so the caller passes one, and the sentence
+  // degrades rather than inventing a name when it does not.
+  it('names the area for an override, and says "this analysis area" without one', () => {
+    const scoring = shareBanded({ area_weight: 1.5, weight_source: { kind: 'area_override' } });
+    const { unmount } = wrap(<ScoringBreakdown scoring={scoring} axis="severity" analysisArea="payment-failure-analysis" />);
+    expect(screen.getByTestId('severity-weight-words'))
+      .toHaveTextContent('This project counts payment failure analysis findings 1.5×.');
+    unmount();
+
+    wrap(<ScoringBreakdown scoring={scoring} axis="severity" />);
+    expect(screen.getByTestId('severity-weight-words'))
+      .toHaveTextContent('This project counts this analysis area findings 1.5×.');
   });
 });
 
 describe('ScoringBreakdown, priority axis', () => {
-  it('shows the matrix cell and the two bands that selected it', () => {
+  it('answers the axis question, and keeps the matrix cell inside the calculation', async () => {
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="priority" />);
 
-    expect(screen.getByTestId('priority-label')).toHaveTextContent('Act now');
+    expect(screen.getByTestId('priority-heading')).toHaveTextContent('Priority: Act now');
+    expect(screen.getByTestId('priority-words'))
+      .toHaveTextContent('Top of the list: the impact is large and we confirmed it against your data.');
+    expect(screen.queryByTestId('priority-cell')).not.toBeInTheDocument();
+
+    await openCalculation();
     expect(screen.getByTestId('priority-cell'))
       .toHaveTextContent('high severity × evidence that held up');
   });
 
-  it('names the untrusted column for a finding nothing could check', () => {
+  // One tier, several cells: `investigate` holds a severe finding nothing
+  // could check AND one the warehouse contradicted. The sentence is keyed on
+  // the two bands for exactly that reason.
+  it('says the impact would be large but was not confirmed, for the untrusted column', () => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({ confidence_band: 'unverifiable', priority_tier: 'investigate' })}
       axis="priority"
     />);
-    expect(screen.getByTestId('priority-cell'))
-      .toHaveTextContent(/never checked|did not hold up/);
+    expect(screen.getByTestId('priority-words'))
+      .toHaveTextContent('The impact would be large, but we could not confirm it against your data');
   });
 
-  it('renders all three axes on a detail page', () => {
+  it.each([
+    ['medium', 'high', 'The impact is moderate and we confirmed it against your data.'],
+    ['medium', 'low', 'The impact is moderate and we could not confirm it against your data.'],
+    ['low', 'medium', 'The impact is small, and we confirmed it against your data.'],
+    ['low', 'not_confirmed', 'The impact is small and we could not confirm it against your data.'],
+  ])('covers the %s severity / %s confidence cell', (severity, confidence, sentence) => {
+    wrap(<ScoringBreakdown
+      scoring={shareBanded({
+        severity_band: severity as SeverityBand,
+        confidence_band: confidence as ConfidenceBand,
+        priority_tier: 'high',
+      })}
+      axis="priority"
+    />);
+    expect(screen.getByTestId('priority-words')).toHaveTextContent(sentence);
+  });
+
+  it('renders all three axes on a detail page, under ONE disclosure', async () => {
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
 
-    expect(screen.getByTestId('priority-label')).toBeInTheDocument();
+    // Three headings and three sentences, and one control for the lot --
+    // asserted by COUNT, because "a disclosure renders" would pass with three.
+    for (const id of ['priority-heading', 'severity-heading', 'confidence-heading']) {
+      expect(screen.getByTestId(id)).toBeInTheDocument();
+    }
+    expect(screen.getAllByTestId('scoring-disclosure')).toHaveLength(1);
+    expect(screen.getByText('How this was scored')).toBeInTheDocument();
+
+    await openCalculation();
     expect(screen.getByTestId('severity-final')).toBeInTheDocument();
     expect(screen.getByTestId('scoring-final')).toBeInTheDocument();
+    expect(screen.getByTestId('priority-cell')).toBeInTheDocument();
     expect(screen.getByTestId('scoring-engine')).toHaveTextContent('v1');
   });
 
-  it('skips the severity and priority sections on a confidence-only document', () => {
+  // The one condition the two shapes differ on, asserted in BOTH directions:
+  // a test that only checked the detail page would pass with it inverted.
+  it('the detail card carries the engine reasons and the version; a hover carries neither', async () => {
+    const scoring = shareBanded({
+      severity_reason: 'SEVERITY-REASON-FROM-THE-ENGINE',
+      confidence_reason: 'CONFIDENCE-REASON-FROM-THE-ENGINE',
+    });
+
+    const { unmount } = wrap(<ScoringBreakdown scoring={scoring} axis="all" />);
+    await openCalculation();
+    expect(screen.getByTestId('severity-reason')).toHaveTextContent('SEVERITY-REASON-FROM-THE-ENGINE');
+    expect(screen.getByTestId('confidence-reason')).toHaveTextContent('CONFIDENCE-REASON-FROM-THE-ENGINE');
+    expect(screen.getByTestId('scoring-engine')).toBeInTheDocument();
+    unmount();
+
+    wrap(<ScoringBreakdown scoring={scoring} axis="severity" />);
+    await openCalculation();
+    expect(screen.queryByTestId('severity-reason')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('scoring-engine')).not.toBeInTheDocument();
+    // The arithmetic IS there, so the two absences are a choice rather than a
+    // card that failed to open.
+    expect(screen.getByTestId('severity-magnitude')).toBeInTheDocument();
+  });
+
+  it('skips the severity and priority sections on a confidence-only document', async () => {
     wrap(<ScoringBreakdown
       scoring={{ confidence_band: 'high', confidence_base: 0.95, confidence_score: 0.95, engine_version: 1 }}
       axis="all"
     />);
 
+    expect(screen.getByTestId('confidence-heading')).toBeInTheDocument();
+    expect(screen.queryByTestId('severity-heading')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('priority-heading')).not.toBeInTheDocument();
+
+    await openCalculation();
     expect(screen.getByTestId('scoring-final')).toBeInTheDocument();
     expect(screen.queryByTestId('severity-final')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('priority-label')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('priority-cell')).not.toBeInTheDocument();
   });
 });
 
@@ -354,20 +511,26 @@ describe('the badges open their own axis', () => {
     wrap(<SeverityCell scoring={shareBanded()} severity="high" />);
 
     await user.hover(screen.getByTestId('severity-band'));
+    // The hover's own heading, which is what tells a reader WHICH High this
+    // is -- the card no longer leads with "How this was scored".
     await waitFor(() => {
-      expect(screen.getByText('How this was scored')).toBeInTheDocument();
+      expect(screen.getByTestId('severity-heading')).toHaveTextContent('Severity: High');
     });
+    expect(screen.queryByText('How this was scored')).not.toBeInTheDocument();
+    await openCalculation();
     expect(screen.getByTestId('severity-magnitude')).toBeInTheDocument();
   });
 
-  it('opens the matrix cell from the priority badge', async () => {
+  it('opens the priority answer from the priority badge', async () => {
     const user = userEvent.setup();
     wrap(<PriorityCell scoring={shareBanded()} />);
 
     await user.hover(screen.getByTestId('priority-tier'));
     await waitFor(() => {
-      expect(screen.getByTestId('priority-cell')).toBeInTheDocument();
+      expect(screen.getByTestId('priority-heading')).toHaveTextContent('Priority: Act now');
     });
+    await openCalculation();
+    expect(screen.getByTestId('priority-cell')).toBeInTheDocument();
   });
 });
 
@@ -489,6 +652,7 @@ describe('a baseline band with a real amount beside it', () => {
 
   it('shows the amount in the breakdown and names no banding figure', async () => {
     wrap(<ScoringBreakdown scoring={baselineWithAmount()} axis="severity" />);
+    await openCalculation();
 
     expect(screen.getByText(/area baseline — not quantified/i)).toBeInTheDocument();
     expect(screen.queryByTestId('severity-banded-by')).not.toBeInTheDocument();
@@ -501,65 +665,73 @@ describe('a baseline band with a real amount beside it', () => {
 
 // --- Copy that was saying something the document did not ------------------
 
-describe('the Investigate gloss follows what the evidence actually did', () => {
-  // The three untrusted confidence bands reach this tier for three different
-  // reasons, and only one of them is "nobody looked". Calling a finding the
-  // warehouse CONTRADICTED an unchecked one is the opposite mistake from the
-  // one the derivation exists to fix.
-  it('covers both ways the low band is reached, without claiming either', async () => {
-    // The `low` band is reachable from a rejected verdict, where the
-    // warehouse really did contradict a headline claim — and from a partial
-    // verdict docked below the cutoff by source-quality caveats, where
-    // nothing was refuted at all. A gloss keyed on the band cannot tell them
-    // apart, so saying "contradicts" alone reports refuted evidence for a
-    // finding that merely rests on weak rows.
+describe('the priority sentence follows what the evidence actually did', () => {
+  // The three untrusted confidence bands reach the Investigate tier for three
+  // different reasons, and only one of them is "nobody looked". Calling a
+  // finding the warehouse CONTRADICTED an unchecked one, or an unchecked one
+  // contradicted, is the mistake this copy has to avoid in both directions.
+  //
+  // One sentence covers all three now, and that is why: it says the impact was
+  // not CONFIRMED, which is true of every one of them, and claims nothing
+  // about which way the evidence went. The old wording was keyed on the band
+  // and needed a per-band specialisation to stop asserting a refutation that
+  // had not happened.
+  it.each([
+    // A partial verdict docked below the cutoff by source-quality caveats:
+    // 0.55 − 0.10 − 0.10 = 0.35, under the 0.40 medium cutoff. Nothing here
+    // was refuted at all.
+    ['low', [
+      { code: 'degraded_evidence', label: 'A source reported the rows behind this are not a faithful answer to the query', amount: 0.1 },
+      { code: 'degraded_evidence', label: 'A source reported the rows behind this are not a faithful answer to the query', amount: 0.1 },
+    ]],
+    ['unverifiable', undefined],
+    ['not_confirmed', undefined],
+  ])('claims no refutation for the %s band', async (band, docks) => {
     const user = userEvent.setup();
     wrap(<PriorityCell scoring={shareBanded({
-      confidence_band: 'low', priority_tier: 'investigate',
-      // A partial verdict docked twice: 0.55 − 0.10 − 0.10 = 0.35, below the
-      // 0.40 medium cutoff. Nothing here was refuted.
+      confidence_band: band as ConfidenceBand,
+      priority_tier: 'investigate',
       confidence_base: 0.55,
       confidence_score: 0.35,
-      confidence_reason: 'Only some of the claims could be checked against warehouse rows. '
-        + 'Lowered because a source reported the rows behind this are not a faithful answer to the query.',
-      confidence_docks: [
-        { code: 'degraded_evidence', label: 'A source reported the rows behind this are not a faithful answer to the query', amount: 0.1 },
-        { code: 'degraded_evidence', label: 'A source reported the rows behind this are not a faithful answer to the query', amount: 0.1 },
-      ],
+      confidence_docks: docks as Scoring['confidence_docks'],
     })} />);
 
     await user.hover(screen.getByTestId('priority-tier'));
     await waitFor(() => {
-      expect(screen.getByText(/weak or contradicts it/i)).toBeInTheDocument();
+      expect(screen.getByTestId('priority-words'))
+        .toHaveTextContent('The impact would be large, but we could not confirm it against your data');
     });
-    // And specifically does NOT assert a refutation that did not happen.
-    expect(screen.queryByText(/warehouse rows contradict it\./i)).not.toBeInTheDocument();
+    // Specifically does NOT assert a refutation, for any of the three.
+    expect(screen.queryByText(/contradict/i)).not.toBeInTheDocument();
   });
 
-  it('says nothing could check it for an unverifiable verdict', async () => {
-    const user = userEvent.setup();
-    wrap(<PriorityCell scoring={shareBanded({
-      confidence_band: 'unverifiable', priority_tier: 'investigate',
-    })} />);
-
-    await user.hover(screen.getByTestId('priority-tier'));
-    await waitFor(() => {
-      expect(screen.getByText(/nothing in the cited evidence could check it/i)).toBeInTheDocument();
-    });
+  // The confidence card is where what the check actually found is said, and
+  // it says a different thing per band -- which is the half the priority
+  // sentence deliberately does not carry.
+  it.each([
+    ['low', 'most of them did not agree'],
+    ['unverifiable', 'Nothing in the cited evidence could check this finding'],
+  ])('the confidence card distinguishes the %s band', (band, sentence) => {
+    wrap(<ScoringBreakdown
+      scoring={shareBanded({ confidence_band: band as ConfidenceBand })}
+      axis="confidence"
+    />);
+    expect(screen.getByTestId('confidence-words')).toHaveTextContent(sentence);
   });
 
-  it('says nothing has checked it for a document validation never reached', async () => {
-    const user = userEvent.setup();
-    wrap(<PriorityCell scoring={shareBanded({
-      confidence_band: 'not_confirmed', priority_tier: 'investigate',
-    })} />);
-
-    await user.hover(screen.getByTestId('priority-tier'));
-    await waitFor(() => {
-      expect(screen.getByText(/nothing has checked it yet/i)).toBeInTheDocument();
-    });
+  // `not_confirmed` gets no sentence at all: NoValidationCard owns that case
+  // with its "Run validation" action, and a second wording here would say the
+  // same thing without the one thing a reader can do about it.
+  it('says nothing new for a document validation never reached', () => {
+    wrap(<ScoringBreakdown
+      scoring={shareBanded({ confidence_band: 'not_confirmed' })}
+      axis="confidence"
+    />);
+    expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Not confirmed');
+    expect(screen.queryByTestId('confidence-words')).not.toBeInTheDocument();
   });
 });
+
 
 describe('the amount explanation matches the band it explains', () => {
   // `kind !== 'amount'` also matches `baseline`, so a baseline-banded document
@@ -567,6 +739,7 @@ describe('the amount explanation matches the band it explains', () => {
   // line directly above it.
   it('names the share only when the share banded it', async () => {
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    await openCalculation();
     await waitFor(() => {
       expect(screen.getByTestId('severity-no-amount-bands'))
         .toHaveTextContent(/the band comes from the share/i);
@@ -581,6 +754,7 @@ describe('the amount explanation matches the band it explains', () => {
         amount: { figure_id: 'f3', display: '₺2.40M', value: 2400000, unit: 'currency', currency: '₺', verdict: 'holds' },
       },
     })} axis="severity" />);
+    await openCalculation();
 
     await waitFor(() => {
       const note = screen.getByTestId('severity-no-amount-bands');
@@ -622,6 +796,7 @@ describe('a confidence-only calibration response', () => {
 
   it('renders the severity derivation without its cutoff line', async () => {
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
     // Everything that comes off the document is still there.
@@ -635,9 +810,10 @@ describe('a confidence-only calibration response', () => {
 
   it('renders all three axes without throwing', async () => {
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
+    await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
-    expect(screen.getByTestId('priority-label')).toBeInTheDocument();
+    expect(screen.getByTestId('priority-heading')).toBeInTheDocument();
     expect(screen.getByTestId('severity-final')).toBeInTheDocument();
     expect(screen.getByTestId('scoring-final')).toBeInTheDocument();
     // The confidence cutoff still renders: that half of the calibration IS
@@ -659,6 +835,12 @@ describe('a severity band the dashboard does not recognise', () => {
   // measured against is the failure here, not a missing line.
   it('renders the derivation without inventing a cutoff', async () => {
     wrap(<ScoringBreakdown scoring={shareBanded({ severity_band: 'severe-ish' })} axis="severity" />);
+    // The default card has no sentence for a band it does not know either: it
+    // falls back to the band's own "scored by a newer version" gloss rather
+    // than describing a meaning it cannot be sure of.
+    expect(screen.getByTestId('severity-words'))
+      .toHaveTextContent('Driven by 34.00% of what we examined');
+    await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
     expect(screen.getByTestId('severity-magnitude')).toHaveTextContent('1.00');
@@ -680,6 +862,7 @@ describe('a severity band the dashboard does not recognise', () => {
       })}
       axis="severity"
     />);
+    await openCalculation();
 
     // findBy, not getBy after waiting on the fetch: the calibration arrives in
     // a state update after the promise resolves, so asserting a line's

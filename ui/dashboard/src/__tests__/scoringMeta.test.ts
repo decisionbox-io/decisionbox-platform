@@ -10,18 +10,22 @@
 import {
   driverSummary,
   figureWords,
+  humaniseId,
   isLegacySeverityWord,
   notQuantified,
   severityBandOrder,
   severityMeta,
+  severityWords,
+  weightWords,
 } from '@/components/scoring/severityMeta';
 import {
   isTrustedConfidence,
   matrixCellWords,
   priorityMeta,
   priorityTierOrder,
+  priorityWords,
 } from '@/components/scoring/priorityMeta';
-import { confidenceMeta } from '@/components/scoring/confidenceMeta';
+import { confidenceMeta, confidenceWords, dockWords } from '@/components/scoring/confidenceMeta';
 import type { SeverityDriver } from '@/lib/api';
 
 describe('driverSummary', () => {
@@ -153,24 +157,166 @@ describe('matrixCellWords', () => {
   });
 });
 
-// The Investigate tier is specialised by what the evidence actually did,
-// because its three untrusted bands got there for three different reasons.
-describe('the Investigate gloss', () => {
-  it('distinguishes refuted, unverifiable and never-checked', () => {
-    expect(priorityMeta('investigate', 'low').gloss).toMatch(/weak or contradicts/);
-    expect(priorityMeta('investigate', 'unverifiable').gloss).toMatch(/nothing in the cited evidence/);
-    expect(priorityMeta('investigate', 'not_confirmed').gloss).toMatch(/nothing has checked it yet/);
+// The priority sentence is keyed on the two bands the matrix reads, which is
+// what lets one tier cover several cells without describing the wrong one.
+describe('priorityWords', () => {
+  it('distinguishes confirmed from unconfirmed at every severity', () => {
+    expect(priorityWords('high', 'high')).toMatch(/Top of the list/);
+    expect(priorityWords('high', 'low')).toMatch(/would be large, but we could not confirm/);
+    expect(priorityWords('medium', 'medium')).toMatch(/moderate and we confirmed/);
+    expect(priorityWords('medium', 'unverifiable')).toMatch(/moderate and we could not confirm/);
+    expect(priorityWords('low', 'high')).toMatch(/small, and we confirmed/);
+    expect(priorityWords('low', 'not_confirmed')).toMatch(/small and we could not confirm/);
   });
 
-  it('falls back to the wording that covers all three', () => {
-    // No band in hand -- the run header's tally renders a tier with no
-    // document behind it.
+  // The three untrusted bands share one sentence on purpose: it says the
+  // impact was not CONFIRMED, which is true of all three, rather than
+  // asserting a refutation that only one of them means.
+  it.each(['low', 'unverifiable', 'not_confirmed'])('claims no refutation for %s', (band) => {
+    expect(priorityWords('high', band)).not.toMatch(/contradict/i);
+    expect(priorityWords('high', band)).toMatch(/could not confirm/);
+  });
+
+  it('says nothing for a severity band this build does not know', () => {
+    // Inventing a sentence for a band whose meaning is not known here is the
+    // one thing worse than silence; the tier label still renders.
+    expect(priorityWords('severe-ish', 'high')).toBe('');
+    expect(priorityWords(undefined, 'high')).toBe('');
+  });
+
+  it('keeps the tier gloss about the tier alone', () => {
+    expect(priorityMeta('critical').gloss).toMatch(/warehouse rows back it up/);
     expect(priorityMeta('investigate').gloss).toMatch(/does not back it/);
-    // A band this build does not know must not silently pick one of the three.
-    expect(priorityMeta('investigate', 'mysterious').gloss).toMatch(/does not back it/);
+  });
+});
+
+// --- The copy the default cards state (#527 R2) ---------------------------
+//
+// Pure functions over what the document stores, so each sentence is checked
+// here without a render and the component's own tests are about which SHAPE
+// shows what.
+
+describe('severityWords', () => {
+  const driver = (over: Partial<SeverityDriver>): SeverityDriver => ({
+    kind: 'share', quantified: true,
+    figure: { figure_id: 'f1', display: '34.00%', value: 34, unit: 'percent', verdict: 'holds' },
+    ...over,
+  } as SeverityDriver);
+
+  it('names the share, the amount, or the baseline that stood in for both', () => {
+    expect(severityWords(driver({}))).toBe(
+      'Driven by 34.00% of what we examined, re-checked against your warehouse rows.');
+    expect(severityWords(driver({
+      kind: 'amount',
+      figure: { figure_id: 'f2', display: '₺2.40M', value: 2400000, unit: 'currency', currency: '₺', verdict: 'holds' },
+    }))).toBe('Driven by ₺2.40M at stake, re-checked against your warehouse rows.');
+    expect(severityWords(driver({ kind: 'baseline', quantified: false, figure: undefined })))
+      .toMatch(/Nothing in this finding could be measured/);
   });
 
-  it('does not specialise a tier that is not Investigate', () => {
-    expect(priorityMeta('critical', 'low').gloss).toMatch(/warehouse rows back it up/);
+  it('says nothing without a driver, or without a figure to name', () => {
+    expect(severityWords(undefined)).toBe('');
+    expect(severityWords(driver({ figure: undefined }))).toBe('');
+  });
+});
+
+describe('weightWords', () => {
+  it('states a weight as the business fact, humanising the id', () => {
+    expect(weightWords(2, { kind: 'category', category: 'support-ticket-driven' }))
+      .toBe('This project counts support ticket driven findings 2× — so it ranks above equally sized findings elsewhere.');
+    expect(weightWords(0.5, { kind: 'category', category: 'engagement' }))
+      .toMatch(/counts engagement findings 0.5×/);
+  });
+
+  it('names the area for an override, and degrades without one', () => {
+    expect(weightWords(1.5, { kind: 'area_override' }, 'payment-failure-analysis'))
+      .toBe('This project counts payment failure analysis findings 1.5×.');
+    expect(weightWords(1.5, { kind: 'area_override' }))
+      .toBe('This project counts this analysis area findings 1.5×.');
+  });
+
+  it('says nothing when nothing is weighted', () => {
+    // A weight of exactly 1 is not a weight. "Counts them 1×" is engine noise
+    // dressed as information, and it was on every unweighted finding.
+    expect(weightWords(1, { kind: 'default' })).toBe('');
+    expect(weightWords(undefined, { kind: 'category', category: 'compliance' })).toBe('');
+    // A category source with no category id: nothing to name, so nothing said,
+    // rather than "counts  findings 2×".
+    expect(weightWords(2, { kind: 'category' })).toBe('');
+    expect(weightWords(2, undefined)).toBe('');
+  });
+
+  it('humanises both separators and leaves a plain id alone', () => {
+    expect(humaniseId('support-ticket-driven')).toBe('support ticket driven');
+    expect(humaniseId('data_quality')).toBe('data quality');
+    expect(humaniseId('compliance')).toBe('compliance');
+  });
+});
+
+describe('confidenceWords', () => {
+  it('says what the check found, per band', () => {
+    expect(confidenceWords('high')).toMatch(/and they agreed/);
+    expect(confidenceWords('medium')).toMatch(/most of them agreed/);
+    expect(confidenceWords('low')).toMatch(/most of them did not agree/);
+    expect(confidenceWords('unverifiable')).toMatch(/could check this finding/);
+  });
+
+  it('says nothing for a band that has its own surface, or none this build knows', () => {
+    expect(confidenceWords('not_confirmed')).toBe('');
+    expect(confidenceWords('calibrated_by_vibes')).toBe('');
+    expect(confidenceWords(undefined)).toBe('');
+  });
+});
+
+// dockWords is where the engine's five deductions become something a reader
+// can act on -- and the reason it groups them is that "<n> of the figures it
+// cites could not be confirmed" is true of two of them and FALSE of the other
+// three. A withheld row sample is not a figure; neither is a refuted claim
+// about rank or count.
+describe('dockWords', () => {
+  const dock = (code: string) => ({ code, label: `LABEL-${code}`, amount: 0.1 });
+
+  it('counts only the figure deductions into the figure sentence', () => {
+    expect(dockWords([dock('refuted_arithmetic')]))
+      .toEqual(['1 of the figures it cites could not be confirmed.']);
+    expect(dockWords([dock('refuted_arithmetic'), dock('unresolved_figure')]))
+      .toEqual(['2 of the figures it cites could not be confirmed.']);
+  });
+
+  it('describes a row-quality deduction as what it is, and counts no figures', () => {
+    const got = dockWords([dock('degraded_evidence')]);
+    expect(got).toEqual(['The rows behind it were not a clean answer to the question asked, so the check was weaker than usual.']);
+    expect(got.join(' ')).not.toMatch(/figures/);
+    expect(dockWords([dock('sample_ended_early')])).toEqual(got);
+  });
+
+  it('describes a refuted claim as a claim, which is neither of the other two', () => {
+    expect(dockWords([dock('refuted_quantifier')]))
+      .toEqual(['A claim it makes about rank, count or trend does not hold over the rows it cites.']);
+  });
+
+  it('says one line per kind a document actually carries', () => {
+    const got = dockWords([
+      dock('refuted_arithmetic'), dock('degraded_evidence'), dock('refuted_quantifier'),
+    ]);
+    expect(got).toHaveLength(3);
+    expect(got[0]).toMatch(/^1 of the figures/);
+  });
+
+  // Two caveats of one kind are two docks, and the engine charges them
+  // separately -- but they are one row-quality fact, so one sentence.
+  it('does not repeat a sentence for two docks of the same kind', () => {
+    expect(dockWords([dock('degraded_evidence'), dock('degraded_evidence')])).toHaveLength(1);
+  });
+
+  it('falls back to the engine label for a code this build does not know', () => {
+    // A newer engine's deduction is not dropped silently, and it is not
+    // described by a sentence written for a different one either.
+    expect(dockWords([dock('some_newer_dock')])).toEqual(['LABEL-some_newer_dock']);
+  });
+
+  it('says nothing for a document that took no deductions', () => {
+    expect(dockWords([])).toEqual([]);
+    expect(dockWords(undefined)).toEqual([]);
   });
 });

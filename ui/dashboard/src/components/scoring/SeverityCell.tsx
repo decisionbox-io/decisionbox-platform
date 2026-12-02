@@ -22,6 +22,7 @@ export function SeverityCell({
   size = 'sm',
   showDriver = true,
   labelForm = 'full',
+  analysisArea,
 }: {
   scoring: Scoring | undefined;
   severity: string;
@@ -29,9 +30,19 @@ export function SeverityCell({
   showDriver?: boolean;
   /** Passed to the badge: `short` drops the axis word. */
   labelForm?: 'full' | 'short';
+  /** Passed through to the breakdown's weight sentence. */
+  analysisArea?: string;
 }) {
   if (scoring?.severity_band) {
-    return <SeverityBadge scoring={scoring} size={size} showDriver={showDriver} labelForm={labelForm} />;
+    return (
+      <SeverityBadge
+        scoring={scoring}
+        size={size}
+        showDriver={showDriver}
+        labelForm={labelForm}
+        analysisArea={analysisArea}
+      />
+    );
   }
   return <LegacySeverityBadge severity={severity} />;
 }

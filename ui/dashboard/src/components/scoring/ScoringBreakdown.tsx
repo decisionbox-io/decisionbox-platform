@@ -1,43 +1,58 @@
 'use client';
 
-import { Group, Stack, Text, Divider } from '@mantine/core';
+import { Divider, Group, Stack, Text, UnstyledButton } from '@mantine/core';
+import { useDisclosure } from '@mantine/hooks';
+import { IconChevronDown, IconChevronRight } from '@tabler/icons-react';
 import type { Scoring, ScoringEngine } from '@/lib/api';
-import { confidenceMeta, formatDock, formatScore } from './confidenceMeta';
-import { figureWords, notQuantified, severityMeta } from './severityMeta';
-import { matrixCellWords, priorityMeta } from './priorityMeta';
+import { confidenceMeta, confidenceWords, dockWords, formatDock, formatScore } from './confidenceMeta';
+import { figureWords, notQuantified, severityMeta, severityWords, weightWords } from './severityMeta';
+import { matrixCellWords, priorityMeta, priorityWords } from './priorityMeta';
 import { engineFor, useScoringEngines } from './useScoringEngines';
 
-// "How this was scored", for whichever axis was opened — or all three on a
-// detail page.
+// Why a finding is where it is, for whichever axis was opened — or all three
+// on a detail page.
 //
-// The arithmetic on screen adds up exactly, and that is a property of the
-// stored data rather than of this component. The engine trims a deduction the
-// cap or the floor reduced, and drops one trimmed to nothing, so that
-// base − Σamounts == final always holds. The alternative — storing the
-// untrimmed amounts and having this render "a cap applied" — puts two places
-// in charge of one piece of arithmetic and leaves the column not adding up for
-// the reader, which is the one thing a breakdown must never do.
+// TWO READERS, and they want different things (#527 R2.1). The hover is opened
+// by someone scanning a list who wants to know whether to care: an axis
+// heading, a sentence or two in their own words, and a way in if they want the
+// arithmetic. The detail page is opened by someone who has already decided to
+// look, so it carries all three axes and the full derivation under one
+// disclosure. Everything numeric is behind that disclosure in both, and the
+// hover's copy of it carries neither the engine's own reason sentences nor the
+// engine version: an executive reading a hover is not debugging a score.
 //
-// Everything here except the cutoff lines comes off the document. The cutoffs
-// come from the engine the document says scored it, so an API older than the
-// agent costs those lines and nothing else.
+// The copy lives in the three *Meta modules as pure functions over what the
+// document stores, so each sentence is unit-testable without a render and
+// there is exactly one place per axis that decides what to say.
+//
+// Inside the disclosure the arithmetic adds up exactly, and that is a property
+// of the stored data rather than of this component. The engine trims a
+// deduction the cap or the floor reduced, and drops one trimmed to nothing, so
+// that base − Σamounts == final always holds. The one exception is the
+// severity clamp, which this renders as the pre-clamp product AND the cap it
+// was held to, because a product of 2.00 shown as 1.00 with no explanation is
+// the one thing a breakdown must never do.
+//
+// Everything except the cutoff lines comes off the document. The cutoffs come
+// from the engine the document says scored it, so an API older than the agent
+// costs those lines and nothing else.
 
 export type ScoringAxis = 'confidence' | 'severity' | 'priority' | 'all';
 
-// cutoffLine says which band boundary a score crossed.
+// cutoffWords says which band boundary a score crossed, as a parenthetical on
+// the score it explains.
 //
 // Only the three scored confidence bands have one. `not_confirmed` and
 // `unverifiable` come from the verdict and are terminal, so there is no
-// boundary to name — and saying so is better than leaving the line blank,
-// which would read as the cutoff having failed to load.
-function cutoffLine(band: string, high: number, medium: number): string {
+// boundary to name.
+function cutoffWords(label: string, band: string, high: number, medium: number): string {
   switch (band) {
     case 'high':
-      return `at or above ${formatScore(high)} → High`;
+      return `${label} at or above ${formatScore(high)}`;
     case 'medium':
-      return `at or above ${formatScore(medium)} → Medium`;
+      return `${label} at or above ${formatScore(medium)}`;
     case 'low':
-      return `below ${formatScore(medium)} → Low`;
+      return `${label} below ${formatScore(medium)}`;
     default:
       return '';
   }
@@ -46,10 +61,13 @@ function cutoffLine(band: string, high: number, medium: number): string {
 // terminalBands are the two decided by the verdict rather than by a cutoff.
 const terminalBands = new Set(['not_confirmed', 'unverifiable']);
 
-function Row({ label, value, testId, dimmed, strong }: {
+/** A row of the derivation: a label, its value, and an optional note after it. */
+function Row({ label, value, note, testId, noteTestId, dimmed, strong }: {
   label: string;
   value: string;
+  note?: string;
   testId?: string;
+  noteTestId?: string;
   dimmed?: boolean;
   strong?: boolean;
 }) {
@@ -58,65 +76,77 @@ function Row({ label, value, testId, dimmed, strong }: {
       <Text size="xs" c={dimmed ? 'dimmed' : undefined} fw={strong ? 600 : undefined} style={{ flex: 1 }}>
         {label}
       </Text>
-      <Text size="xs" fw={strong ? 700 : 600} data-testid={testId} style={{ whiteSpace: 'nowrap' }}>
-        {value}
-      </Text>
+      <Group gap={6} wrap="nowrap">
+        <Text size="xs" fw={strong ? 700 : 600} data-testid={testId} style={{ whiteSpace: 'nowrap' }}>
+          {value}
+        </Text>
+        {note && (
+          <Text size="xs" c="dimmed" data-testid={noteTestId} style={{ whiteSpace: 'nowrap' }}>({note})</Text>
+        )}
+      </Group>
     </Group>
   );
 }
 
-function ConfidenceSection({ scoring, engine }: { scoring: Scoring; engine?: ScoringEngine }) {
-  const meta = confidenceMeta(scoring.confidence_band);
-  const base = scoring.confidence_base ?? 0;
-  const final = scoring.confidence_score ?? 0;
-  const docks = scoring.confidence_docks ?? [];
-  const band = scoring.confidence_band ?? '';
+/** `<Axis>: <value>` — the line that tells a reader which High they are looking at. */
+function AxisHeading({ axis, value, testId }: { axis: string; value: string; testId: string }) {
+  return (
+    <Text size="sm" fw={600} data-testid={testId}>{`${axis}: ${value}`}</Text>
+  );
+}
 
-  const cutoff = terminalBands.has(band)
-    ? 'set by the validation verdict, not by a score cutoff'
-    : engine
-      ? cutoffLine(band, engine.confidence.cutoffs.high, engine.confidence.cutoffs.medium)
-      : '';
+function Sentence({ children, testId }: { children: string; testId?: string }) {
+  return <Text size="xs" c="dimmed" data-testid={testId}>{children}</Text>;
+}
 
+// --- The default view, per axis -------------------------------------------
+
+function PrioritySummary({ scoring }: { scoring: Scoring }) {
+  const meta = priorityMeta(scoring.priority_tier);
+  const words = priorityWords(scoring.severity_band, scoring.confidence_band);
   return (
     <>
-      {scoring.confidence_reason && (
-        <Text size="xs" c="dimmed">{scoring.confidence_reason}</Text>
-      )}
-
-      <Row label="Validation verdict" value={formatScore(base)} testId="scoring-base" />
-
-      {docks.map((dock, i) => (
-        <Group key={`${dock.code}-${i}`} justify="space-between" gap="xs" wrap="nowrap" align="flex-start">
-          <Text size="xs" c="dimmed" style={{ flex: 1 }}>{dock.label}</Text>
-          <Text size="xs" fw={600} c="red" data-testid={`scoring-dock-${dock.code}`}>
-            {formatDock(dock.amount)}
-          </Text>
-        </Group>
-      ))}
-
-      <Divider />
-      <Row label={meta.label} value={formatScore(final)} testId="scoring-final" strong />
-
-      {/* Omitted, not faked, when the engine that scored this document is not
-          one this API knows — which is what a dashboard newer than its API, or
-          older than its agent, will see. */}
-      {cutoff !== '' && (
-        <Text size="xs" c="dimmed" data-testid="scoring-cutoff">{cutoff}</Text>
-      )}
+      <AxisHeading axis="Priority" value={meta.label} testId="priority-heading" />
+      <Sentence testId="priority-words">{words || meta.gloss}</Sentence>
     </>
   );
 }
 
-// SeveritySection renders the severity derivation: magnitude → × weight →
-// final → the cutoff crossed, with the checked figure behind the number shown.
-//
-// Two figures can appear, and the second line is the one that explains the
-// case a reader would otherwise read as a bug: a finding with a grounded $2.4M
-// banded Medium off a 4% share. Amount bands are a per-business threshold and
-// ship unconfigured, so the amount is the money at stake and the share is what
-// ranked it. Saying both is the only honest rendering of that.
-function SeveritySection({ scoring, engine }: { scoring: Scoring; engine?: ScoringEngine }) {
+function SeveritySummary({ scoring, analysisArea }: { scoring: Scoring; analysisArea?: string }) {
+  const meta = severityMeta(scoring.severity_band);
+  const driver = severityWords(scoring.severity_driver);
+  const weight = weightWords(scoring.area_weight, scoring.weight_source, analysisArea);
+  return (
+    <>
+      <AxisHeading axis="Severity" value={meta.short} testId="severity-heading" />
+      <Sentence testId="severity-words">{driver || meta.gloss}</Sentence>
+      {weight !== '' && <Sentence testId="severity-weight-words">{weight}</Sentence>}
+    </>
+  );
+}
+
+function ConfidenceSummary({ scoring }: { scoring: Scoring }) {
+  const meta = confidenceMeta(scoring.confidence_band);
+  const words = confidenceWords(scoring.confidence_band);
+  const docks = dockWords(scoring.confidence_docks);
+  return (
+    <>
+      <AxisHeading axis="Confidence" value={meta.short} testId="confidence-heading" />
+      {words !== '' && <Sentence testId="confidence-words">{words}</Sentence>}
+      {docks.map((d, i) => (
+        <Sentence key={i} testId={`confidence-dock-words-${i}`}>{d}</Sentence>
+      ))}
+    </>
+  );
+}
+
+// --- The derivation, per axis, inside the disclosure ----------------------
+
+function SeverityDerivation({ scoring, engine, reason }: {
+  scoring: Scoring;
+  engine?: ScoringEngine;
+  reason: boolean;
+}) {
   const meta = severityMeta(scoring.severity_band);
   const magnitude = scoring.magnitude_score ?? 0;
   const weight = scoring.area_weight ?? 1;
@@ -125,37 +155,38 @@ function SeveritySection({ scoring, engine }: { scoring: Scoring; engine?: Scori
   const unquantified = notQuantified(driver);
 
   // engine?.severity rather than engine.severity, and the difference is a
-  // crash. An API from before this axis shipped serves engine version 1 with
-  // a confidence object and nothing else -- and version 1 is what this
-  // build's own documents carry, so the lookup by version matches it and
-  // returns an engine whose severity calibration is simply absent. Missing
-  // calibration costs the lines that depend on it and nothing else, which is
-  // the same contract the confidence cutoff line already honoured.
+  // crash. An API from before this axis shipped serves engine version 1 with a
+  // confidence object and nothing else -- and version 1 is what this build's
+  // own documents carry, so the lookup by version matches it and returns an
+  // engine whose severity calibration is simply absent. Missing calibration
+  // costs the lines that depend on it and nothing else.
   const severityCfg = engine?.severity;
   const cutoff = severityCfg
-    ? cutoffLine(scoring.severity_band ?? '', severityCfg.cutoffs.high, severityCfg.cutoffs.medium)
+    ? cutoffWords(meta.short, scoring.severity_band ?? '', severityCfg.cutoffs.high, severityCfg.cutoffs.medium)
     : '';
 
-  const weightSource = scoring.weight_source;
-  const weightWords = weightSource?.kind === 'category' && weightSource.category
-    ? `× ${weight} weight (${weightSource.category})`
-    : weightSource?.kind === 'area_override'
-      ? `× ${weight} weight (set for this area)`
-      : `× ${weight} weight (default)`;
+  // The product the clamp held back, and the cap it was held to. Both are
+  // shown only when the clamp actually applied: `severity_score` is the
+  // stored number in every case, so the row can never disagree with the band
+  // beside it, and the product appears only to explain why it is lower than
+  // the multiplication suggests.
+  const product = magnitude * weight;
+  const clamped = product > 1 + 1e-9;
+  const weightLabel = weight === 1
+    ? ''
+    : `× ${weight}${scoring.weight_source?.category ? ` (${scoring.weight_source.category})` : ''}`;
 
   return (
     <>
-      {scoring.severity_reason && (
-        <Text size="xs" c="dimmed" data-testid="severity-reason">{scoring.severity_reason}</Text>
+      {reason && scoring.severity_reason && (
+        <Sentence testId="severity-reason">{scoring.severity_reason}</Sentence>
       )}
-
       <Row
         label={unquantified ? 'Area baseline — not quantified' : 'Magnitude'}
         value={magnitude.toFixed(2)}
         testId="severity-magnitude"
         dimmed={unquantified}
       />
-
       {driver?.figure && (
         <Row
           label={driver.kind === 'amount' ? 'From the checked amount' : 'From the checked share'}
@@ -168,59 +199,121 @@ function SeveritySection({ scoring, engine }: { scoring: Scoring; engine?: Scori
           rather than as what banded the magnitude. With amount bands
           unconfigured these are usually two different figures. */}
       {driver?.amount && driver.amount.figure_id !== driver.figure?.figure_id && (
-        <Row
-          label="Amount at stake"
-          value={figureWords(driver.amount)}
-          testId="severity-amount"
-          dimmed
-        />
+        <Row label="Amount at stake" value={figureWords(driver.amount)} testId="severity-amount" dimmed />
       )}
-      {/* Why a grounded amount did not set the band. Two different
-          sentences, because there are two different outcomes and one wording
-          for both contradicted the line above it: a share-banded document was
-          ranked on its share, and a baseline one was ranked on nothing. */}
+      {/* Why a grounded amount did not set the band. Two different sentences,
+          because there are two different outcomes and one wording for both
+          contradicted the line above it: a share-banded document was ranked
+          on its share, and a baseline one was ranked on nothing. */}
       {severityCfg && severityCfg.amount_bands.length === 0 && driver?.amount
         && driver.kind === 'share' && (
-        <Text size="xs" c="dimmed" data-testid="severity-no-amount-bands">
+        <Sentence testId="severity-no-amount-bands">
           No amount thresholds are configured, so the band comes from the share.
-        </Text>
+        </Sentence>
       )}
       {severityCfg && severityCfg.amount_bands.length === 0 && driver?.amount
         && driver.kind === 'baseline' && (
-        <Text size="xs" c="dimmed" data-testid="severity-no-amount-bands">
+        <Sentence testId="severity-no-amount-bands">
           No amount thresholds are configured and this finding states no share, so
           nothing could rank the amount and the area baseline applies.
-        </Text>
+        </Sentence>
       )}
-
-      <Text size="xs" c="dimmed" data-testid="severity-weight">{weightWords}</Text>
-
-      <Divider />
-      <Row label={meta.label} value={final.toFixed(2)} testId="severity-final" strong />
-
-      {cutoff !== '' && (
-        <Text size="xs" c="dimmed" data-testid="severity-cutoff">{cutoff}</Text>
+      {weightLabel !== '' && (
+        <Row
+          label={weightLabel}
+          value={clamped ? `= ${product.toFixed(2)}` : ''}
+          note={clamped ? `capped at ${final.toFixed(2)}` : undefined}
+          testId="severity-weight"
+          noteTestId="severity-cap"
+          dimmed
+        />
       )}
+      <Row
+        label={`${meta.short} severity score`}
+        value={final.toFixed(2)}
+        note={cutoff !== '' ? cutoff : undefined}
+        testId="severity-final"
+        noteTestId="severity-cutoff"
+        strong
+      />
     </>
   );
 }
 
-// PrioritySection renders the matrix cell and the two bands that selected it.
-//
-// No arithmetic, because priority stores none: the cell is recomputable from
-// the two bands, which is exactly what a reader is being shown. The sort score
-// is deliberately absent — it is a key, not a judgement.
-function PrioritySection({ scoring }: { scoring: Scoring }) {
-  const meta = priorityMeta(scoring.priority_tier, scoring.confidence_band);
-  const cell = matrixCellWords(scoring.severity_band, scoring.confidence_band);
+function ConfidenceDerivation({ scoring, engine, reason }: {
+  scoring: Scoring;
+  engine?: ScoringEngine;
+  reason: boolean;
+}) {
+  const meta = confidenceMeta(scoring.confidence_band);
+  const base = scoring.confidence_base ?? 0;
+  const final = scoring.confidence_score ?? 0;
+  const docks = scoring.confidence_docks ?? [];
+  const band = scoring.confidence_band ?? '';
+
+  const cutoff = terminalBands.has(band)
+    ? 'set by the validation verdict, not by a score cutoff'
+    : engine
+      ? cutoffWords(meta.short, band, engine.confidence.cutoffs.high, engine.confidence.cutoffs.medium)
+      : '';
 
   return (
     <>
-      <Text size="xs" fw={700} data-testid="priority-label">{meta.label}</Text>
-      <Text size="xs" c="dimmed">{meta.gloss}</Text>
-      {cell !== '' && (
-        <Text size="xs" data-testid="priority-cell">{cell}</Text>
+      {reason && scoring.confidence_reason && (
+        <Sentence testId="confidence-reason">{scoring.confidence_reason}</Sentence>
       )}
+      <Row label="Validation verdict" value={formatScore(base)} testId="scoring-base" />
+      {docks.map((dock, i) => (
+        <Group key={`${dock.code}-${i}`} justify="space-between" gap="xs" wrap="nowrap" align="flex-start">
+          <Text size="xs" c="dimmed" style={{ flex: 1 }}>{dock.label}</Text>
+          <Text size="xs" fw={600} c="red" data-testid={`scoring-dock-${dock.code}`}>
+            {formatDock(dock.amount)}
+          </Text>
+        </Group>
+      ))}
+      <Row
+        label={`${meta.short} confidence score`}
+        value={formatScore(final)}
+        note={cutoff !== '' ? cutoff : undefined}
+        testId="scoring-final"
+        noteTestId="scoring-cutoff"
+        strong
+      />
+    </>
+  );
+}
+
+// PriorityDerivation is the matrix cell, and there is no arithmetic under it:
+// priority stores none. The cell is recomputable from the two bands, which is
+// exactly what a reader opening this is being shown. The sort score is
+// deliberately absent — it is a key, not a judgement.
+function PriorityDerivation({ scoring }: { scoring: Scoring }) {
+  const cell = matrixCellWords(scoring.severity_band, scoring.confidence_band);
+  if (cell === '') return null;
+  return <Sentence testId="priority-cell">{cell}</Sentence>;
+}
+
+// --- The two shapes -------------------------------------------------------
+
+// The derivation is MOUNTED on open rather than collapsed, and that is the
+// difference between the requirement holding and only looking as though it
+// does. A Mantine Collapse animates a height and leaves its children in the
+// DOM, so a closed card would still carry every number it is not supposed to
+// state -- invisible to a reader, present to a screen reader, and not actually
+// absent. Nobody asked for the animation.
+function Disclosure({ children }: { children: React.ReactNode }) {
+  const [open, { toggle }] = useDisclosure(false);
+  return (
+    <>
+      <UnstyledButton onClick={toggle} data-testid="scoring-disclosure" aria-expanded={open}>
+        <Group gap={4} wrap="nowrap">
+          {open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+          <Text size="xs" c="dimmed" fw={500}>
+            {open ? 'Hide the calculation' : 'Show the calculation'}
+          </Text>
+        </Group>
+      </UnstyledButton>
+      {open && <Stack gap={6} mt={6}>{children}</Stack>}
     </>
   );
 }
@@ -228,9 +321,16 @@ function PrioritySection({ scoring }: { scoring: Scoring }) {
 export function ScoringBreakdown({
   scoring,
   axis = 'confidence',
+  analysisArea,
 }: {
   scoring: Scoring;
   axis?: ScoringAxis;
+  /**
+   * The finding's analysis-area id, where the caller has one. Only the weight
+   * sentence uses it, and only for an area override — the stored scoring block
+   * says an area set its own weight but never which area.
+   */
+  analysisArea?: string;
 }) {
   const engines = useScoringEngines();
   const engine = engineFor(engines, scoring.engine_version);
@@ -241,27 +341,48 @@ export function ScoringBreakdown({
   const hasSeverity = scoring.severity_band != null;
   const hasPriority = scoring.priority_tier != null;
 
-  const showConfidence = axis === 'confidence' || axis === 'all';
-  const showSeverity = (axis === 'severity' || axis === 'all') && hasSeverity;
-  const showPriority = (axis === 'priority' || axis === 'all') && hasPriority;
+  const all = axis === 'all';
+  const showConfidence = axis === 'confidence' || all;
+  const showSeverity = (axis === 'severity' || all) && hasSeverity;
+  const showPriority = (axis === 'priority' || all) && hasPriority;
 
   return (
     <Stack gap={6} style={{ minWidth: 260, maxWidth: 420 }}>
-      <Text size="sm" fw={600}>How this was scored</Text>
+      {all && <Text size="sm" fw={600}>How this was scored</Text>}
 
-      {showPriority && <PrioritySection scoring={scoring} />}
+      {showPriority && <PrioritySummary scoring={scoring} />}
+      {showSeverity && <SeveritySummary scoring={scoring} analysisArea={analysisArea} />}
+      {showConfidence && <ConfidenceSummary scoring={scoring} />}
 
-      {showPriority && (showSeverity || showConfidence) && <Divider />}
-
-      {showSeverity && <SeveritySection scoring={scoring} engine={engine} />}
-
-      {showSeverity && showConfidence && <Divider />}
-
-      {showConfidence && <ConfidenceSection scoring={scoring} engine={engine} />}
-
-      <Text size="xs" c="dimmed" data-testid="scoring-engine">
-        Scoring engine v{scoring.engine_version}
-      </Text>
+      <Disclosure>
+        {showSeverity && (
+          <>
+            {all && <Text size="xs" fw={600}>Severity</Text>}
+            <SeverityDerivation scoring={scoring} engine={engine} reason={all} />
+          </>
+        )}
+        {showSeverity && showConfidence && <Divider />}
+        {showConfidence && (
+          <>
+            {all && <Text size="xs" fw={600}>Confidence</Text>}
+            <ConfidenceDerivation scoring={scoring} engine={engine} reason={all} />
+          </>
+        )}
+        {showPriority && (showSeverity || showConfidence) && <Divider />}
+        {showPriority && (
+          <>
+            {all && <Text size="xs" fw={600}>Priority</Text>}
+            <PriorityDerivation scoring={scoring} />
+          </>
+        )}
+        {/* Build metadata, and only where someone might need it: the detail
+            page. A hover is read by someone deciding what to act on. */}
+        {all && (
+          <Text size="xs" c="dimmed" data-testid="scoring-engine">
+            Scoring engine v{scoring.engine_version}
+          </Text>
+        )}
+      </Disclosure>
     </Stack>
   );
 }

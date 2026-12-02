@@ -24,6 +24,7 @@ export function SeverityBadge({
   size = 'sm',
   showDriver = true,
   labelForm = 'full',
+  analysisArea,
 }: {
   scoring: Scoring;
   size?: 'xs' | 'sm' | 'md';
@@ -32,6 +33,8 @@ export function SeverityBadge({
   showDriver?: boolean;
   /** `short` drops the axis word for a surface that already names it. */
   labelForm?: 'full' | 'short';
+  /** Passed to the breakdown, which names the area an override weighted. */
+  analysisArea?: string;
 }) {
   const meta = severityMeta(scoring.severity_band);
   const driver = driverSummary(scoring.severity_driver);
@@ -71,7 +74,7 @@ export function SeverityBadge({
         </span>
       </HoverCard.Target>
       <HoverCard.Dropdown>
-        <ScoringBreakdown scoring={scoring} axis="severity" />
+        <ScoringBreakdown scoring={scoring} axis="severity" analysisArea={analysisArea} />
       </HoverCard.Dropdown>
     </HoverCard>
   );

@@ -582,7 +582,8 @@ function InsightRow({ insight, projectId, runId, idx, isRead, feedback, onFeedba
         <PriorityCell scoring={insight.evidence_scoring} />
       </td>
       <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
-        <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} labelForm="short" />
+        <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} labelForm="short"
+          analysisArea={insight.analysis_area} />
       </td>
       <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
         <AreaBadge area={insight.analysis_area} />

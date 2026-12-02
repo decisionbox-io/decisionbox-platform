@@ -89,6 +89,17 @@ async function flushCalibration() {
   });
 }
 
+// Every number is behind "Show the calculation" now (#527 R2): the default
+// card is an answer, and the derivation is one click in. A test that asserts
+// on the arithmetic opens it first; one that asserts the default card is quiet
+// does not.
+async function openCalculation(within?: HTMLElement) {
+  const control = within
+    ? await waitFor(() => within.querySelector('[data-testid="scoring-disclosure"]') as HTMLElement)
+    : await screen.findByTestId('scoring-disclosure');
+  await userEvent.click(control);
+}
+
 describe('the confidence band', () => {
   it.each([
     ['high', 'High confidence'],
@@ -168,22 +179,53 @@ describe('a legacy document', () => {
 });
 
 describe('the "How this was scored" breakdown', () => {
-  // The reason is rendered verbatim off the document — the dashboard holds no
-  // second wording for it. Asserted here because this is where it now lives.
-  it('states the reason verbatim, with no second wording', async () => {
-    wrap(<ConfidenceCell scoring={scored({ confidence_band: 'high', confidence_reason: 'REASON-FROM-THE-ENGINE' })} confidence={0.95} />);
-    await userEvent.hover(screen.getByTestId('confidence-band'));
-    expect(await screen.findByText('REASON-FROM-THE-ENGINE')).toBeInTheDocument();
+  // The engine's own reason is rendered verbatim -- the dashboard holds no
+  // second wording for it -- inside the disclosure, and on the DETAIL shape
+  // only. A hover is opened by someone deciding whether to care, and the
+  // engine's sentence is written for someone reading the arithmetic.
+  it('states the reason verbatim on the detail card, inside the calculation', async () => {
+    wrap(<ScoringBreakdown scoring={scored({ confidence_band: 'high', confidence_reason: 'REASON-FROM-THE-ENGINE' })} axis="all" />);
+    expect(screen.queryByText('REASON-FROM-THE-ENGINE')).not.toBeInTheDocument();
+    await openCalculation();
+    expect(screen.getByText('REASON-FROM-THE-ENGINE')).toBeInTheDocument();
+    await flushCalibration();
   });
 
-  it('shows base, every dock with its amount, the final, the cutoff crossed and the engine version', async () => {
+  it('keeps the reason and the engine version out of a hover entirely', async () => {
+    wrap(<ScoringBreakdown scoring={scored({ confidence_reason: 'REASON-FROM-THE-ENGINE' })} axis="confidence" />);
+    await openCalculation();
+    expect(screen.queryByText('REASON-FROM-THE-ENGINE')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('scoring-engine')).not.toBeInTheDocument();
+    // The arithmetic is there, which is what makes the two absences a choice
+    // rather than a card that failed to render.
+    expect(screen.getByTestId('scoring-base')).toHaveTextContent('80%');
+    await flushCalibration();
+  });
+
+  it('answers the axis question on the default card, with no engine quantity on it', async () => {
+    wrap(<ScoringBreakdown scoring={scored({ confidence_band: 'medium' })} axis="confidence" />);
+    expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Medium');
+    expect(screen.getByTestId('confidence-words'))
+      .toHaveTextContent('We re-ran this finding\'s claims against your warehouse rows and most of them agreed.');
+    // Two figure docks, counted as figures and nothing else.
+    expect(screen.getByTestId('confidence-dock-words-0'))
+      .toHaveTextContent('2 of the figures it cites could not be confirmed.');
+
+    for (const id of ['scoring-base', 'scoring-final', 'scoring-cutoff', 'scoring-engine']) {
+      expect(screen.queryByTestId(id)).not.toBeInTheDocument();
+    }
+    expect(screen.getByTestId('scoring-disclosure')).toHaveTextContent('Show the calculation');
+    await flushCalibration();
+  });
+
+  it('shows base, every dock with its amount, the final and the cutoff crossed', async () => {
     wrap(<ScoringBreakdown scoring={scored({})} />);
+    await openCalculation();
 
     expect(screen.getByTestId('scoring-base')).toHaveTextContent('80%');
     expect(screen.getByTestId('scoring-dock-refuted_arithmetic')).toHaveTextContent('−10');
     expect(screen.getByTestId('scoring-dock-unresolved_figure')).toHaveTextContent('−5');
     expect(screen.getByTestId('scoring-final')).toHaveTextContent('65%');
-    expect(screen.getByTestId('scoring-engine')).toHaveTextContent('v1');
 
     // Each dock's own label, rendered verbatim rather than re-worded here.
     expect(screen.getByText("A number's own arithmetic does not reproduce it")).toBeInTheDocument();
@@ -198,6 +240,7 @@ describe('the "How this was scored" breakdown', () => {
   it('adds up: base minus every displayed dock equals the displayed final', async () => {
     const scoring = scored({});
     wrap(<ScoringBreakdown scoring={scoring} />);
+    await openCalculation();
 
     const pct = (id: string) => Number(screen.getByTestId(id).textContent!.replace('%', ''));
     const dockPoints = (scoring.confidence_docks ?? []).reduce((sum, d) => {
@@ -216,6 +259,7 @@ describe('the "How this was scored" breakdown', () => {
         confidence_band: band as Scoring['confidence_band'],
         confidence_base: 0.25, confidence_score: 0.25, confidence_docks: undefined,
       })} />);
+      await openCalculation();
       // Present without waiting for the calibration: a terminal band's line
       // needs no cutoff from the API.
       expect(screen.getByTestId('scoring-cutoff')).toHaveTextContent(/validation verdict/);
@@ -226,7 +270,8 @@ describe('the "How this was scored" breakdown', () => {
 
   it('omits only the cutoff line when the engine that scored the document is unknown to this API', async () => {
     // A document scored by a newer agent than the API serving the page.
-    wrap(<ScoringBreakdown scoring={scored({ engine_version: 7 })} />);
+    wrap(<ScoringBreakdown scoring={scored({ engine_version: 7 })} axis="all" />);
+    await openCalculation();
 
     await waitFor(() => {
       expect(api.getScoringEngines).toHaveBeenCalled();
@@ -241,6 +286,7 @@ describe('the "How this was scored" breakdown', () => {
   it('omits only the cutoff line when the calibration cannot be fetched at all', async () => {
     (api.getScoringEngines as jest.Mock).mockRejectedValue(new Error('older API'));
     wrap(<ScoringBreakdown scoring={scored({})} />);
+    await openCalculation();
 
     await waitFor(() => {
       expect(api.getScoringEngines).toHaveBeenCalled();
@@ -253,6 +299,7 @@ describe('the "How this was scored" breakdown', () => {
     wrap(<ScoringBreakdown scoring={scored({
       confidence_band: 'high', confidence_base: 0.95, confidence_score: 0.95, confidence_docks: undefined,
     })} />);
+    await openCalculation();
     expect(screen.getByTestId('scoring-base')).toHaveTextContent('95%');
     expect(screen.getByTestId('scoring-final')).toHaveTextContent('95%');
     expect(screen.queryByTestId(/^scoring-dock-/)).not.toBeInTheDocument();
@@ -267,6 +314,9 @@ describe('the "How this was scored" breakdown', () => {
         <ScoringBreakdown scoring={scored({})} />
       </>,
     );
+    for (const control of screen.getAllByTestId('scoring-disclosure')) {
+      await userEvent.click(control);
+    }
     await waitFor(() => {
       expect(screen.getAllByTestId('scoring-cutoff').length).toBe(3);
     });
@@ -276,6 +326,8 @@ describe('the "How this was scored" breakdown', () => {
   it('opens from the band itself', async () => {
     wrap(<ConfidenceCell scoring={scored({})} confidence={0.65} />);
     await userEvent.hover(screen.getByTestId('confidence-band'));
+    expect(await screen.findByTestId('confidence-heading')).toHaveTextContent('Confidence: Medium');
+    await openCalculation();
     await waitFor(() => {
       expect(screen.getByTestId('scoring-final')).toHaveTextContent('65%');
     });

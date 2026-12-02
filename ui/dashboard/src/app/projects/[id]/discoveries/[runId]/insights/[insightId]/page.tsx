@@ -215,7 +215,8 @@ export default function InsightDetailPage() {
           <Title order={2}>{insight.name}</Title>
         </Group>
         <Group gap="xs">
-          <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} />
+          <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity}
+            analysisArea={insight.analysis_area} />
           <PriorityCell scoring={insight.evidence_scoring} />
           <Badge variant="outline">{insight.analysis_area}</Badge>
           {insightDatasources.map((ds) => (
@@ -278,7 +279,8 @@ export default function InsightDetailPage() {
                   behind both. A document from before the scorer existed shows
                   its stored word marked legacy instead — nothing is
                   recalculated. */}
-              <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} size="md" />
+              <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} size="md"
+                analysisArea={insight.analysis_area} />
             </div>
             <div>
               <Text size="xs" c="dimmed">Confidence</Text>
@@ -320,7 +322,8 @@ export default function InsightDetailPage() {
             reached. */}
         {insight.evidence_scoring && (
           <Card withBorder p="lg" data-testid="scoring-card">
-            <ScoringBreakdown scoring={insight.evidence_scoring} axis="all" />
+            <ScoringBreakdown scoring={insight.evidence_scoring} axis="all"
+              analysisArea={insight.analysis_area} />
           </Card>
         )}
 
