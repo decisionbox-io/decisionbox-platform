@@ -437,3 +437,29 @@ describe('DefaultLayerModel — the reload control is withheld when nothing can 
     expect(screen.queryByRole('button', { name: RELOAD })).not.toBeInTheDocument();
   });
 });
+
+// --- review round 22 --------------------------------------------------
+
+// The reload control answered one question and a half: is there anything to
+// choose from, OR did the last fetch report an error. The error belongs to
+// the FETCHED list while what is on screen may be a discovery — so the
+// button appeared beside a perfectly good list, and succeeding stored a list
+// modelsFor does not return, which made the control vanish without the
+// models changing.
+describe('DefaultLayerModel — no reload beside a list that is already usable', () => {
+  it('withholds it when a discovery is answering, whatever the fetch said', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
+      // What the API returns when upstream discovery failed: a 200, rows it
+      // could only take from the catalogue, and the error beside them.
+      models: [{ id: 'catalogue-only', name: 'Catalogue', source: 'catalogue', dispatchable: true }],
+      live_error: 'upstream listing failed',
+    });
+    renderCard({ discoveredModels: { [connectionKeyFor(ENTRY)]: LIVE } });
+    await act(async () => {});
+
+    // The discovered list is what the picker is offering.
+    expect((await screen.findByLabelText('Model')).getAttribute('data-models'))
+      .toBe('big-200k,small-8k');
+    expect(screen.queryByRole('button', { name: /Reload models/i })).not.toBeInTheDocument();
+  });
+});

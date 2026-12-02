@@ -1755,3 +1755,102 @@ describe('useLLMConfig — a seeded row from an API that does not say which half
     expect(api.updateProject).not.toHaveBeenCalled();
   });
 });
+
+// --- review round 22 --------------------------------------------------
+
+// onSaved is not a record of what the server holds — it is a consumer being
+// told the save succeeded. Firing it from the reconciliation, which runs
+// whatever happened, told a wizard to advance on a save that returned false;
+// and the step it advanced past was the one holding the credential draft the
+// retry needs.
+describe('useLLMConfig.save — a consumer is told only about a save that succeeded', () => {
+  it('withholds onSaved when a credential write fails', async () => {
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const onSaved = jest.fn();
+    (api.getProjectLLMConfig as jest.Mock).mockResolvedValue(CONFIGURED);
+    const hook = renderHook(() => useLLMConfig('p1', onSaved));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-key' })),
+      );
+    });
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+
+    expect(ok).toBe(false);
+    expect(onSaved).not.toHaveBeenCalled();
+    // But the configuration IS recorded, which is what lets the retry be a
+    // retry rather than a 409 and a reload.
+    expect(hook.result.current.configured).toBe(true);
+    expect(hook.result.current.credentialsPending).toContain('default');
+  });
+
+  it('calls it once the credentials are stored too', async () => {
+    const onSaved = jest.fn();
+    (api.getProjectLLMConfig as jest.Mock).mockResolvedValue(CONFIGURED);
+    const hook = renderHook(() => useLLMConfig('p1', onSaved));
+    await waitFor(() => expect(hook.result.current.loading).toBe(false));
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-key' })),
+      );
+    });
+
+    await act(async () => { await hook.result.current.save(); });
+
+    expect(onSaved).toHaveBeenCalledTimes(1);
+  });
+});
+
+// A layer switched to another connection mid-save can land on the same model
+// id. Comparing ids alone called that a settled write, so a choice made with
+// a draft key lost its provenance and outlived the key.
+describe('useLLMConfig.save — provenance survives a provider switch mid-save', () => {
+  it('keeps it when the model id matches but the connection does not', async () => {
+    let release: (v: unknown) => void = () => {};
+    (api.updateProject as jest.Mock).mockImplementation(() => new Promise((res) => {
+      release = () => res({ id: 'p1', llm_config_revision: 2 });
+    }));
+    const hook = await loadedWith({
+      ...CONFIGURED,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: { region: 'eu-west-1' } },
+      ],
+      layer_models: {
+        default: { provider_id: 'default', model: 'opus' },
+        exploration: { provider_id: 'default', model: 'shared-id' },
+      },
+    });
+
+    let saving: Promise<boolean> | undefined;
+    act(() => { saving = hook.result.current.save(); });
+    await waitFor(() => expect(api.updateProject).toHaveBeenCalled());
+
+    // Mid-save: a key typed on the OTHER connection, and the layer moved to
+    // it — landing on a model with the same id the write carried.
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => (
+        f.id === 'cheap' ? { ...f, apiKey: 'typed-on-cheap' } : f
+      )));
+    });
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        exploration: { provider_id: 'cheap', model: 'shared-id' },
+      });
+    });
+    await act(async () => { release({}); await saving; });
+
+    // Discarding that key takes the choice made under it.
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => (
+        f.id === 'cheap' ? { ...f, apiKey: '' } : f
+      )));
+    });
+
+    expect(hook.result.current.layerModels['exploration']?.model).toBe('');
+  });
+});

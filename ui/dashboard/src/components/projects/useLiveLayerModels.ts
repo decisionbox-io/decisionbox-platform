@@ -145,10 +145,6 @@ export function useLiveLayerModels({
   // Declared here, beside the request cache it guards, because
   // loadModelsFor reads it to drop a response a save has overtaken.
   const savedGenerationRef = useRef(savedGeneration);
-  // The live_error the API returns with a 200 and catalogue-only rows when
-  // upstream discovery failed. Kept so the picker can say so and offer a
-  // retry rather than looking deliberately empty.
-  const [liveErrors, setLiveErrors] = useState<Record<string, string | null>>({});
   // What this hook auto-filled, per layer, so switching models refreshes a
   // value it put there and never one the operator typed.
   const autofilledRef = useRef<Record<string, { max_input_tokens?: string; max_output_tokens?: string }>>({});
@@ -227,7 +223,6 @@ export function useLiveLayerModels({
       const resp = await api.listLiveLLMModelsForProvider(projectId, body);
       if (savedGenerationRef.current !== generation) return;
       setLiveByEntry((prev) => ({ ...prev, [key]: resp.models }));
-      setLiveErrors((prev) => ({ ...prev, [key]: resp.live_error ?? null }));
     } catch {
       // A failure is not a verdict for the session. An entry the user has
       // just added is not on the server yet, so this 404s — and leaving it
@@ -302,9 +297,13 @@ export function useLiveLayerModels({
    * a transient upstream failure left an empty picker that looked
    * deliberately empty.
    */
+  // One question: is there anything here to choose from. Not "and was there
+  // an error", because the error belongs to the FETCHED list while what is
+  // on screen may be a discovery — so a reload was offered beside a good
+  // list, and succeeding stored a list modelsFor does not return, which made
+  // the control vanish without the models changing.
   const needsReload = (entryId: string, layer = DEFAULT_LAYER) =>
-    !hasUpstreamRows(modelsFor(entryId, layer))
-    || Boolean(liveErrors[cacheKeyFor(entryId, layer)]);
+    !hasUpstreamRows(modelsFor(entryId, layer));
 
   /**
    * selectModel sets a layer's model and prefills the token limits from what
@@ -387,7 +386,6 @@ export function useLiveLayerModels({
     // list on screen until the new probe landed, so a model it cannot
     // access could be picked in between.
     setLiveByEntry({});
-    setLiveErrors({});
   }
 
   /**

@@ -376,18 +376,23 @@ export function LayerModelsPanel({
       </Stack>
 
       {/*
-        * An override cannot be written without a default pair: the row would
-        * name an entry the server may not have, and the API requires a
-        * default row. So this says where to start rather than offering
-        * controls whose save the server would refuse.
+        * An override cannot be SAVED here without a stored default pair: the
+        * row would name an entry the server may not have, and the API
+        * requires a default row. It can be drafted, though, and the combined
+        * save on the other tab writes both halves — which this has to say,
+        * because there is one configuration that cannot be saved any other
+        * way. A reasoning-class default is refused for table descriptions,
+        * so such a project's FIRST save needs the override that this notice
+        * used to send people away from, back to the save that just failed.
         */}
       {awaitingDefault && (
         <Alert color="blue" icon={<IconAlertCircle size={16} />}>
           <Stack gap="xs" align="flex-start">
             <Text size="sm">
-              Choose a connection and a default model under <b>LLM Providers</b>
-              {' '}first. A layer can only be given its own model once the
-              project has a default to override.
+              The default pair is set with its connection under <b>LLM
+              Providers</b>, and saving it there stores anything you choose
+              here along with it. You can set a layer&apos;s own model now —
+              this tab gets its own save once a default is stored.
             </Text>
             {onEditDefault && (
               <Button size="xs" variant="light" onClick={onEditDefault}>

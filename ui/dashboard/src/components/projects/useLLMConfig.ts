@@ -501,7 +501,12 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     setPickedUnderDraft((prev) => {
       const out = { ...prev };
       for (const [layer, row] of Object.entries(next)) {
-        if (layerModels[layer]?.model === row.model) continue;
+        // The whole pair decides whether this is a new CHOICE, for the same
+        // reason the forget below compares both: a row moved to another
+        // connection can land on the same model id, and that is a different
+        // choice made against a different endpoint.
+        const was = layerModels[layer];
+        if (was?.model === row.model && was?.provider_id === row.provider_id) continue;
         const id = row.provider_id || DEFAULT_LLM_PROVIDER_ID;
         const draft = entryForms.find((f) => f.id === id)?.apiKey;
         out[layer] = Boolean(row.model) && Boolean(draft);
@@ -520,8 +525,15 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
    * and the other tab is editable while it runs.
    */
   const forgetDraftChoicesWritten = useCallback((written: Record<string, LayerModel>) => {
+    // The whole pair, not the model alone: a layer switched to another
+    // connection mid-save can land on the same model id, and comparing ids
+    // called that a settled write — so a choice made with a draft key lost
+    // its provenance and outlived the key.
     const settled = Object.entries(written)
-      .filter(([layer, row]) => layerModelsRef.current[layer]?.model === row.model)
+      .filter(([layer, row]) => {
+        const now = layerModelsRef.current[layer];
+        return now?.model === row.model && now?.provider_id === row.provider_id;
+      })
       .map(([layer]) => layer);
     if (settled.length === 0) return;
     setPickedUnderDraft((prev) => {
@@ -731,7 +743,6 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // The combined save is what strips the entries, so after it no entry
       // carries a model-scoped setting.
       setEntrySettingsStored(false);
-      onSaved?.(saved);
 
       // One reconciliation of the form against what landed, not a success
       // path and a failure path.
@@ -877,6 +888,13 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       }
 
       notifications.show({ title: 'Saved', message: 'LLM configuration updated', color: 'green' });
+      // Last, and only here. Everything ABOVE records what the server now
+      // holds, which a partial save must record too — but onSaved is not a
+      // record, it is a consumer being told the save succeeded. Firing it
+      // from the reconciliation told a wizard to advance on a save that
+      // returned false, and the step it advanced past was holding the
+      // credential draft the retry needs.
+      onSaved?.(saved);
       return true;
     } catch (e: unknown) {
       notifications.show({ title: 'Error', message: (e as Error).message, color: 'red' });
