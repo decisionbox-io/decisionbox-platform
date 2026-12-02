@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The validation output-ceiling reference described the world before [#504](https://github.com/decisionbox-io/decisionbox-platform/pull/504).** `VALIDATION_VERIFIER_MAX_OUTPUT` and `VALIDATION_REFUTER_MAX_OUTPUT` were documented with defaults of `4000` and `3000`. They have not been defaults since #504: each half's per-round ceiling is derived from the model that half runs on and then bounded by a quarter of its `VALIDATION_*_TOKEN_CAP`, and those two numbers are the last-resort fallback for a model whose cap cannot be resolved. An operator reading the old rows would conclude the hardcoded ceiling that truncated reasoning-model verdicts ([#503](https://github.com/decisionbox-io/decisionbox-platform/issues/503)) was still in force, and would reach for the output knob where the envelope is usually the binding constraint.
+
+  The two `*_TOKEN_CAP` rows now say that they also bound the output ceiling, and the refuter's says what its reservation means in practice: the loop reserves the fallback out of the envelope for the forced-final verdict and requests the ceiling, so a refuter that spends its envelope gathering evidence can reach its forced final round with only the reserved 3,000 — enough for a plain verdict, not always enough for a model that bills its thinking inside `output_tokens`. Verified against a reasoning refuter on a real warehouse: raising the envelope is the fix there, and it is what the recorded `overall_reason` already tells you.
+
 ## [0.43.0] - 2026-11-30
 
 ### Added
