@@ -34,7 +34,7 @@ func TestReplayLayerReportNamesTheHalfThatRan(t *testing.T) {
 		Provider:   "bedrock",
 		Model:      "us.anthropic.claude-opus-5-5",
 		Reasoning:  true,
-	}, cfg.Refuter, true, true, capSourceCatalog)
+	}, cfg.Refuter, true, true, false, capSourceCatalog)
 
 	if got.ProviderID != "bedrock-reasoning" || got.Provider != "bedrock" || got.Model != "us.anthropic.claude-opus-5-5" {
 		t.Errorf("entry/provider/model = %q/%q/%q, want the refuter layer's own", got.ProviderID, got.Provider, got.Model)
@@ -68,7 +68,7 @@ func TestReplayLayerReportIdentifiesAnEndpoint(t *testing.T) {
 		ProviderID: "vertex-b",
 		Provider:   "vertex-ai",
 		Config:     map[string]string{llmlayer.EndpointIDConfigKey: " 4815162342 ", "base_url": "https://private"},
-	}, cfg.Verifier, true, false, capSourceGenericDefault)
+	}, cfg.Verifier, true, false, false, capSourceGenericDefault)
 	if got.EndpointID != "4815162342" {
 		t.Errorf("endpoint_id = %q, want the trimmed endpoint id", got.EndpointID)
 	}
@@ -93,12 +93,12 @@ func TestReplayLayerReportIdentifiesAnEndpoint(t *testing.T) {
 // default.
 func TestReplayLayerReportReportsTheEffectiveOptIn(t *testing.T) {
 	cfg := resolvedConfig(t, 0)
-	got := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Model: "an-alias"}, cfg.Verifier, true, true, capSourceNone)
+	got := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Model: "an-alias"}, cfg.Verifier, true, true, false, capSourceNone)
 	if got.ClientReasoningOptIn == nil || !*got.ClientReasoningOptIn {
 		t.Error("a layer whose client was set to reason must say so")
 	}
-	if got.ConfiguredOutputBoundBy != "operator" {
-		t.Errorf("configured_output_bound_by = %q, want operator — an unresolvable model cap falls back", got.ConfiguredOutputBoundBy)
+	if got.ConfiguredOutputBoundBy != "fallback" {
+		t.Errorf("configured_output_bound_by = %q, want fallback — nothing resolvable and no operator value", got.ConfiguredOutputBoundBy)
 	}
 	if got.OutputCapSource != capSourceNone {
 		t.Errorf("output_cap_source = %q, want %q", got.OutputCapSource, capSourceNone)
@@ -110,7 +110,7 @@ func TestReplayLayerReportReportsTheEffectiveOptIn(t *testing.T) {
 // budget that was never resolved from a model must not read as one that was.
 func TestReplayLayerReportMarksAHalfThatDidNotRun(t *testing.T) {
 	cfg := resolvedConfig(t, 128000)
-	got := replayLayerReport(llmlayer.LayerSpec{Provider: "bedrock", Model: "m"}, cfg.Refuter, false, false, capSourceNone)
+	got := replayLayerReport(llmlayer.LayerSpec{Provider: "bedrock", Model: "m"}, cfg.Refuter, false, false, false, capSourceNone)
 	if got.Ran {
 		t.Error("ran must be false for a half that was never built")
 	}
@@ -134,12 +134,56 @@ func TestReplayLayerReportMarksAHalfThatDidNotRun(t *testing.T) {
 	}
 }
 
+// `endpoint_id` is reported only where the provider dispatches on it. The API
+// accepts the key on any entry, so a stray one on an OpenAI or LiteLLM layer
+// would otherwise have the report claim a deployed endpoint served calls it
+// never saw.
+func TestReplayLayerReportOnlyNamesARoutedEndpoint(t *testing.T) {
+	cfg := resolvedConfig(t, 0)
+	cfgMap := map[string]string{llmlayer.EndpointIDConfigKey: "ep-1"}
+	if got := replayLayerReport(llmlayer.LayerSpec{Provider: "vertex-ai", Config: cfgMap}, cfg.Verifier, true, false, false, capSourceCatalog); got.EndpointID != "ep-1" {
+		t.Errorf("vertex-ai endpoint_id = %q, want ep-1 — it routes on it", got.EndpointID)
+	}
+	for _, provider := range []string{"openai", "litellm", "bedrock", "claude"} {
+		got := replayLayerReport(llmlayer.LayerSpec{Provider: provider, Model: "m", Config: cfgMap}, cfg.Verifier, true, false, false, capSourceCatalog)
+		if got.EndpointID != "" {
+			t.Errorf("%s reported endpoint_id %q; it dispatches to its base URL and never reads the key", provider, got.EndpointID)
+		}
+	}
+}
+
+// A ceiling nobody configured is not an operator override. outputConstraintFor
+// answers `operator` for the fallback too — right for the remedy message,
+// where that knob is what would replace it, wrong for a field claiming to say
+// what SET the ceiling.
+func TestReplayLayerReportDistinguishesTheFallback(t *testing.T) {
+	// Nothing resolvable and no override: the documented fallback applies,
+	// and ceiling == reserve is its signature.
+	cfg := resolvedConfig(t, 0)
+	got := replayLayerReport(llmlayer.LayerSpec{Provider: "litellm", Model: "an-alias"}, cfg.Refuter, false, false, false, capSourceNone)
+	if got.ConfiguredOutputBoundBy != "fallback" {
+		t.Errorf("configured_output_bound_by = %q, want fallback — nobody configured 3,000", got.ConfiguredOutputBoundBy)
+	}
+	// An operator value that really was set still reports as the operator's.
+	t.Setenv("VALIDATION_REFUTER_MAX_OUTPUT", "900")
+	opCfg, _ := verifier.LoadConfigFromEnv()
+	operatorSet := opCfg.Refuter.MaxOutputTokens > 0
+	opCfg.ApplyModelOutputCaps(0, 0)
+	if !operatorSet {
+		t.Fatal("premise: the env value should have reached the config")
+	}
+	op := replayLayerReport(llmlayer.LayerSpec{Provider: "litellm", Model: "an-alias"}, opCfg.Refuter, true, false, true, capSourceNone)
+	if op.ConfiguredOutputBoundBy != "operator" {
+		t.Errorf("configured_output_bound_by = %q for a configured 900, want operator", op.ConfiguredOutputBoundBy)
+	}
+}
+
 // A layer override below the model's cap is what binds, so it is what the
 // report must name — not the catalogue of a model that would have allowed
 // more.
 func TestReplayLayerReportAttributesALayerOverride(t *testing.T) {
 	cfg := resolvedConfig(t, 2048)
-	got := replayLayerReport(llmlayer.LayerSpec{Provider: "bedrock", Model: "m"}, cfg.Refuter, true, false, capSourceLayerOverride)
+	got := replayLayerReport(llmlayer.LayerSpec{Provider: "bedrock", Model: "m"}, cfg.Refuter, true, false, false, capSourceLayerOverride)
 	if got.OutputCapSource != capSourceLayerOverride {
 		t.Errorf("output_cap_source = %q, want %q", got.OutputCapSource, capSourceLayerOverride)
 	}

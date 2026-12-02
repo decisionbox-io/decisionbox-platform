@@ -168,6 +168,11 @@ func run() error {
 	// differ by it need two clients or the refuter would send the
 	// verifier's setting and the replay would stop reproducing the run.
 	cfg, runCaps := verifier.LoadConfigFromEnv()
+	// Read before ApplyModelOutputCaps overwrites these with the resolved
+	// ceilings: afterwards a knob the operator set and one they did not are
+	// the same field, and the report has to tell them apart.
+	verifierOutputSet := cfg.Verifier.MaxOutputTokens > 0
+	refuterOutputSet := cfg.Refuter.MaxOutputTokens > 0
 	verifierWillRun, refuterWillRun := replayLayers(fl.mode, cfg.RefuterEnabled)
 
 	var verifierClient, refuterClient *ai.Client
@@ -314,8 +319,8 @@ func run() error {
 		// the ceiling alone cannot: a refuter switched off is never looked up
 		// at all, and an uncatalogued model is answered with a generic figure
 		// that is a guess rather than its cap.
-		VerifierLayer:  replayLayerReport(verifierSpec, cfg.Verifier, verifierClient != nil, verifierReasoning, verifierCapSource),
-		RefuterLayer:   replayLayerReport(refuterSpec, cfg.Refuter, refuterClient != nil, refuterReasoning, refuterCapSource),
+		VerifierLayer:  replayLayerReport(verifierSpec, cfg.Verifier, verifierClient != nil, verifierReasoning, verifierOutputSet, verifierCapSource),
+		RefuterLayer:   replayLayerReport(refuterSpec, cfg.Refuter, refuterClient != nil, refuterReasoning, refuterOutputSet, refuterCapSource),
 		Warehouse:      project.Warehouse.Provider + ":" + project.Warehouse.Datasets[0],
 		RefuterEnabled: cfg.RefuterEnabled,
 		RunCaps:        runCaps,
@@ -438,6 +443,44 @@ func replayModelCaps(ctx context.Context, p *countingProvider, spec llmlayer.Lay
 		source = capSourceLayerOverride
 	}
 	return out, liveReasoning, source
+}
+
+// boundByFor renders the configured constraint, distinguishing the one case
+// OutputConstraint cannot: the documented fallback.
+//
+// outputConstraintFor returns OutputBoundByOperator both when the operator set
+// a value and when nothing could be resolved and the fallback applied —
+// correct for the remedy message, where that knob is what would replace the
+// fallback, and wrong for a field claiming to say what SET the ceiling.
+//
+// operatorSet is passed in because it cannot be recovered afterwards:
+// ApplyModelOutputCaps overwrites MaxOutputTokens with the resolved figure, so
+// by the time this runs an unset knob and a set one are the same field. The
+// first attempt here inferred it from `MaxOutputTokens == MinOutputTokens`,
+// which is the fallback's shape — and also the shape of any operator value
+// below the 3,000 reserve, so a deliberate 900 reported as `fallback`. A test
+// caught it; the only honest answer is the one read before the overwrite.
+func boundByFor(mode verifier.ModeConfig, operatorSet bool) string {
+	if mode.OutputBound == verifier.OutputBoundByOperator && !operatorSet {
+		return "fallback"
+	}
+	return mode.OutputBound.String()
+}
+
+// endpointRoutingProviders are the providers that actually dispatch on
+// `endpoint_id`. The API accepts the key on any entry, so it can be present
+// on a provider that ignores it entirely — OpenAI and LiteLLM send to their
+// configured base URL and never read it — and reporting it there would claim
+// a deployed endpoint served calls it never saw.
+var endpointRoutingProviders = map[string]bool{"vertex-ai": true}
+
+// routedEndpointID returns the endpoint this layer is really dispatched to,
+// and "" for a provider that does not route on one.
+func routedEndpointID(spec llmlayer.LayerSpec) string {
+	if !endpointRoutingProviders[spec.Provider] {
+		return ""
+	}
+	return strings.TrimSpace(spec.Config[llmlayer.EndpointIDConfigKey])
 }
 
 // optInFor returns the reasoning opt-in only when a client existed to carry
@@ -935,22 +978,23 @@ type LayerReport struct {
 // replayLayerReport renders one half's resolved layer and budget.
 //
 // optIn is the EFFECTIVE reasoning setting the client was given, not one
-// probe's answer, and capSource says where the model cap came from. Both are
-// passed in rather than derived here, because both depend on decisions made
-// outside one layer: client sharing, and whether the half was looked up.
-func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, optIn bool, capSource string) LayerReport {
+// probe's answer; operatorSet is whether VALIDATION_*_MAX_OUTPUT was set
+// before the resolution overwrote it; and capSource says where the model cap
+// came from. All three are passed in rather than derived here, because none
+// can be recovered from a resolved ModeConfig.
+func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, optIn, operatorSet bool, capSource string) LayerReport {
 	return LayerReport{
 		ProviderID:              spec.ProviderID,
 		Provider:                spec.Provider,
 		Model:                   spec.Model,
-		EndpointID:              strings.TrimSpace(spec.Config[llmlayer.EndpointIDConfigKey]),
+		EndpointID:              routedEndpointID(spec),
 		Ran:                     ran,
 		ClientReasoningOptIn:    optInFor(ran, optIn),
 		TokenCap:                mode.TokenCap,
 		MaxOutputTokens:         mode.MaxOutputTokens,
 		MinOutputTokens:         mode.MinOutputTokens,
 		MaxRounds:               mode.MaxRounds,
-		ConfiguredOutputBoundBy: mode.OutputBound.String(),
+		ConfiguredOutputBoundBy: boundByFor(mode, operatorSet),
 		OutputCapSource:         capSource,
 	}
 }

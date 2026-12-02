@@ -334,8 +334,65 @@ func TestReplayModelCaps_ClampsTheOverrideToTheCatalogue(t *testing.T) {
 	}
 	// No live metadata (Bedrock does not report any), so the catalogue answers.
 	p := &countingProvider{Provider: stubProvider{}}
-	got, _, _ := replayModelCaps(context.Background(), p, spec)
+	got, _, source := replayModelCaps(context.Background(), p, spec)
 	if got != catalogCap {
 		t.Errorf("cap = %d, want the catalogue's %d — production would not ask for the 8000 override", got, catalogCap)
 	}
+	// The override did not lower this one (it is higher than the catalogue),
+	// so the catalogue is what set it and must be what is reported.
+	if source != capSourceCatalog {
+		t.Errorf("source = %q, want %q", source, capSourceCatalog)
+	}
+}
+
+// Where a cap came from is reported, not assumed. A guess from the registry's
+// generic default and a figure the endpoint actually stated are different
+// facts, and an operator reading a ceiling needs to know which one they have —
+// so this asserts the source out of replayModelCaps itself. The report tests
+// pass the string in, which would pass even if this function returned
+// `catalog` for everything.
+func TestReplayModelCaps_ReportsWhereTheCapCameFrom(t *testing.T) {
+	const catalogued = "mistral.mistral-large-2407-v1:0"
+	catalogCap := gollm.GetMaxOutputTokens("bedrock", catalogued)
+	if catalogCap <= 0 {
+		t.Skipf("premise: need a catalogued model, got %d", catalogCap)
+	}
+
+	t.Run("a live reading wins and is named", func(t *testing.T) {
+		p := &countingProvider{Provider: reportingProvider{out: 9999}}
+		got, _, source := replayModelCaps(context.Background(), p,
+			llmlayer.LayerSpec{Provider: "bedrock", Model: catalogued})
+		if got != 9999 || source != capSourceLive {
+			t.Errorf("cap/source = %d/%q, want 9999/%q", got, source, capSourceLive)
+		}
+	})
+
+	t.Run("the catalogue answers when the endpoint cannot", func(t *testing.T) {
+		p := &countingProvider{Provider: stubProvider{}}
+		got, _, source := replayModelCaps(context.Background(), p,
+			llmlayer.LayerSpec{Provider: "bedrock", Model: catalogued})
+		if got != catalogCap || source != capSourceCatalog {
+			t.Errorf("cap/source = %d/%q, want %d/%q", got, source, catalogCap, capSourceCatalog)
+		}
+	})
+
+	t.Run("an uncatalogued model is a generic guess, and says so", func(t *testing.T) {
+		p := &countingProvider{Provider: stubProvider{}}
+		got, _, source := replayModelCaps(context.Background(), p,
+			llmlayer.LayerSpec{Provider: "bedrock", Model: "nobody-catalogued-this-alias"})
+		if source != capSourceGenericDefault {
+			t.Errorf("source = %q for an uncatalogued model, want %q (cap was %d)", source, capSourceGenericDefault, got)
+		}
+	})
+
+	t.Run("an override that lowers the cap is what binds", func(t *testing.T) {
+		p := &countingProvider{Provider: reportingProvider{out: 9999}}
+		got, _, source := replayModelCaps(context.Background(), p, llmlayer.LayerSpec{
+			Provider: "bedrock", Model: catalogued,
+			Config: map[string]string{"max_output_tokens": "1024"},
+		})
+		if got != 1024 || source != capSourceLayerOverride {
+			t.Errorf("cap/source = %d/%q, want 1024/%q", got, source, capSourceLayerOverride)
+		}
+	})
 }
