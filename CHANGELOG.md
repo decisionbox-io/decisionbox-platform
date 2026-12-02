@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **A score explains itself in a sentence, with the arithmetic one click away ([enterprise#527](https://github.com/decisionbox-io/decisionbox-enterprise/issues/527)).** Opening a priority, severity or confidence label used to show an engine trace: `Magnitude 1.00`, `× 2 weight (compliance)`, `Validation verdict 70%`, `at or above 0.66 → High`, `Scoring engine v1`. Every one of those is true and none of them answers the question the reader had, which is whether to act on this finding.
+- **A score explains itself in a sentence, with the arithmetic one click away.** Opening a priority, severity or confidence label used to show an engine trace: `Magnitude 1.00`, `× 2 weight (compliance)`, `Validation verdict 70%`, `at or above 0.66 → High`, `Scoring engine v1`. Every one of those is true and none of them answers the question the reader had, which is whether to act on this finding.
 
   Each card now opens with the axis and its value — `Severity: High`, so a reader comparing two `High`s does not have to remember which column they came from — and then says what happened in their words: *"Driven by 34.00% of what we examined, re-checked against your warehouse rows"*, *"This project counts compliance findings 2× — so it ranks above equally sized findings elsewhere"*, *"We re-ran this finding's claims against your warehouse rows and most of them agreed"*. The priority sentence is keyed on the two bands the matrix reads rather than on the tier, because one tier covers several cells.
 
@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   What counted against a confidence score is now described by **what it was about**: the figures it cites, the rows behind it, or a claim about rank or count. The single sentence it replaced counted all five of the engine's deductions as figures, which was false for three of them.
 
-- **The affected count is no longer displayed anywhere ([enterprise#527](https://github.com/decisionbox-io/decisionbox-enterprise/issues/527)).** `affected_count` is an integer the analysis model writes about its own finding. No run carries a population denominator to turn it into a share, so it ranked nothing and measured nothing — and it sat in a right-hand column of both insight lists, beside a severity the platform now derives from figures it re-checked, reading as though it were evidence of the same kind. It is gone from both lists and both sort pickers (a list sorted by it was sorted by a number nothing else on the page explained) and from the insight and recommendation detail pages.
+- **The affected count is no longer displayed anywhere.** `affected_count` is an integer the analysis model writes about its own finding. No run carries a population denominator to turn it into a share, so it ranked nothing and measured nothing — and it sat in a right-hand column of both insight lists, beside a severity the platform now derives from figures it re-checked, reading as though it were evidence of the same kind. It is gone from both lists and both sort pickers (a list sorted by it was sorted by a number nothing else on the page explained) and from the insight and recommendation detail pages.
 
   **It is still stored, still served, and the analysis prompts still ask for it.** This is a display change: a document keeps the field, `GET /api/v1/projects/{id}/insights` keeps serving it, and anything that asks for it by name still gets it.
 
