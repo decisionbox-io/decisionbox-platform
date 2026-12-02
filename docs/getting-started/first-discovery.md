@@ -146,7 +146,15 @@ Use the thumbs up/down buttons on insights and recommendations:
 - **Like**: Tells the agent this finding is valuable — it will monitor for changes
 - **Dislike**: Tells the agent to avoid similar conclusions — add a comment explaining why
 
-Feedback is used in subsequent runs. The agent won't repeat disliked insights and will track liked ones for changes.
+The rating is **yours**. A filled thumb means you rated the finding; the number
+beside each thumb is how many readers rated it that way. Clicking the thumb you
+already chose takes your rating back, and clicking the other one replaces it.
+Anyone who can read a project can rate — the signal is worth most from the
+people actually reading the findings.
+
+Feedback is used in subsequent runs. Each finding's ratings are folded into one
+line for the agent, with the split: it won't repeat findings most readers
+disliked, and will track liked ones for changes.
 
 ## Step 6: Run Again
 

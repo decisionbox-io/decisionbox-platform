@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -1303,20 +1304,28 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// index payload, and query_data routes per datasource_id.
 	schemaSearchWarehouseID := o.warehouseID
 	var tableWarehouse map[string]string
+	var datasourceTables map[string][]string
 	if dc != nil {
 		schemaSearchWarehouseID = ""
 		tableWarehouse = dc.tableWarehouse
+		datasourceTables = make(map[string][]string, len(dc.schemasByDS))
+		for id, schemas := range dc.schemasByDS {
+			for table := range schemas {
+				datasourceTables[id] = append(datasourceTables[id], table)
+			}
+		}
 	}
 	o.runCatalogRefs = o.catalogRefsByDatasource(dc)
 	schemaProvider, spErr := NewCacheSchemaProvider(CacheSchemaProviderOptions{
-		ProjectID:      o.projectID,
-		WarehouseID:    schemaSearchWarehouseID,
-		Datasets:       o.datasets,
-		Schemas:        schemas,
-		CatalogRefs:    o.runCatalogRefs,
-		TableWarehouse: tableWarehouse,
-		Retriever:      o.schemaRetriever,
-		Embedder:       o.embedder,
+		ProjectID:        o.projectID,
+		WarehouseID:      schemaSearchWarehouseID,
+		Datasets:         o.datasets,
+		Schemas:          schemas,
+		CatalogRefs:      o.runCatalogRefs,
+		TableWarehouse:   tableWarehouse,
+		DatasourceTables: datasourceTables,
+		Retriever:        o.schemaRetriever,
+		Embedder:         o.embedder,
 	})
 	if spErr != nil {
 		// This is a wiring bug — the schema cache lookup above already
@@ -1388,6 +1397,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		// anything new, not on a step count — see exploration_stopping.go.
 		StopOnNoNewSignal: reachesCube,
 		NonSQLLanguage:    gowarehouse.NonSQLLanguageOf(soleSlug),
+		QueryGuide:        gowarehouse.QueryGuideOf(soleSlug),
 		CubeSource:        providerIsCube(soleSlug),
 		Dataset:           datasetsStr,
 		SchemaProvider:    schemaProvider,
@@ -1672,10 +1682,12 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		cfg:   o.validationCfg,
 		caps:  o.validationCaps,
 		wh: verifier.WarehouseInfo{
-			Dialect:     o.warehouse.SQLDialect(),
-			Dataset:     o.warehouse.GetDataset(),
-			FilterField: o.filterField,
-			FilterValue: o.filterValue,
+			Dialect:       o.warehouse.SQLDialect(),
+			QueryLanguage: gowarehouse.NonSQLLanguageOf(o.warehouseProviderSlug),
+			QueryGuide:    gowarehouse.QueryGuideOf(o.warehouseProviderSlug),
+			Dataset:       o.warehouse.GetDataset(),
+			FilterField:   o.filterField,
+			FilterValue:   o.filterValue,
 		},
 		disc: verifier.DiscoveryContext{
 			ProjectID: o.projectID,
@@ -3930,11 +3942,13 @@ func (o *Orchestrator) previousContextFrame(
 	head := sb.String()
 	sb.Reset()
 
-	// User feedback
+	// User feedback. One entry per finding — buildFeedbackSummaries has
+	// already folded each finding's readers together — so a finding appears in
+	// exactly one of the two sections, never in both.
 	disliked := make([]models.FeedbackSummary, 0)
 	liked := make([]models.FeedbackSummary, 0)
 	for _, f := range feedback {
-		if f.Rating == "dislike" {
+		if f.Rating == feedbackRatingDislike {
 			disliked = append(disliked, f)
 		} else {
 			liked = append(liked, f)
@@ -3943,22 +3957,26 @@ func (o *Orchestrator) previousContextFrame(
 
 	if len(disliked) > 0 {
 		sb.WriteString("### User Feedback — Disliked Insights (AVOID)\n")
-		sb.WriteString("The user marked these insights as NOT useful. Avoid similar conclusions or address the feedback.\n\n")
+		sb.WriteString("Readers marked these insights as NOT useful. Avoid similar conclusions or address the feedback.\n\n")
 		for _, f := range disliked {
+			fmt.Fprintf(&sb, "- **%s** — %s", f.InsightName, renderFeedbackTally(f))
 			if f.Comment != "" {
-				fmt.Fprintf(&sb, "- **%s** — user comment: \"%s\"\n", f.InsightName, f.Comment)
-			} else {
-				fmt.Fprintf(&sb, "- **%s** — marked not useful\n", f.InsightName)
+				fmt.Fprintf(&sb, " — reader comments: \"%s\"", f.Comment)
 			}
+			sb.WriteString("\n")
 		}
 		sb.WriteString("\n")
 	}
 
 	if len(liked) > 0 {
 		sb.WriteString("### User Feedback — Liked Insights (MONITOR)\n")
-		sb.WriteString("The user found these valuable. Check if they have changed or evolved.\n\n")
+		sb.WriteString("Readers found these valuable. Check if they have changed or evolved.\n\n")
 		for _, f := range liked {
-			fmt.Fprintf(&sb, "- **%s**\n", f.InsightName)
+			fmt.Fprintf(&sb, "- **%s** — %s", f.InsightName, renderFeedbackTally(f))
+			if f.Comment != "" {
+				fmt.Fprintf(&sb, " — reader comments: \"%s\"", f.Comment)
+			}
+			sb.WriteString("\n")
 		}
 		sb.WriteString("\n")
 	}
@@ -4172,10 +4190,26 @@ func (o *Orchestrator) loadPreviousDiscoveryContext(ctx context.Context) (
 	return insightSummaries, recSummaries, feedbackSummaries
 }
 
-// buildFeedbackSummaries resolves each feedback entry to the name of the
-// insight or recommendation it targets. The dashboard saves an item's id as
-// target_id; older rows used the item's index in the stored list, so both
-// keys are mapped.
+// buildFeedbackSummaries folds the feedback rows of recent discoveries into
+// ONE summary per rated finding, resolved to that finding's name.
+//
+// Feedback is stored per reader, so a finding can have as many rows as there
+// are readers. Emitting one summary per row — which is what this did while a
+// finding had a single shared rating — would repeat a finding in the prompt
+// once per reader, list a finding its readers disagree about under BOTH
+// "disliked (AVOID)" and "liked (MONITOR)" at the same time, and grow the
+// prompt with the size of the team. Grouping restores the one-entry-per-finding
+// shape the prompt was written for.
+//
+// The aggregate verdict is "dislike" only when dislikes OUTNUMBER likes. A tie
+// reads as "like"/MONITOR on purpose: AVOID tells the next run to suppress a
+// line of enquiry, which is the lossy direction, and an even split is not a
+// mandate to drop anything. The counts travel with it so the prompt can say
+// how strong the signal is.
+//
+// Name resolution is unchanged: the dashboard saves an item's id as target_id;
+// older rows used the item's index in the stored list, so both keys are
+// mapped.
 func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []database.FeedbackEntry) []models.FeedbackSummary {
 	nameByKey := make(map[string]string)
 	for _, disc := range discoveries {
@@ -4193,20 +4227,203 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 		}
 	}
 
-	summaries := make([]models.FeedbackSummary, 0, len(entries))
+	// Group by the finding, preserving first-seen order so the prompt is
+	// stable across runs that read the same rows back in a different order.
+	// Recency rank of each discovery: 0 is the newest. discoveries arrives
+	// newest-first, and the feedback rows do NOT — ListByDiscoveryIDs issues
+	// an unsorted Find — so without this the cap below would keep whichever
+	// rows Mongo happened to return first.
+	rankOf := make(map[string]int, len(discoveries))
+	for i, disc := range discoveries {
+		if _, seen := rankOf[disc.ID]; !seen {
+			rankOf[disc.ID] = i
+		}
+	}
+
+	type agg struct {
+		name         string
+		resolved     bool
+		rank         int
+		seq          int
+		likes        int
+		dislikes     int
+		comments     []string
+		commentChars int
+		seen         map[string]bool
+	}
+	order := make([]string, 0, len(entries))
+	byTarget := make(map[string]*agg, len(entries))
+
 	for _, fb := range entries {
-		name := nameByKey[fb.DiscoveryID+":"+fb.TargetType+":"+fb.TargetID]
-		if name == "" {
-			name = fb.TargetType + " #" + fb.TargetID
+		key := fb.DiscoveryID + ":" + fb.TargetType + ":" + fb.TargetID
+		a := byTarget[key]
+		if a == nil {
+			name, resolved := nameByKey[key]
+			if !resolved || name == "" {
+				name = fb.TargetType + " #" + fb.TargetID
+				resolved = false
+			}
+			rank, known := rankOf[fb.DiscoveryID]
+			if !known {
+				// A row whose run is not among the recent discoveries sorts
+				// last rather than first.
+				rank = len(discoveries)
+			}
+			a = &agg{
+				name:     name,
+				resolved: resolved,
+				rank:     rank,
+				seq:      len(order),
+				seen:     map[string]bool{},
+			}
+			byTarget[key] = a
+			order = append(order, key)
+		}
+		if fb.Rating == feedbackRatingDislike {
+			a.dislikes++
+		} else {
+			a.likes++
+		}
+		// Every reader's comment is carried, whichever way they voted — a
+		// reservation attached to a "useful" is still the most actionable
+		// thing in the row. Two readers can write the same reason, so each
+		// reason is carried once, and the per-finding total is bounded: a
+		// finding has as many comments as it has readers, and this text is
+		// FIXED context in the previous-context frame (the budget's refit
+		// drops prior findings, not this), so unbounded here means a prompt
+		// that overflows on a well-read project.
+		if fb.Comment != "" && !a.seen[fb.Comment] {
+			a.seen[fb.Comment] = true
+			a.comments, a.commentChars = appendBoundedReason(a.comments, a.commentChars, fb.Comment)
+		}
+	}
+
+	// What the cap keeps, in priority order:
+	//
+	//  1. findings whose target RESOLVED to a real insight or recommendation.
+	//     A rating can be left on any target id the API accepted, and the API
+	//     cannot tell a fabricated one from a legitimate one it cannot see (an
+	//     exploration step lives in its own collection, and an older row is
+	//     keyed by list index) — so the defence belongs here, where what a
+	//     target resolves to IS known.
+	//  2. then the most RECENT discovery's, because the latest correction is
+	//     the one the next run most needs to hear and the rows arrive in no
+	//     particular order.
+	//  3. then first-seen, so the same rows render the same way twice.
+	ranked := make([]string, len(order))
+	copy(ranked, order)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := byTarget[ranked[i]], byTarget[ranked[j]]
+		if a.resolved != b.resolved {
+			return a.resolved
+		}
+		if a.rank != b.rank {
+			return a.rank < b.rank
+		}
+		return a.seq < b.seq
+	})
+
+	summaries := make([]models.FeedbackSummary, 0, len(order))
+	for _, key := range ranked {
+		// Capped like the insight and recommendation summaries beside it: this
+		// block is FIXED context in the previous-context frame, and the number
+		// of rated targets is bounded only by how many target ids have been
+		// written, which is not the agent's to control.
+		if len(summaries) >= maxFeedbackSummaries {
+			break
+		}
+		a := byTarget[key]
+		rating := feedbackRatingLike
+		if a.dislikes > a.likes {
+			rating = feedbackRatingDislike
 		}
 		summaries = append(summaries, models.FeedbackSummary{
-			InsightName: name,
-			Rating:      fb.Rating,
-			Comment:     fb.Comment,
+			InsightName: a.name,
+			Rating:      rating,
+			Comment:     strings.Join(a.comments, feedbackReasonSep),
+			Likes:       a.likes,
+			Dislikes:    a.dislikes,
 		})
 	}
 	return summaries
 }
+
+// appendBoundedReason adds one reader's reason to a finding's reasons,
+// TRUNCATED to whatever the per-finding budget still allows, and returns the
+// new joined length.
+//
+// Truncating the appended text, not just refusing to start a new reason, is
+// the difference that matters: feedback written before this release had no
+// length limit at all, so a single historical comment can be arbitrarily long
+// and a budget that only checks the total BEFORE appending lets the first one
+// through whole.
+func appendBoundedReason(reasons []string, used int, reason string) ([]string, int) {
+	remaining := maxFeedbackCommentChars - used
+	if len(reasons) > 0 {
+		remaining -= utf8.RuneCountInString(feedbackReasonSep)
+	}
+	if remaining <= 0 {
+		return reasons, used
+	}
+
+	runes := []rune(reason)
+	if len(runes) > remaining {
+		reason = string(runes[:remaining])
+	}
+	reasons = append(reasons, reason)
+	// used is the length of the joined result in CHARACTERS, separators
+	// included — len() would measure the UTF-8 encoding and make the budget
+	// three times tighter for a language that needs three bytes a character.
+	return reasons, utf8.RuneCountInString(strings.Join(reasons, feedbackReasonSep))
+}
+
+// renderFeedbackTally says how strong a finding's feedback signal is, in words
+// rather than as a bare verdict.
+//
+// A single reader's thumb and a unanimous nine read very differently, and so
+// do "3 of 4 found this not useful" and "1 of 9". Before feedback was per
+// reader there was only ever one rating, so the prompt could only ever say
+// "marked not useful" — and that line now has to carry the split or the next
+// run treats a lone objection as a mandate.
+func renderFeedbackTally(f models.FeedbackSummary) string {
+	total := f.Likes + f.Dislikes
+	if f.Rating == feedbackRatingDislike {
+		if total <= 1 {
+			return "marked not useful"
+		}
+		return fmt.Sprintf("marked not useful by %d of %d readers", f.Dislikes, total)
+	}
+	if total <= 1 {
+		return "marked useful"
+	}
+	return fmt.Sprintf("marked useful by %d of %d readers", f.Likes, total)
+}
+
+// maxFeedbackCommentChars bounds the reasons carried for ONE finding.
+//
+// The vote counts are never dropped — they are the signal, and they cost a
+// dozen characters. It is the free text that has to be bounded, because a
+// finding now carries one comment per reader and the API lets each be long.
+// Once a finding's reasons reach this much text the rest are left out: the
+// prompt is being told why readers objected, and the first few distinct
+// reasons say that as well as ten do.
+const maxFeedbackCommentChars = 500
+
+// feedbackReasonSep joins one finding's reasons.
+const feedbackReasonSep = "; "
+
+// maxFeedbackSummaries bounds how many rated findings reach the prompt, the
+// way the insight and recommendation summaries beside it are bounded. Without
+// it the block grows with the number of distinct target ids anyone has rated.
+const maxFeedbackSummaries = 30
+
+// The two ratings a reader can give a finding, as the API stores them.
+// Duplicated as constants here rather than spelled inline: the agent reads the
+// feedback collection directly and must not drift from the writer.
+const (
+	feedbackRatingLike    = "like"
+	feedbackRatingDislike = "dislike"
+)
 
 // discoverSchemas loads the schemas map from the project's schema cache
 // and returns it as-is. The cache is the single source of truth — there

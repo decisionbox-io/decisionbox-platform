@@ -18,7 +18,7 @@ import {
 } from '@/components/validation/InsightValidationBadge';
 import { statusMeta } from '@/components/validation/statusMeta';
 import { useReadSet } from '@/lib/readState';
-import { api, Feedback, Insight, Project, SearchResultItem } from '@/lib/api';
+import { api, Insight, Project, SearchResultItem, TargetFeedback } from '@/lib/api';
 import { collapseByKey, restatedToggleLabel, splitRestated } from '@/lib/restated';
 
 const severityOrder: Record<string, number> = {
@@ -46,7 +46,7 @@ export default function InsightsListPage() {
   const { id } = useParams<{ id: string }>();
   const [project, setProject] = useState<Project | null>(null);
   const [allInsights, setAllInsights] = useState<InsightWithContext[]>([]);
-  const [feedbackMap, setFeedbackMap] = useState<Record<string, Feedback>>({});
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, TargetFeedback>>({});
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [severityFilter, setSeverityFilter] = useState('All');

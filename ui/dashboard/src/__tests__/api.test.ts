@@ -494,13 +494,23 @@ describe('api.cancelRun', () => {
 });
 
 // --- Feedback ---
+//
+// Every feedback call answers with the finding's TargetFeedback: the caller's
+// own rating plus the totals. A card has to show both, and neither is
+// answerable from a listing of rows with no reader in it.
 
 describe('api.submitFeedback', () => {
-  it('sends POST with feedback data', async () => {
+  it('sends POST and returns the target with mine and the totals', async () => {
     const fb = { target_type: 'insight', target_id: 'i-1', rating: 'like', comment: 'good' };
-    mockSuccess({ id: 'fb-1', ...fb });
+    mockSuccess({
+      discovery_id: 'disc-1', target_type: 'insight', target_id: 'i-1',
+      mine: { id: 'fb-1', user_id: 'alice', rating: 'like', comment: 'good' },
+      likes: 8, dislikes: 1,
+    });
     const result = await api.submitFeedback('disc-1', fb);
-    expect(result.id).toBe('fb-1');
+    expect(result.mine?.rating).toBe('like');
+    expect(result.likes).toBe(8);
+    expect(result.dislikes).toBe(1);
 
     const [url, opts] = mockFetch.mock.calls[0];
     expect(url).toContain('/api/v1/discoveries/disc-1/feedback');
@@ -510,10 +520,16 @@ describe('api.submitFeedback', () => {
 });
 
 describe('api.listFeedback', () => {
-  it('returns feedback for discovery', async () => {
-    mockSuccess([{ id: 'fb-1', rating: 'like' }, { id: 'fb-2', rating: 'dislike' }]);
+  it('returns one entry per rated target', async () => {
+    mockSuccess([
+      { discovery_id: 'disc-1', target_type: 'insight', target_id: 'i-1', mine: { id: 'fb-1', rating: 'like' }, likes: 3, dislikes: 0 },
+      { discovery_id: 'disc-1', target_type: 'insight', target_id: 'i-2', mine: null, likes: 8, dislikes: 1 },
+    ]);
     const result = await api.listFeedback('disc-1');
     expect(result).toHaveLength(2);
+    // A finding others rated is not a finding YOU rated.
+    expect(result[1].mine).toBeNull();
+    expect(result[1].likes).toBe(8);
     expect(mockFetch).toHaveBeenCalledWith(
       expect.stringContaining('/api/v1/discoveries/disc-1/feedback'),
       expect.any(Object)
@@ -521,14 +537,22 @@ describe('api.listFeedback', () => {
   });
 });
 
-describe('api.deleteFeedback', () => {
-  it('sends DELETE', async () => {
-    mockSuccess({ status: 'deleted' });
-    await api.deleteFeedback('fb-1');
+describe('api.withdrawFeedback', () => {
+  it('sends DELETE addressed by target, not by row id', async () => {
+    mockSuccess({
+      discovery_id: 'disc-1', target_type: 'insight', target_id: 'i-1',
+      mine: null, likes: 7, dislikes: 1,
+    });
+    const result = await api.withdrawFeedback('disc-1', { target_type: 'insight', target_id: 'i-1' });
+    expect(result.mine).toBeNull();
+    expect(result.likes).toBe(7);
 
     const [url, opts] = mockFetch.mock.calls[0];
-    expect(url).toContain('/api/v1/feedback/fb-1');
+    // The run's own feedback path — the server keys the delete on the caller,
+    // so there is no row id to send and no way to reach anyone else's.
+    expect(url).toContain('/api/v1/discoveries/disc-1/feedback');
     expect(opts.method).toBe('DELETE');
+    expect(JSON.parse(opts.body)).toEqual({ target_type: 'insight', target_id: 'i-1' });
   });
 });
 
