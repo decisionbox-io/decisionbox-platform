@@ -73,6 +73,7 @@ function renderCard(opts: {
   providers?: unknown[];
   discoveredModels?: Record<string, LiveModel[]>;
   savedGeneration?: number;
+  credentialsPending?: string[];
 } = {}) {
   const seen: LayerModel[] = [];
   function Host() {
@@ -84,6 +85,7 @@ function renderCard(opts: {
       savedEntries: opts.savedEntries ?? [opts.entry ?? ENTRY],
       savedGeneration: opts.savedGeneration ?? 0,
       discoveredModels: opts.discoveredModels,
+      credentialsPending: opts.credentialsPending,
     });
     live.useAutoLoad(['default'], connectionKeyFor(opts.savedEntries?.[0] ?? opts.entry ?? ENTRY));
     return (
@@ -357,5 +359,16 @@ describe('DefaultLayerModel — a checked credential beats a fetched list', () =
     renderCard();
     const picker = await screen.findByLabelText('Model');
     await waitFor(() => expect(picker.getAttribute('data-models')).toBe('from-the-server'));
+  });
+});
+
+// The test runs server-side with the STORED credential, so on a connection
+// whose replacement key has not landed it would send the previous one to the
+// new host. The same question the automatic listing asks, asked once.
+describe('DefaultLayerModel — the connection test waits for the credential', () => {
+  it('is withheld while a replacement credential is pending', async () => {
+    renderCard({ credentialsPending: ['default'] });
+    await screen.findByLabelText('Model');
+    expect(screen.queryByRole('button', { name: 'Test default model' })).not.toBeInTheDocument();
   });
 });

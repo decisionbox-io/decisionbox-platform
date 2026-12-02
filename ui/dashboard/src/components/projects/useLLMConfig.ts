@@ -316,6 +316,17 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   const editEntries = useCallback((next: ProviderEntryForm[]) => {
     const repointed = new Set<string>();
     const endpointed = new Set<string>();
+    // Connections whose typed credential changed, so a list discovered with
+    // the previous draft can be retired.
+    //
+    // discoveredModels is keyed by the CONNECTION, which deliberately does
+    // not include the credential — an entry keeps its identity when only its
+    // key changes. The consequence is that a list discovered with a draft
+    // key outlives the draft: clear the field and the per-layer tab unblocks
+    // while the pickers still offer what that key could reach. Tying the
+    // discovery to the draft's lifetime is the missing half of keying by
+    // connection.
+    const credentialDraftMoved: string[] = [];
     const endpointOf = (f: ProviderEntryForm | undefined) => (f?.config?.['endpoint_id'] ?? '').trim();
     for (const f of next) {
       const before = entryForms.find((p) => p.id === f.id);
@@ -326,8 +337,19 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       if (!endpointOf(before) && endpointOf(f)) {
         endpointed.add(f.id);
       }
+      if (before.apiKey !== f.apiKey) {
+        const [asEntry] = entriesFrom([before]);
+        if (asEntry) credentialDraftMoved.push(connectionKeyFor(asEntry));
+      }
     }
     setEntryForms(next);
+    if (credentialDraftMoved.length > 0) {
+      setDiscoveredModels((prev) => {
+        const out = { ...prev };
+        for (const key of credentialDraftMoved) delete out[key];
+        return out;
+      });
+    }
     if (repointed.size === 0 && endpointed.size === 0) return;
     setLayerModels((rows) => {
       const out: Record<string, LayerModel> = {};

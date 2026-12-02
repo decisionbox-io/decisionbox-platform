@@ -3567,3 +3567,73 @@ func TestLLMConfigFingerprint_AnEchoedResponseChangesNothing(t *testing.T) {
 		t.Error("echoing the response back looks like a change, so it would earn another editor a 409 for nothing")
 	}
 }
+
+// --- review round 11 --------------------------------------------------
+
+// GET /llm/config states both toggles on the default row whatever the stored
+// map says, so a client that round-trips the response back sends them as
+// explicit row values — and storing them PINS what was inheritance. Nothing
+// visible changes, so nothing tells anyone, and the next change to the
+// project-level toggle leaves that row behind.
+func TestUpdate_AnEchoedResponseDoesNotPinAnInheritedToggle(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	p.LLMProviders = []llmlayer.ProviderEntry{{ID: llmlayer.DefaultProviderID, Provider: "bedrock"}}
+	// A stored row that says nothing about either toggle: both inherited.
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	p.LLMConfigVersion = llmlayer.ConfigVersion
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Echo the response back, which is what a careful client does.
+	shown := getLLMConfig(t, h, p.ID)
+	body, err := json.Marshal(map[string]any{
+		"llm_providers": shown.Providers,
+		"layer_models":  shown.LayerModels,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if w := putProject(t, h, p.ID, string(body)); w.Code != http.StatusOK {
+		t.Fatalf("echo: %s", w.Body.String())
+	}
+
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if _, pinned := stored.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; pinned {
+		t.Error("the echo pinned prompt_cache on the row — the next project-level change would leave this row behind")
+	}
+
+	// So a later change to the project toggle still moves what this row
+	// resolves to, which is what inheritance means.
+	if w := putProject(t, h, p.ID, `{"prompt_cache_enabled": false}`); w.Code != http.StatusOK {
+		t.Fatalf("toggle write: %s", w.Body.String())
+	}
+	after := getLLMConfig(t, h, p.ID)
+	if got := after.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; got != "false" {
+		t.Errorf("resolved prompt_cache = %q, want the row still inheriting", got)
+	}
+}
+
+// A different value is a real choice and is kept, so the normalisation cannot
+// swallow an operator's deliberate override.
+func TestUpdate_AnExplicitToggleThatDiffersIsKept(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := configuredProject(t, repo)
+
+	if w := putProject(t, h, p.ID, `{
+	  "llm_providers": [{"id": "default", "provider": "bedrock"}],
+	  "layer_models": {"default": {"provider_id": "default", "model": "opus", "config": {"prompt_cache": "false"}}}
+	}`); w.Code != http.StatusOK {
+		t.Fatalf("explicit write: %s", w.Body.String())
+	}
+	stored, _ := repo.GetByID(context.Background(), p.ID)
+	if got := stored.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; got != "false" {
+		t.Errorf("stored prompt_cache = %q, want the operator's explicit false kept", got)
+	}
+}

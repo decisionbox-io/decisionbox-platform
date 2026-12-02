@@ -70,6 +70,17 @@ export interface UseLiveLayerModels {
   /** True when the form has moved away from what the server has. */
   connectionUnsaved: (entryId: string) => boolean;
   /**
+   * True when the server can be asked about this connection AS IT STANDS:
+   * it has the connection, and it has the credential that belongs to it.
+   *
+   * One question, because there are three places that ask it — the automatic
+   * model listing, the card's own Check connection, and the per-layer test —
+   * and guarding them one at a time is how two of them ended up able to send
+   * a repointed connection's previous credential to its new host. Any new
+   * place that reaches the server about a connection should ask this.
+   */
+  connectionReady: (entryId: string) => boolean;
+  /**
    * The identity of the connection an entry is STORED as, which is what a
    * fetched list describes. A panel keys its "reload when the connection
    * changes" effect on this rather than on the entry id, so editing a
@@ -158,6 +169,10 @@ export function useLiveLayerModels({
     return connectionKeyFor(edited) !== connectionKeyFor(persisted);
   };
 
+  // See UseLiveLayerModels.connectionReady.
+  const connectionReady = (entryId: string) =>
+    !connectionUnsaved(entryId) && !credentialsPending?.includes(entryId);
+
   /**
    * Table descriptions resolve a different CREDENTIAL from every other
    * layer on the same entry: blurb-llm-credentials (and BLURB_LLM_API_KEY)
@@ -177,13 +192,9 @@ export function useLiveLayerModels({
     // nothing to load for it, and asking would be a request against no
     // project at all.
     if (!projectId) return;
-    // The server can only answer about a connection it has. Asking about an
-    // edited one returns the stored entry's models, which would then be
-    // shown against the new provider.
-    if (connectionUnsaved(entryId)) return;
-    // Nor about one whose credential has not landed: the probe would reach
-    // the stored host with the key the server still holds.
-    if (credentialsPending?.includes(entryId)) return;
+    // The server can only answer about a connection it has, with the
+    // credential that belongs to it. See connectionReady.
+    if (!connectionReady(entryId)) return;
     const key = cacheKeyFor(entryId, layer);
     if (requestedRef.current.has(key)) return;
     requestedRef.current.add(key);
@@ -393,7 +404,7 @@ export function useLiveLayerModels({
 
   return {
     modelsFor, needsReload, loadModelsFor, reloadModelsFor,
-    connectionUnsaved, connectionKeyOf: connectionKey, selectModel,
+    connectionUnsaved, connectionReady, connectionKeyOf: connectionKey, selectModel,
     inheritAutofill, forgetAutofill, useAutoLoad,
   };
 }

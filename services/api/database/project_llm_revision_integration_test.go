@@ -449,3 +449,100 @@ func TestInteg_CaptureProjectBaseline_IsDeep(t *testing.T) {
 		t.Error("the baseline's profile moved with the project")
 	}
 }
+
+// A removal is only this request's to make if it had something to remove.
+//
+// clearedProjectFields asks "is this field empty in what I am about to
+// write", which on a stale read is also true of a field that was empty when
+// the request READ the project and has been filled since. Unsetting that
+// deletes someone else's new value, and a deletion leaves nothing behind.
+func TestInteg_ProjectWrite_DoesNotRemoveWhatItNeverHad(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+
+	// An UNCONFIGURED project: no entries, no rows, no version.
+	p := &models.Project{Name: "unset-scope", Domain: "retail", Status: "active"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	if err := repo.Create(ctx, p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// A renamer reads it while it is still unconfigured.
+	renamer, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	renamerBaseline, err := CaptureProjectBaseline(renamer)
+	if err != nil {
+		t.Fatalf("CaptureProjectBaseline: %v", err)
+	}
+
+	// Its first configuration save lands.
+	editor, _ := repo.GetByID(ctx, p.ID)
+	editorBaseline, _ := CaptureProjectBaseline(editor)
+	editor.LLMProviders = []llmlayer.ProviderEntry{{ID: llmlayer.DefaultProviderID, Provider: "bedrock"}}
+	editor.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer: {ProviderID: llmlayer.DefaultProviderID, Model: "opus"},
+	}
+	editor.LLMConfigVersion = llmlayer.ConfigVersion
+	if err := repo.UpdateProjectWrite(ctx, p.ID, editor, ProjectWriteOptions{
+		Baseline:                 editorBaseline,
+		AdvanceLLMConfigRevision: true,
+	}); err != nil {
+		t.Fatalf("editor: %v", err)
+	}
+
+	// The rename lands second, still holding the unconfigured project.
+	renamer.Name = "renamed"
+	if err := repo.UpdateProjectWrite(ctx, p.ID, renamer, ProjectWriteOptions{
+		Baseline: renamerBaseline,
+	}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	stored, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if stored.Name != "renamed" {
+		t.Errorf("name = %q, want the rename applied", stored.Name)
+	}
+	if len(stored.LLMProviders) == 0 {
+		t.Error("the rename erased the connections its first save had just stored")
+	}
+	if len(stored.LayerModels) == 0 {
+		t.Error("the rename erased the layer rows its first save had just stored")
+	}
+	if stored.LLMConfigVersion != llmlayer.ConfigVersion {
+		t.Errorf("llm_config_version = %d, want the project left configured", stored.LLMConfigVersion)
+	}
+}
+
+// And a request that genuinely CLEARS a field it read still clears it.
+func TestInteg_ProjectWrite_StillRemovesWhatTheRequestCleared(t *testing.T) {
+	ctx := context.Background()
+	repo := NewProjectRepository(testDB)
+	p := revisionFixture(t, repo, "unset-still-works")
+	p.BlurbLLM = &models.BlurbLLMConfig{Provider: "openai", Model: "gpt-4o-mini"}
+	if err := repo.Update(ctx, p.ID, p); err != nil {
+		t.Fatalf("seed blurb: %v", err)
+	}
+
+	clearer, err := repo.GetByID(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	baseline, err := CaptureProjectBaseline(clearer)
+	if err != nil {
+		t.Fatalf("CaptureProjectBaseline: %v", err)
+	}
+	clearer.BlurbLLM = nil
+	if err := repo.UpdateProjectWrite(ctx, p.ID, clearer, ProjectWriteOptions{Baseline: baseline}); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+
+	stored, _ := repo.GetByID(ctx, p.ID)
+	if stored.BlurbLLM != nil {
+		t.Errorf("blurb_llm = %+v, want the clear applied", stored.BlurbLLM)
+	}
+}

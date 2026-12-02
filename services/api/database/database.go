@@ -294,6 +294,21 @@ func (r *ProjectRepository) update(
 				delete(set, k)
 			}
 		}
+		// The REMOVALS are scoped the same way, and for the same reason.
+		//
+		// clearedProjectFields asks "is this field empty in what I am about
+		// to write", which on a stale read is also true of a field that was
+		// empty when this request READ the project and has been filled since.
+		// Unsetting that deletes someone else's new value — and worse than
+		// the $set case, because a deletion leaves nothing behind: a rename
+		// made from a read of an unconfigured project would erase the
+		// configuration its first save had just stored. A removal is only
+		// this request's to make if it had something to remove.
+		for k := range unset {
+			if _, had := base[k]; !had {
+				delete(unset, k)
+			}
+		}
 	}
 
 	update := bson.M{"$set": set}

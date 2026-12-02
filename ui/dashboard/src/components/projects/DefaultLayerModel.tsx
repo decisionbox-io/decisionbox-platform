@@ -114,8 +114,13 @@ export function DefaultLayerModel({
         * answer once both are stored. The card used to carry a second
         * button with the same target from the connection half; one is
         * enough, and it belongs with the pair it tests.
+        *
+        * Withheld unless the connection is READY, the same question the
+        * automatic listing asks: this test runs server-side with the stored
+        * credential, so on a connection whose replacement key has not
+        * landed it would send the previous one to the new host.
         */}
-      {!entryUnsaved && !live.connectionUnsaved(entryId) && entry?.provider && (
+      {!entryUnsaved && live.connectionReady(entryId) && entry?.provider && (
         <TestConnectionButton projectId={projectId} target="llm" label="Test default model" />
       )}
     </Stack>

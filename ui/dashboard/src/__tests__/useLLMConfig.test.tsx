@@ -953,3 +953,55 @@ describe('useLLMConfig — a typed credential holds the per-layer tab', () => {
     expect(hook.result.current.modelsTabBlocked).toBe(false);
   });
 });
+
+// --- review round 11 --------------------------------------------------
+
+// discoveredModels is keyed by the CONNECTION, which deliberately excludes
+// the credential — an entry keeps its identity when only its key changes. The
+// consequence is that a list discovered with a draft key outlives the draft:
+// clear the field and the per-layer tab unblocks while the pickers still
+// offer what that key could reach.
+describe('useLLMConfig — a discovery does not outlive its credential draft', () => {
+  it('drops it when the typed key is cleared', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-draft' })),
+      );
+    });
+    const key = connectionKeyFor(hook.result.current.entries[0]);
+    act(() => {
+      hook.result.current.reportDiscoveredModels(key, [{ id: 'only-the-draft-can-reach-this' } as never]);
+    });
+    expect(hook.result.current.discoveredModels[key]).toHaveLength(1);
+
+    // Abandon the draft.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: '' })),
+      );
+    });
+    expect(hook.result.current.discoveredModels[key]).toBeUndefined();
+    // And the tab is usable again, which is only safe because the list went.
+    expect(hook.result.current.modelsTabBlocked).toBe(false);
+  });
+
+  it('drops it when the typed key is replaced with another', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'first-draft' })),
+      );
+    });
+    const key = connectionKeyFor(hook.result.current.entries[0]);
+    act(() => {
+      hook.result.current.reportDiscoveredModels(key, [{ id: 'first' } as never]);
+    });
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'second-draft' })),
+      );
+    });
+    expect(hook.result.current.discoveredModels[key]).toBeUndefined();
+  });
+});

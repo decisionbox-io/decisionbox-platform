@@ -1128,6 +1128,7 @@ func (h *ProjectsHandler) applyLLMLayerUpdate(
 		existing.LayerModels = incoming.LayerModels
 	}
 	normalizeLLMLayerConfig(existing)
+	keepInheritedDefaultToggles(existing, before.inheritedDefaultToggles)
 
 	if msg := validateLLMLayerConfig(existing); msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
@@ -1266,15 +1267,81 @@ type llmPreMergeState struct {
 	// revision is what this request actually READ, which is what an
 	// unpinned configuration write is held to.
 	revision int
+	// inheritedDefaultToggles is, for each of the default row's two
+	// toggles, the value the project resolved it to while the row said
+	// nothing about it — and nothing at all where the row did say something.
+	//
+	// Kept so a write that merely echoes what GET stated cannot silently
+	// turn inheritance into a pin. See keepInheritedDefaultToggles.
+	inheritedDefaultToggles map[string]string
 }
 
 func captureLLMPreMergeState(p *models.Project, pin *int) llmPreMergeState {
 	return llmPreMergeState{
-		fingerprint: llmConfigFingerprint(p),
-		entries:     p.EffectiveLLMProviders(),
-		pin:         pin,
-		revision:    p.LLMConfigRevision,
+		fingerprint:             llmConfigFingerprint(p),
+		entries:                 p.EffectiveLLMProviders(),
+		pin:                     pin,
+		revision:                p.LLMConfigRevision,
+		inheritedDefaultToggles: inheritedDefaultToggles(p),
 	}
+}
+
+// inheritedDefaultToggles reports which of the default row's two toggles were
+// INHERITED rather than set, and what they resolved to.
+func inheritedDefaultToggles(p *models.Project) map[string]string {
+	spec, err := p.LayerSpecUnchecked(llmlayer.DefaultLayer)
+	if err != nil {
+		return nil
+	}
+	row := p.LayerModels[llmlayer.DefaultLayer]
+	out := map[string]string{}
+	for key, resolved := range map[string]bool{
+		gollm.PromptCacheKey:      spec.PromptCache,
+		gollm.ReasoningEnabledKey: spec.Reasoning,
+	} {
+		if _, set := row.Config[key]; set {
+			continue // already the operator's own choice
+		}
+		out[key] = boolConfigValue(resolved)
+	}
+	return out
+}
+
+// keepInheritedDefaultToggles drops a default-row toggle this write would
+// turn from inherited into explicit without changing its value.
+//
+// GET /llm/config states both toggles on that row whatever the stored map
+// says, so the form shows what runs. A client that round-trips the response
+// back — which is what a careful one does, and what the dashboard does — then
+// sends them as explicit row values, and storing them PINS what was
+// inheritance. Nothing visible changes, so nothing tells anyone: the next
+// change to the project-level toggle moves what every other layer resolves
+// and leaves this row behind.
+//
+// Only where the row did not already set the key and the value is the one it
+// was inheriting anyway. A different value is a real choice and is kept.
+func keepInheritedDefaultToggles(p *models.Project, inherited map[string]string) {
+	if len(inherited) == 0 || len(p.LayerModels) == 0 {
+		return
+	}
+	row, ok := p.LayerModels[llmlayer.DefaultLayer]
+	if !ok || len(row.Config) == 0 {
+		return
+	}
+	cfg := make(map[string]string, len(row.Config))
+	for k, v := range row.Config {
+		cfg[k] = v
+	}
+	for key, was := range inherited {
+		if cfg[key] == was {
+			delete(cfg, key)
+		}
+	}
+	if len(cfg) == 0 {
+		cfg = nil
+	}
+	row.Config = cfg
+	p.LayerModels[llmlayer.DefaultLayer] = row
 }
 
 // llmWriteExpectation is the revision the WRITE must still find stored.
