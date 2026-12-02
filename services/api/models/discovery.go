@@ -318,6 +318,7 @@ type ValidationLogEntry struct {
 	// ValidationResult so the dashboard can attribute each validation-log row.
 	WarehouseID string `bson:"warehouse_id,omitempty" json:"warehouse_id,omitempty"`
 
+
 	// --- new-shape fields ---
 
 	DocKind         valmodels.DocKind            `bson:"doc_kind,omitempty"         json:"doc_kind,omitempty"`

@@ -2,25 +2,29 @@ package validation
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 )
 
-// allStatuses enumerates every Status the matrix considers. The test
-// iterates all 7×7 verifier-vs-refuter combinations × 2 refuterDisabled
-// values = 98 cells, plus the nil edge cases.
-var allStatuses = []Status{
-	StatusConfirmed,
-	StatusSupported,
-	StatusRejected,
-	StatusPartial,
-	StatusUnverifiable,
-	StatusValidationDisabled,
-	StatusSkippedBudgetCap,
-}
+// allStatuses enumerates every Status that can reach Combine() as a
+// verifier's or refuter's own Overall. The test iterates all 8×8
+// verifier-vs-refuter combinations × 2 refuterDisabled values = 128 cells,
+// plus the nil edge cases.
+//
+// It is KnownStatuses() rather than a second hand-written list, which is the
+// whole point: the finaliser preserves any Overall that IsKnown() accepts, so
+// "reachable by Combine" and "accepted by IsKnown" are the same set, and a
+// list maintained separately drifts. StatusSkippedDuplicate is how that drift
+// was discovered — the consolidation phase stamps it straight onto the
+// document, bypassing Combine() entirely, but a model emitting it as its
+// top-level verdict has it preserved and handed to Combine() all the same.
+// Both sides fall through to the conservative branches, which is the right
+// answer and now a tested one.
+var allStatuses = KnownStatuses()
 
-// TestCombineMatrix exhausts every cell of the 7×7×2 = 98-cell truth
+// TestCombineMatrix exhausts every cell of the 8×8×2 = 128-cell truth
 // table. The expected outcome is derived from the rules in plan
-// §"Combine() — full 7-status matrix":
+// §"Combine() — full status matrix":
 //
 //  1. Verifier trip-wires (validation_disabled, skipped_budget_cap)
 //     short-circuit to themselves.
@@ -52,7 +56,7 @@ func TestCombineMatrix(t *testing.T) {
 	}
 }
 
-// expectedCombined is the same 7-status logic Combine encodes,
+// expectedCombined is the same logic Combine encodes,
 // re-expressed in test code so the matrix has an independent oracle.
 // If the implementation drifts from the spec one will diverge from the
 // other.
@@ -170,14 +174,58 @@ func TestCombineNilRefuterDisabled(t *testing.T) {
 }
 
 // TestCombineMatrixCount sanity-checks that we walk exactly the
-// matrix size the plan documents (98 cells), so a future Status added
+// matrix size the plan documents (128 cells), so a future Status added
 // without updating allStatuses won't silently shrink the test.
+//
+// The first assertion is the one that matters, and it is a SET comparison
+// against what IsKnown accepts, not a count: a ninth status added to the
+// canonical set grows the matrix automatically, and a ninth status added to
+// IsKnown by any other route fails here. Pinning the count alone is what let
+// skipped_duplicate slip through — the guard passed because the number it
+// pinned was still the number it had been told to expect.
+//
+// The size assertion is kept as a separate check on the figure the
+// architecture note documents, so the prose and the test cannot disagree
+// silently either.
 func TestCombineMatrixCount(t *testing.T) {
-	if got := len(allStatuses); got != 7 {
-		t.Fatalf("allStatuses has %d entries; expected 7 — every new Status must be added to keep matrix coverage", got)
+	known := KnownStatuses()
+	// Duplicates first. Both slices come from KnownStatuses(), so a length
+	// comparison and a membership check both pass if a status is REPLACED by
+	// a second copy of another — the matrix then repeats cells while IsKnown
+	// quietly stops accepting a defined status, which is the same silent
+	// shrink this guard exists to prevent.
+	seen := make(map[Status]bool, len(known))
+	for _, s := range known {
+		if seen[s] {
+			t.Fatalf("KnownStatuses contains %q twice; a duplicate hides a status it replaced", s)
+		}
+		seen[s] = true
 	}
-	if got := len(allStatuses) * len(allStatuses) * 2; got != 98 {
-		t.Fatalf("matrix size = %d cells; expected 98", got)
+	for _, s := range []Status{
+		StatusConfirmed, StatusSupported, StatusRejected, StatusPartial,
+		StatusUnverifiable, StatusValidationDisabled, StatusSkippedBudgetCap,
+		StatusSkippedDuplicate,
+	} {
+		if !seen[s] {
+			t.Fatalf("%q is a defined Status that IsKnown no longer accepts", s)
+		}
+	}
+	if len(allStatuses) != len(known) {
+		t.Fatalf("the matrix walks %d statuses but IsKnown accepts %d; every status the finaliser can preserve reaches Combine()",
+			len(allStatuses), len(known))
+	}
+	for i := range known {
+		if !slices.Contains(allStatuses, known[i]) {
+			t.Fatalf("IsKnown accepts %q but the matrix does not walk it", known[i])
+		}
+	}
+	for i := range allStatuses {
+		if !allStatuses[i].IsKnown() {
+			t.Fatalf("the matrix walks %q, which IsKnown rejects", allStatuses[i])
+		}
+	}
+	if got := len(allStatuses) * len(allStatuses) * 2; got != 128 {
+		t.Fatalf("matrix size = %d cells; the architecture note documents 128 — update both together", got)
 	}
 }
 

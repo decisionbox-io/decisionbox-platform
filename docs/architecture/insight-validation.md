@@ -68,7 +68,7 @@ Both agents consume a read-only `verifier.Bundle` assembled at the start of each
 - `SourceStepsTruncated` + `SourceStepsOmitted` — set when a recommendation's source-step union exceeded the token budget (`VALIDATION_REC_STEPS_TOKEN_BUDGET`, default 12 000).
 - `PriorClaims` — the verifier's enumerated claim set, copied verbatim into the refuter's bundle so both agents attack the same surface.
 
-The bundle is built in-memory from `explorationResult.Steps` (the live slice the orchestrator already holds); no Mongo round-trip is required. The replay CLI (`services/agent/cmd/validation-replay/`) builds the same bundle from the persisted `discovery_exploration_steps` collection — useful for replay-testing a discovery without re-running the agent. The replay CLI uses a direct `warehouse.GetTableSchemaInDataset` shim for `lookup_schema` instead of the production `ai.SchemaProvider` (Qdrant-backed retrieval + ranking); bundle correctness and validator behaviour are identical because the finaliser doesn't depend on schema-ranking layer. It judges with the project's own LLM, whose API key it resolves as the agent does (the `llm-credentials` secret from `SECRET_PROVIDER`, else `LLM_API_KEY`), and it exits non-zero when every LLM call failed, rather than reporting a set of `unverifiable` verdicts as a result.
+The bundle is built in-memory from `explorationResult.Steps` (the live slice the orchestrator already holds); no Mongo round-trip is required. The replay CLI (`services/agent/cmd/validation-replay/`) builds the same bundle from the persisted `discovery_exploration_steps` collection — useful for replay-testing a discovery without re-running the agent. The replay CLI uses a direct `warehouse.GetTableSchemaInDataset` shim for `lookup_schema` instead of the production `ai.SchemaProvider` (Qdrant-backed retrieval + ranking); bundle correctness and validator behaviour are identical because the finaliser doesn't depend on schema-ranking layer. It judges with the project's own **verifier and refuter layers** — resolved through `llmlayer` exactly as a run resolves them, so a project running its two halves on different models is replayed on both, provided both use a provider the CLI registers (`bedrock`, `claude`, `litellm`, `openai`, `vertex-ai`; a half on `ollama` or `azure-foundry` fails with an unknown-provider error before any verdict) — whose credentials it resolves as the agent does (the per-entry `llm-credentials[-<id>]` secret from `SECRET_PROVIDER`, else the entry's sanctioned env fallback), and it exits non-zero when every LLM call failed, rather than reporting a set of `unverifiable` verdicts as a result. Its `--out` report names each half's resolved provider entry, model, endpoint and budget under `verifier_layer` / `refuter_layer`. Two keys there are worth knowing: **`configured_output_bound_by`** says which constraint set the ceiling at startup, and **`output_cap_source`** where the model's cap came from. Neither says what cut off a *particular* verdict — the forced final floors on the reserve once the envelope is spent, and the adaptive retry can lower a budget mid-call — so for one truncated verdict read its own `overall_reason`, which names the limit that applied to that call.
 
 ## The four tools
 
@@ -139,9 +139,9 @@ The refuter is adversarial: its job is to find row-level evidence that contradic
 1. **In-loop**: every refuter `submit_verdict` on a normal round is rejected if `queries_issued + step_reads_used == 0`. The rejection is appended to `recent_tool_errors`; the model must call a tool and retry. `lookup_schema` does NOT count as evidence-gathering — only `query_warehouse` and `read_step_rows` do.
 2. **Forced final**: when the loop runs out of rounds, the forced-final verdict is accepted but the `Overall` is downgraded to `partial` with reason `refuter discipline: zero tool calls before forced final`.
 
-## Combine() — the 7-status matrix
+## Combine() — the status matrix
 
-After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` merges them into one of seven combined statuses:
+After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` merges them into one of seven combined statuses. An eighth, `skipped_duplicate`, is normally stamped outside `Combine()` but can still be handed to it — see the note under the table:
 
 | Combined | Meaning |
 |---|---|
@@ -153,9 +153,11 @@ After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` 
 | `validation_disabled` | Validator not constructed (no LLM client at run start). |
 | `skipped_budget_cap` | Run-level cap reached before this doc was reached. |
 
+An eighth status, `skipped_duplicate`, is **stamped directly on the document** by the consolidation phase when it restates another finding of the same run: that document never enters the agent, so there are no two verdicts to merge and `Combine()` is not called on that path. It is not unreachable, though — the finaliser rewrites a verdict's `Overall` only when the value is empty or fails `Status.IsKnown()`, and `IsKnown()` accepts `skipped_duplicate`, so a model that emits it as its own top-level verdict has it preserved and handed to `Combine()`. Both sides fall through to the conservative branches there — as a refuter verdict it counts as "did not reach a verdict", and as a verifier verdict it combines to `unverifiable` *unless* a rejection takes precedence, since either side's `rejected` short-circuits before the verifier fallback is reached. The truth table covers all 8×8×2 = 128 cells rather than assuming the path away.
+
 `refuterDisabled` distinguishes "refuter intentionally not run" (no penalty — `supported` stays `supported`) from "refuter expected but missing" (treated as evidence gap — `supported` downgrades to `partial`). When `VALIDATION_REFUTER_ENABLED=false`, every doc carries `RefuterDisabled: true` so the dashboard renders a "refuter off" pill instead of a misleading "incomplete refutation" badge.
 
-The full 7×7×2 = 98-cell truth table is exhaustively tested in `libs/go-common/models/validation/verdict_test.go`.
+The full 8×8×2 = 128-cell truth table is exhaustively tested in `libs/go-common/models/validation/verdict_test.go`.
 
 ## Wire-type ownership
 

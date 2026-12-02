@@ -66,17 +66,42 @@ func (s Status) IsTerminalPositive() bool {
 	return false
 }
 
-// IsKnown returns true when s is one of the eight defined statuses.
+// knownStatuses is the canonical set of doc-level statuses, and the single
+// place the set is written down.
+//
+// A slice with a reader rather than a switch because two other things have to
+// agree with it and could not check that they did: the finaliser preserves any
+// Overall this set accepts, and Combine()'s truth table has to walk every
+// status that can therefore reach it. When skipped_duplicate was added, the
+// switch accepted it, the finaliser preserved it, and the matrix silently did
+// not cover it — the guard that existed to catch exactly that pinned a count
+// instead of comparing the sets.
+var knownStatuses = []Status{
+	StatusConfirmed, StatusSupported, StatusRejected,
+	StatusPartial, StatusUnverifiable,
+	StatusValidationDisabled, StatusSkippedBudgetCap,
+	StatusSkippedDuplicate,
+}
+
+// KnownStatuses returns the canonical doc-level status set, as a copy.
+//
+// Exported so that anything which must enumerate what IsKnown accepts — the
+// Combine truth table above all — reads this instead of repeating it.
+func KnownStatuses() []Status {
+	out := make([]Status, len(knownStatuses))
+	copy(out, knownStatuses)
+	return out
+}
+
+// IsKnown returns true when s is one of the defined doc-level statuses.
 // Used for **doc-level** Overall validation (Combine accepts every
 // status). Per-claim statuses are stricter — use IsValidPerClaim
 // instead.
 func (s Status) IsKnown() bool {
-	switch s {
-	case StatusConfirmed, StatusSupported, StatusRejected,
-		StatusPartial, StatusUnverifiable,
-		StatusValidationDisabled, StatusSkippedBudgetCap,
-		StatusSkippedDuplicate:
-		return true
+	for _, k := range knownStatuses {
+		if s == k {
+			return true
+		}
 	}
 	return false
 }
