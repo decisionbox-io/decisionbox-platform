@@ -1263,4 +1263,50 @@ describe('useLLMConfig.save — a credential typed during the save is kept', () 
 
     expect(hook.result.current.entryForms[0].apiKey).toBe('a-newer-key');
   });
+
+  // The same window, reached by an entry that submitted NOTHING. Clearing
+  // was the default and the submitted value only an exception to it, so a
+  // FIRST key typed into another connection while the save was in flight was
+  // emptied along with the rest — a credential nothing had stored, gone with
+  // no notification, because its entry was in the PUT.
+  it('keeps a first key typed into an entry this save never submitted', async () => {
+    let release: (v: unknown) => void = () => {};
+    (api.setSecret as jest.Mock).mockImplementation(() => new Promise((res) => { release = res; }));
+    const hook = await loadedWith({
+      seeded: false,
+      configured: true,
+      revision: 7,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: {} },
+      ],
+      layer_models: { default: { provider_id: 'default', model: 'opus' } },
+    });
+    const keyed = (id: string) => hook.result.current.entryForms.find((f) => f.id === id)!;
+
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map(
+        (f) => (f.id === 'default' ? { ...f, apiKey: 'the-submitted-key' } : f),
+      ));
+    });
+
+    let saving: Promise<boolean> | undefined;
+    act(() => { saving = hook.result.current.save(); });
+    await waitFor(() => expect(api.setSecret).toHaveBeenCalledTimes(1));
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map(
+        (f) => (f.id === 'cheap' ? { ...f, apiKey: 'typed-too-late' } : f),
+      ));
+    });
+    await act(async () => { release({}); await saving; });
+
+    // Kept: it was never written, so emptying the field would lose it.
+    expect(keyed('cheap').apiKey).toBe('typed-too-late');
+    // Cleared: that one landed, and the field still held it.
+    expect(keyed('default').apiKey).toBe('');
+    // The id is frozen either way — the PUT stored both connections, so
+    // renaming either would now orphan what points at it.
+    expect(keyed('cheap').isNew).toBe(false);
+    expect(keyed('default').isNew).toBe(false);
+  });
 });

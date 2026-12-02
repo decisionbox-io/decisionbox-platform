@@ -3729,3 +3729,51 @@ func TestUpdate_DoesNotDropAToggleThatWouldResolveDifferently(t *testing.T) {
 		t.Errorf("prompt_cache resolved to %q after saving the untouched form, want the %q it showed", got, wanted)
 	}
 }
+
+// --- review round 15 --------------------------------------------------
+
+// The orchestrator ORs the project-level reasoning field with the legacy
+// config entry, so a project with the field OFF and the entry ON is running
+// with reasoning on. Imposing the per-layer rule — where the project field
+// wins — on the seed made the pre-fill offer to turn it off, and saving the
+// untouched form would have done it.
+func TestGetProjectLLMConfig_SeedsTheLegacyReasoningOr(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	off := false
+	p.ReasoningEnabled = &off
+	p.LLM = models.LLMConfig{
+		Provider: "bedrock", Model: "opus",
+		Config: map[string]string{gollm.ReasoningEnabledKey: "true"},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if got := cfg.LayerModels[llmlayer.DefaultLayer].Config[gollm.ReasoningEnabledKey]; got != "true" {
+		t.Errorf("pre-filled reasoning_enabled = %q, want the legacy true that is running now", got)
+	}
+}
+
+// And where a STORED entry names a toggle, that is what runs — the resolver
+// merges an entry's config over the row — so it wins over the derivation,
+// which reads only project.llm.config.
+func TestGetProjectLLMConfig_AStoredEntryToggleBeatsTheDerivation(t *testing.T) {
+	repo := newMockProjectRepo()
+	h := NewProjectsHandler(repo, newMockDomainPackRepo())
+	p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+	p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+	p.LLMProviders = []llmlayer.ProviderEntry{
+		{ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: map[string]string{gollm.PromptCacheKey: "false"}},
+	}
+	if err := repo.Create(context.Background(), p); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := getLLMConfig(t, h, p.ID)
+	if got := cfg.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; got != "false" {
+		t.Errorf("pre-filled prompt_cache = %q, want the stored entry's false", got)
+	}
+}

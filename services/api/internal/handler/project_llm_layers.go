@@ -732,13 +732,7 @@ func seedProjectLLMConfig(project *models.Project, resp *projectLLMConfigRespons
 			// pre-filled as true and saving the untouched form turned
 			// caching back on.
 			if row, ok := kept[llmlayer.DefaultLayer]; ok {
-				// From `derive`, not the project: that is the configuration
-				// with the legacy model-scoped settings restored, and
-				// resolving against the project's own stripped entries
-				// undid the restore — a legacy prompt_cache of false and
-				// reasoning of true came back as true and false, and saving
-				// the untouched form persisted both reversals.
-				row.Config = resolvedToggles(derive, row)
+				row.Config = withEntryToggles(row.Config, derive)
 				kept[llmlayer.DefaultLayer] = row
 			}
 			resp.LayerModels = kept
@@ -1505,25 +1499,39 @@ func ambiguousLLMConfigRevisionPin(body []byte) string {
 	return ""
 }
 
-// resolvedToggles states a row's two toggles as the given configuration
-// resolves them — which merges the entry's config over the project-level
-// fields, and is therefore what actually runs.
+// withEntryToggles lets a value on the default ENTRY override the toggle
+// SeedFromLegacy derived.
 //
-// Takes the configuration rather than the project so a caller can resolve
-// through a RECONSTRUCTED one. The settings seed does: it restores the legacy
-// model-scoped settings onto the entries first, and resolving through the
-// project's own stripped entries would undo that.
-func resolvedToggles(cfg llmlayer.ProjectConfig, lm llmlayer.LayerModel) map[string]string {
-	spec, err := cfg.SpecUnchecked(llmlayer.DefaultLayer)
-	if err != nil {
-		return lm.Config
+// Two resolvers disagree here, deliberately, and each is right about a
+// different thing. SeedFromLegacy models what runs TODAY on an unmigrated
+// project — including that the orchestrator ORs the project-level reasoning
+// field with the legacy config entry, so a project with the field off and the
+// entry on is running with reasoning ON. SpecUnchecked models the per-layer
+// rule that applies once rows exist, where the project field wins. Imposing
+// the second on the seed made the pre-fill offer to turn reasoning off, and
+// saving the untouched form would have done it.
+//
+// But SeedFromLegacy reads project.llm.config and ignores STORED entries,
+// and a value there is merged over the row at run time — so where a stored
+// entry names a toggle, that is what runs and the derivation missed it.
+//
+// So: the entry's value where it has one, SeedFromLegacy's otherwise. Not a
+// third resolution of the same question; a choice between the two that exist,
+// made on which one has the newer information.
+func withEntryToggles(rowConfig map[string]string, cfg llmlayer.ProjectConfig) map[string]string {
+	entry, ok := cfg.ProviderByID(llmlayer.DefaultProviderID)
+	if !ok || len(entry.Config) == 0 {
+		return rowConfig
 	}
-	out := make(map[string]string, len(lm.Config)+2)
-	for k, v := range lm.Config {
+	out := make(map[string]string, len(rowConfig)+2)
+	for k, v := range rowConfig {
 		out[k] = v
 	}
-	out[gollm.PromptCacheKey] = boolConfigValue(spec.PromptCache)
-	out[gollm.ReasoningEnabledKey] = boolConfigValue(spec.Reasoning)
+	for _, key := range []string{gollm.PromptCacheKey, gollm.ReasoningEnabledKey} {
+		if v, set := entry.Config[key]; set {
+			out[key] = v
+		}
+	}
 	return out
 }
 

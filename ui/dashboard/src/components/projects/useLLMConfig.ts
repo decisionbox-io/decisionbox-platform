@@ -645,21 +645,24 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       const savedIdSet = new Set(entries.map((e) => e.id));
 
       // Every form the PUT persisted is saved now — which freezes its id,
-      // and is true whether or not it had a credential to write. Only a form
-      // still waiting on its own key keeps its draft.
+      // and is true whether or not it had a credential to write.
+      //
+      // The DRAFT is a separate question, and it is answered about the write
+      // this save actually made: the field is emptied only where the value
+      // that landed is still the value in it. Every other draft is kept.
+      //
+      // The two were one question before, and the default was to clear: a
+      // field holding a key this save never submitted — a newer one typed
+      // over the one that landed, or a first one typed after the writes were
+      // collected, both possible because the fields stay editable while the
+      // save is in flight — was emptied along with the rest, discarding a
+      // credential that nothing had stored.
       const written = new Map(writes.map(({ id, value }) => [id, value]));
       setEntryForms((prev) => prev.map((f) => {
         if (!savedIdSet.has(f.id)) return f;
-        const stillPending = written.has(f.id) && !landed.has(f.id);
-        if (stillPending) return { ...f, isNew: false };
-        // Cleared only when the field still holds the key that was
-        // written. The fields stay editable while a save is in flight, so
-        // an operator can have typed a NEWER key into one whose earlier
-        // value landed — and that one was never submitted.
-        if (written.has(f.id) && f.apiKey !== written.get(f.id)) {
-          return { ...f, isNew: false };
-        }
-        return { ...f, apiKey: '', isNew: false };
+        const frozen = { ...f, isNew: false };
+        if (landed.has(f.id) && f.apiKey === written.get(f.id)) return { ...frozen, apiKey: '' };
+        return frozen;
       }));
 
       // Pending is what the server is actually holding wrong: the key

@@ -493,3 +493,74 @@ describe('LLMProvidersPanel — a pending credential stops the request itself', 
     expect(api.listLiveLLMModels).not.toHaveBeenCalled();
   });
 });
+
+// ...but only the STORED-entry route is the unsafe one, and refusing both
+// stranded the recovery. An operator whose credential write failed is told
+// to retype the key; typing it has to make the check work, because Save
+// needs a model and a model needs a reachable connection.
+describe('LLMProvidersPanel — a typed credential clears the pending refusal', () => {
+  beforeEach(() => { jest.clearAllMocks(); });
+
+  it('checks the connection in flight rather than asking about the entry', async () => {
+    render(
+      <MantineProvider>
+        <LLMProvidersPanel
+          projectId="proj-1"
+          providers={PROVIDERS}
+          value={[form({ id: 'default', apiKey: 'the-retyped-key' })]}
+          onChange={jest.fn()}
+          secrets={[{ key: 'llm-credentials', masked: 'sk-***old', updated_at: '' }]}
+          layersByProviderId={{}}
+          savedIds={['default']}
+          savedEntries={entriesFrom([form({ id: 'default' })])}
+          credentialsPending={['default']}
+        />
+      </MantineProvider>,
+    );
+    fireEvent.click(screen.getAllByRole('button', { name: 'Check connection' })[0]);
+    await act(async () => {});
+    // The typed key, against the form's own connection.
+    expect(api.listLiveLLMModels).toHaveBeenCalledWith(
+      'bedrock',
+      expect.objectContaining({ api_key: 'the-retyped-key' }),
+    );
+    // Never the route that would use the credential the server still holds.
+    expect(api.listLiveLLMModelsForProvider).not.toHaveBeenCalled();
+  });
+});
+
+// The reserved slot a project with nothing stored opens on is `isNew` — it
+// has not been saved — and the id field is derived from the name for new
+// entries. So typing a name into it moved the entry off `default`, and the
+// default-model editor, which belongs to that id, vanished with it; nothing
+// in the form could put it back.
+//
+// (#581 reaches the same dead end from the Name field's existence. This
+// closes it where the id is decided, which also covers whatever else renames
+// an entry.)
+describe('LLMProvidersPanel — renaming the unsaved reserved slot', () => {
+  it('changes the label and leaves the reserved id where it is', () => {
+    const onChange = jest.fn();
+    render(
+      <MantineProvider>
+        <LLMProvidersPanel
+          projectId="proj-1" providers={PROVIDERS}
+          value={[form({ id: 'default', label: '', isNew: true })]}
+          onChange={onChange} secrets={[]} layersByProviderId={{}} savedIds={[]}
+        />
+      </MantineProvider>,
+    );
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'My Bedrock' } });
+    const next = onChange.mock.calls.at(-1)![0];
+    expect(next[0].label).toBe('My Bedrock');
+    expect(next[0].id).toBe('default');
+  });
+
+  // And a genuinely new entry still gets its id from the name: the guard is
+  // about reserved ids, not about unsaved ones.
+  it('still derives the id of an entry that has none', () => {
+    const onChange = renderPanel([form({ id: 'default' }), form({ id: '', isNew: true })]);
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Cheap' } });
+    expect(onChange.mock.calls.at(-1)![0][1].id).toBe('cheap');
+  });
+});

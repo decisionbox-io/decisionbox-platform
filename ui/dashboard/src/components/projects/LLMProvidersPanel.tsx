@@ -31,7 +31,8 @@ import { IconAlertCircle, IconPlus, IconShieldCheck, IconTrash } from '@tabler/i
 import {
   api, DEFAULT_LLM_PROVIDER_ID, LayerModel, LLMProviderEntry, LiveModel,
   llmEntryDisplayName, llmProviderIdFromName,
-  ProviderMeta, SecretEntryResponse, isValidLLMProviderId, llmProviderSecretKey,
+  ProviderMeta, SecretEntryResponse, isReservedLLMProviderId, isValidLLMProviderId,
+  llmProviderSecretKey,
 } from '@/lib/api';
 import {
   CredentialsPhaseValue, ProviderCredentialsPhase, emptyCredentials,
@@ -286,7 +287,25 @@ export function LLMProvidersPanel({
    */
   const setName = (index: number, label: string) => {
     const form = value[index];
-    if (!form.isNew) {
+    // A RESERVED id never moves, saved or not.
+    //
+    // The id is the secret key and what layer rows point at, and the reserved
+    // ones are fixed by the API: layer_models.default must name `default`. The
+    // slot a project with nothing stored opens on is that entry, and it is
+    // `isNew` only in the sense that it has not been saved — so re-deriving
+    // its id on a keystroke moved it off `default`, after which nothing in
+    // the form could put it back and the default-model editor, which belongs
+    // to that id, vanished with it.
+    //
+    // (#581 reaches the same dead end from the Name field's existence; this
+    // closes it from the id's side, which is where the id is decided.)
+    //
+    // An id the form has not derived yet is UNDECIDED, not reserved: a
+    // just-added entry carries no id and it is this function that gives it
+    // one. (isReservedLLMProviderId normalizes the empty id to `default`,
+    // which is right for a stored entry and wrong for a blank form.)
+    const undecided = form.id === '';
+    if (!form.isNew || (!undecided && isReservedLLMProviderId(form.id))) {
       update(index, { label });
       return;
     }
@@ -457,22 +476,6 @@ export function LLMProvidersPanel({
                 // that uses it would send it to the host just stored.
                 hasStoredCredential={Boolean(savedSecret) && !credentialsPending?.includes(form.id)}
                 onLoad={async (cfg) => {
-                  // Checked HERE, not only on the button.
-                  //
-                  // hasStoredCredential disables the first Check connection,
-                  // but onLoad is reached again from Refresh model list once
-                  // the phase has advanced — and its saved-entry branch asks
-                  // the server, which uses the credential it HOLDS. On a
-                  // connection whose replacement has not landed that is the
-                  // previous host's key, sent to the newly stored host. The
-                  // guard belongs where the request is made.
-                  if (credentialsPending?.includes(form.id)) {
-                    return {
-                      ok: true,
-                      liveError: 'This connection\u2019s credential has not been saved yet. '
-                        + 'Type it again and press Save LLM configuration, then check it.',
-                    };
-                  }
                   // Which endpoint this check actually exercises matters, and
                   // the two routes answer different questions:
                   //
@@ -510,7 +513,25 @@ export function LLMProvidersPanel({
                   const savedEntry = savedEntries?.find((e) => e.id === form.id);
                   const edited = Boolean(formEntry && savedEntry
                     && connectionKeyFor(formEntry) !== connectionKeyFor(savedEntry));
-                  const inFlight = form.isNew || !savedIds.includes(form.id) || typedCredential || edited;
+                  // A pending credential forces the IN-FLIGHT route and, with
+                  // nothing typed, refuses.
+                  //
+                  // Only the stored-entry route is unsafe: it asks the server,
+                  // which uses the credential it HOLDS — on a connection whose
+                  // replacement has not landed, the previous host's key sent to
+                  // the newly stored host. The draft route reads no stored
+                  // credential at all, so blocking it only stranded the
+                  // recovery: an operator switching provider to get out of the
+                  // mess could not discover a model, and Save needs one.
+                  const pending = Boolean(credentialsPending?.includes(form.id));
+                  if (pending && !typedCredential) {
+                    return {
+                      ok: true,
+                      liveError: 'This connection\u2019s credential has not been saved yet. '
+                        + 'Type it here to check the connection, then press Save LLM configuration.',
+                    };
+                  }
+                  const inFlight = form.isNew || !savedIds.includes(form.id) || typedCredential || edited || pending;
                   try {
                     const resp = inFlight
                       ? await api.listLiveLLMModels(form.provider, cfg)
