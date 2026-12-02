@@ -412,7 +412,7 @@ describe('ScoringBreakdown, priority axis', () => {
 
     expect(screen.getByTestId('priority-heading')).toHaveTextContent('Priority: Act now');
     expect(screen.getByTestId('priority-words'))
-      .toHaveTextContent('Top of the list: it rates high on severity and the evidence behind it is strong enough to act on.');
+      .toHaveTextContent('Top of the list: it rates high on severity, with confidence the ranking counts as trusted.');
     expect(screen.queryByTestId('priority-cell')).not.toBeInTheDocument();
 
     await openCalculation();
@@ -429,14 +429,14 @@ describe('ScoringBreakdown, priority axis', () => {
       axis="priority"
     />);
     expect(screen.getByTestId('priority-words'))
-      .toHaveTextContent('It rates high on severity, but the evidence behind it is not strong enough to act on yet');
+      .toHaveTextContent('It rates high on severity, but its confidence is not one the ranking trusts');
   });
 
   it.each([
-    ['medium', 'high', 'It rates medium on severity and the evidence behind it is strong enough to act on.'],
-    ['medium', 'low', 'It rates medium on severity, and the evidence behind it is not strong enough to act on yet.'],
-    ['low', 'medium', 'It rates low on severity and the evidence behind it is strong enough to act on.'],
-    ['low', 'not_confirmed', 'It rates low on severity, and the evidence behind it is not strong enough to act on yet.'],
+    ['medium', 'high', 'It rates medium on severity, with confidence the ranking counts as trusted.'],
+    ['medium', 'low', 'It rates medium on severity, and its confidence is not one the ranking trusts.'],
+    ['low', 'medium', 'It rates low on severity, with confidence the ranking counts as trusted.'],
+    ['low', 'not_confirmed', 'It rates low on severity, and its confidence is not one the ranking trusts.'],
   ])('covers the %s severity / %s confidence cell', (severity, confidence, sentence) => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({
@@ -530,6 +530,22 @@ describe('the badges open their own axis', () => {
   // stay true is that the keyboard path EXISTS: the detail-page shape renders
   // the same component inline, where its disclosure is an ordinary focusable
   // button carrying more than the hover does.
+  // A recommendation does not measure its own severity: it takes the highest
+  // of the insights it cites. Without saying so, the card describes another
+  // document's driver and weight as if they were this one's -- and can report
+  // "no checked figure qualified" on a recommendation that cites a percentage.
+  it('says a recommendation inherited its severity, and an insight does not', () => {
+    const { unmount } = wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" inherited />);
+    expect(screen.getByTestId('severity-inherited'))
+      .toHaveTextContent('Taken from the most severe insight this cites, not measured here');
+    // The driver sentence is still there, now attributed.
+    expect(screen.getByTestId('severity-words')).toHaveTextContent('Driven by 34.00%');
+    unmount();
+
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    expect(screen.queryByTestId('severity-inherited')).not.toBeInTheDocument();
+  });
+
   it('reaches the calculation by keyboard where the card is rendered inline', async () => {
     const user = userEvent.setup();
     wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
@@ -730,7 +746,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
     await user.hover(screen.getByTestId('priority-tier'));
     await waitFor(() => {
       expect(screen.getByTestId('priority-words'))
-        .toHaveTextContent('It rates high on severity, but the evidence behind it is not strong enough to act on yet');
+        .toHaveTextContent('It rates high on severity, but its confidence is not one the ranking trusts');
     });
     // Specifically does NOT assert a refutation, for any of the three.
     expect(screen.queryByText(/contradict/i)).not.toBeInTheDocument();

@@ -23,6 +23,7 @@ export function SeverityCell({
   showDriver = true,
   labelForm = 'full',
   analysisArea,
+  inherited,
 }: {
   scoring: Scoring | undefined;
   severity: string;
@@ -32,6 +33,8 @@ export function SeverityCell({
   labelForm?: 'full' | 'short';
   /** Passed through to the breakdown's weight sentence. */
   analysisArea?: string;
+  /** Passed through: a recommendation's severity is inherited, not measured. */
+  inherited?: boolean;
 }) {
   if (scoring?.severity_band) {
     return (
@@ -41,6 +44,7 @@ export function SeverityCell({
         showDriver={showDriver}
         labelForm={labelForm}
         analysisArea={analysisArea}
+        inherited={inherited}
       />
     );
   }

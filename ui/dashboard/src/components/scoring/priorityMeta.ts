@@ -149,19 +149,24 @@ export function priorityWords(
   // 0.60 area baseline weighted 2.5x reaches High and Act now without anything
   // about its impact having been measured at all -- and its own severity card
   // says "not quantified" two lines down.
+  // Names what the matrix USED, and certifies nothing. "Strong enough to act
+  // on" was still a claim about the evidence, and the trusted column includes
+  // Medium -- where a `partial` verdict lands, including a partial returned
+  // precisely BECAUSE a verdict lacked evidence. Saying the evidence warrants
+  // action there tells a reader the opposite of what validation found.
   switch (severityBand) {
     case 'high':
       return trusted
-        ? 'Top of the list: it rates high on severity and the evidence behind it is strong enough to act on.'
-        : 'It rates high on severity, but the evidence behind it is not strong enough to act on yet — worth checking first.';
+        ? 'Top of the list: it rates high on severity, with confidence the ranking counts as trusted.'
+        : 'It rates high on severity, but its confidence is not one the ranking trusts — worth checking first.';
     case 'medium':
       return trusted
-        ? 'It rates medium on severity and the evidence behind it is strong enough to act on.'
-        : 'It rates medium on severity, and the evidence behind it is not strong enough to act on yet.';
+        ? 'It rates medium on severity, with confidence the ranking counts as trusted.'
+        : 'It rates medium on severity, and its confidence is not one the ranking trusts.';
     case 'low':
       return trusted
-        ? 'It rates low on severity and the evidence behind it is strong enough to act on.'
-        : 'It rates low on severity, and the evidence behind it is not strong enough to act on yet.';
+        ? 'It rates low on severity, with confidence the ranking counts as trusted.'
+        : 'It rates low on severity, and its confidence is not one the ranking trusts.';
     default:
       // A band this build does not know -- a newer engine's. The tier label
       // and its gloss still render; inventing a sentence for a band whose

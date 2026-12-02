@@ -25,7 +25,7 @@ export function PriorityBadge({
   const meta = priorityMeta(scoring.priority_tier);
 
   return (
-<HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
+    <HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
       <HoverCard.Target>
         <span style={{ display: 'inline-flex', alignItems: 'center', cursor: 'help' }}>
           <Badge

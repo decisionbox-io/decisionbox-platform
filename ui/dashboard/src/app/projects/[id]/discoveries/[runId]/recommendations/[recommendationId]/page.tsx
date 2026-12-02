@@ -131,7 +131,7 @@ export default function RecommendationDetailPage() {
               work an action is. */}
           <PriorityCell scoring={recommendation.evidence_scoring} />
           <SeverityCell scoring={recommendation.evidence_scoring}
-            severity={recommendation.severity ?? ''} showDriver={false} />
+            severity={recommendation.severity ?? ''} showDriver={false} inherited />
           {recommendation.category && <Badge variant="outline">{recommendation.category}</Badge>}
           <FeedbackButtons projectId={id} discoveryId={runId} targetType="recommendation" targetId={recommendationId}
             feedback={feedback} onUpdate={setFeedback} />
@@ -222,7 +222,7 @@ export default function RecommendationDetailPage() {
             verifier agreed this action follows from those findings. */}
         {recommendation.evidence_scoring && (
           <Card withBorder p="lg" data-testid="scoring-card">
-            <ScoringBreakdown scoring={recommendation.evidence_scoring} axis="all" />
+            <ScoringBreakdown scoring={recommendation.evidence_scoring} axis="all" inherited />
           </Card>
         )}
 

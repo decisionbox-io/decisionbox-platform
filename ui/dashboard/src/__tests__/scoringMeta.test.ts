@@ -160,13 +160,24 @@ describe('matrixCellWords', () => {
 // The priority sentence is keyed on the two bands the matrix reads, which is
 // what lets one tier cover several cells without describing the wrong one.
 describe('priorityWords', () => {
-  it('distinguishes trusted from untrusted evidence at every severity', () => {
+  it('distinguishes trusted from untrusted confidence at every severity', () => {
     expect(priorityWords('high', 'high')).toMatch(/Top of the list: it rates high on severity/);
-    expect(priorityWords('high', 'low')).toMatch(/rates high on severity, but the evidence behind it is not strong enough/);
-    expect(priorityWords('medium', 'medium')).toMatch(/rates medium on severity and the evidence behind it is strong enough/);
-    expect(priorityWords('medium', 'unverifiable')).toMatch(/rates medium on severity, and the evidence behind it is not strong enough/);
-    expect(priorityWords('low', 'high')).toMatch(/rates low on severity and the evidence behind it is strong enough/);
-    expect(priorityWords('low', 'not_confirmed')).toMatch(/rates low on severity, and the evidence behind it is not strong enough/);
+    expect(priorityWords('high', 'low')).toMatch(/rates high on severity, but its confidence is not one the ranking trusts/);
+    expect(priorityWords('medium', 'medium')).toMatch(/rates medium on severity, with confidence the ranking counts as trusted/);
+    expect(priorityWords('medium', 'unverifiable')).toMatch(/rates medium on severity, and its confidence is not one the ranking trusts/);
+    expect(priorityWords('low', 'high')).toMatch(/rates low on severity, with confidence the ranking counts as trusted/);
+    expect(priorityWords('low', 'not_confirmed')).toMatch(/rates low on severity, and its confidence is not one the ranking trusts/);
+  });
+
+  // It names the band the matrix USED and certifies nothing about the
+  // evidence. The trusted column includes Medium, where a `partial` verdict
+  // lands -- including a partial returned precisely BECAUSE a verdict lacked
+  // evidence, so "strong enough to act on" told a reader the opposite of what
+  // validation found.
+  it.each(['high', 'medium'])('does not certify the evidence for %s confidence', (band) => {
+    const got = priorityWords('high', band);
+    expect(got).toMatch(/confidence the ranking counts as trusted/);
+    expect(got).not.toMatch(/strong enough|confirm/i);
   });
 
   // The band is a RATING and not always a measurement: an unquantified
@@ -185,14 +196,9 @@ describe('priorityWords', () => {
   // validation checked only some of that document's claims, so "we confirmed
   // it" would overstate what happened. The untrusted half must not claim a
   // refutation either: only one of its three bands means one.
-  it.each(['high', 'medium'])('does not call %s confidence a confirmation', (band) => {
-    expect(priorityWords('high', band)).not.toMatch(/confirm/i);
-    expect(priorityWords('high', band)).toMatch(/strong enough to act on/);
-  });
-
   it.each(['low', 'unverifiable', 'not_confirmed'])('claims no refutation for %s', (band) => {
     expect(priorityWords('high', band)).not.toMatch(/contradict/i);
-    expect(priorityWords('high', band)).toMatch(/not strong enough to act on/);
+    expect(priorityWords('high', band)).toMatch(/not one the ranking trusts/);
   });
 
   it('says nothing for a severity band this build does not know', () => {

@@ -116,7 +116,11 @@ function PrioritySummary({ scoring }: { scoring: Scoring }) {
   );
 }
 
-function SeveritySummary({ scoring, analysisArea }: { scoring: Scoring; analysisArea?: string }) {
+function SeveritySummary({ scoring, analysisArea, inherited }: {
+  scoring: Scoring;
+  analysisArea?: string;
+  inherited?: boolean;
+}) {
   const meta = severityMeta(scoring.severity_band);
   const driver = severityWords(scoring.severity_driver);
   // Both default to 0 here for the same reason the derivation does: this
@@ -129,6 +133,16 @@ function SeveritySummary({ scoring, analysisArea }: { scoring: Scoring; analysis
   return (
     <>
       <AxisHeading axis="Severity" value={meta.short} testId="severity-heading" />
+      {/* A recommendation does not measure its own severity: it takes the
+          highest of the insights it cites. So the driver and the weight on
+          this card belong to THAT insight, and a card that says "driven by
+          34.00%" without saying whose figure that was can contradict the
+          recommendation's own citations. */}
+      {inherited && (
+        <Sentence testId="severity-inherited">
+          Taken from the most severe insight this cites, not measured here:
+        </Sentence>
+      )}
       <Sentence testId="severity-words">{driver || meta.gloss}</Sentence>
       {weight !== '' && <Sentence testId="severity-weight-words">{weight}</Sentence>}
     </>
@@ -366,6 +380,7 @@ export function ScoringBreakdown({
   scoring,
   axis = 'confidence',
   analysisArea,
+  inherited,
 }: {
   scoring: Scoring;
   axis?: ScoringAxis;
@@ -375,6 +390,12 @@ export function ScoringBreakdown({
    * says an area set its own weight but never which area.
    */
   analysisArea?: string;
+  /**
+   * True for a RECOMMENDATION, whose severity is the highest of the insights
+   * it cites rather than a measurement of its own. Its confidence axis is its
+   * own, so only the severity half is labelled.
+   */
+  inherited?: boolean;
 }) {
   const engines = useScoringEngines();
   const engine = engineFor(engines, scoring.engine_version);
@@ -395,7 +416,9 @@ export function ScoringBreakdown({
       {all && <Text size="sm" fw={600}>How this was scored</Text>}
 
       {showPriority && <PrioritySummary scoring={scoring} />}
-      {showSeverity && <SeveritySummary scoring={scoring} analysisArea={analysisArea} />}
+      {showSeverity && (
+        <SeveritySummary scoring={scoring} analysisArea={analysisArea} inherited={inherited} />
+      )}
       {showConfidence && <ConfidenceSummary scoring={scoring} />}
 
       <Disclosure>

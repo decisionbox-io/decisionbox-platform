@@ -25,6 +25,7 @@ export function SeverityBadge({
   showDriver = true,
   labelForm = 'full',
   analysisArea,
+  inherited,
 }: {
   scoring: Scoring;
   size?: 'xs' | 'sm' | 'md';
@@ -35,13 +36,15 @@ export function SeverityBadge({
   labelForm?: 'full' | 'short';
   /** Passed to the breakdown, which names the area an override weighted. */
   analysisArea?: string;
+  /** Passed through: a recommendation's severity is inherited, not measured. */
+  inherited?: boolean;
 }) {
   const meta = severityMeta(scoring.severity_band);
   const driver = driverSummary(scoring.severity_driver);
   const unquantified = notQuantified(scoring.severity_driver);
 
   return (
-<HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
+    <HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
       <HoverCard.Target>
         {/* The figure sits UNDER the band, not beside it. Beside, the two
             compete for one column's width in a list whose rows are already
@@ -74,7 +77,7 @@ export function SeverityBadge({
         </span>
       </HoverCard.Target>
       <HoverCard.Dropdown>
-        <ScoringBreakdown scoring={scoring} axis="severity" analysisArea={analysisArea} />
+        <ScoringBreakdown scoring={scoring} axis="severity" analysisArea={analysisArea} inherited={inherited} />
       </HoverCard.Dropdown>
     </HoverCard>
   );

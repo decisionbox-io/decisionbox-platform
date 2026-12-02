@@ -279,7 +279,7 @@ export default function RecommendationsListPage() {
                 <div style={{ display: 'flex', gap: 6, marginBottom: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                   <PriorityCell scoring={rec.evidence_scoring} size="xs" />
                   <SeverityCell scoring={rec.evidence_scoring} severity={rec.severity ?? ''}
-                    size="xs" showDriver={false} />
+                    size="xs" showDriver={false} inherited />
                   {rec.expected_impact?.estimated_improvement && (
                     rec.expected_impact.estimated_improvement.length > 30
                       ? <span style={{ fontSize: 12, color: 'var(--db-green-text)' }}>
