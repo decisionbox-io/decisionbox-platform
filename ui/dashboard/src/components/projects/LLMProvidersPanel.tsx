@@ -556,7 +556,11 @@ export function LLMProvidersPanel({
                     if (!inFlight && live) {
                       const answer = await live.reloadModelsFor(form.id);
                       setLiveModels((prev) => ({ ...prev, [form.id]: answer?.models ?? [] }));
-                      return { ok: true, liveError: answer?.liveError };
+                      // requestError first: the request failed, which is a
+                      // different thing from the endpoint answering with no
+                      // models, and reporting neither made a failed check
+                      // read as a successful one.
+                      return { ok: true, liveError: answer?.requestError ?? answer?.liveError };
                     }
                     if (!inFlight) {
                       // No shared instance: this card is being rendered on

@@ -18,7 +18,7 @@ jest.mock('@/components/projects/WarehouseConfigPanel', () => ({
 jest.mock('@/components/ProviderCredentialsPhase', () => ({
   ProviderCredentialsPhase: ({ value, onLoad, children, hasStoredCredential }: {
     value: { provider: string; authMethod: string; config: Record<string, string>; apiKey: string };
-    onLoad: (cfg: Record<string, string>) => Promise<unknown>;
+    onLoad: (cfg: Record<string, string>) => Promise<{ liveError?: string } | unknown>;
     children?: React.ReactNode;
     // The real component disables its load button when a credential is
     // needed and neither a typed nor a stored one is available, so whether
@@ -32,11 +32,18 @@ jest.mock('@/components/ProviderCredentialsPhase', () => ({
           const cfg: Record<string, string> = { ...value.config };
           if (value.authMethod) cfg.auth_method = value.authMethod;
           if (value.apiKey) cfg.api_key = value.apiKey;
-          void onLoad(cfg);
+          // The real component shows what onLoad reports beside the
+          // connection; without that a test cannot tell a check that failed
+          // from one that found nothing.
+          void onLoad(cfg).then((r) => {
+            const el = document.querySelector('[data-live-error]');
+            if (el) el.textContent = (r as { liveError?: string } | undefined)?.liveError ?? '';
+          });
         }}
       >
         Check connection
       </button>
+      <span data-live-error="" />
       {children}
     </div>
   ),
@@ -661,5 +668,49 @@ describe('LLMProvidersPanel — a check on a stored connection updates the share
       .toEqual(['fresh-from-the-server']);
     // And it is not a draft answer, so nothing is filed as one.
     expect(discovered).not.toHaveBeenCalled();
+  });
+});
+
+// --- review round 25 --------------------------------------------------
+
+// A request that FAILED is not the same answer as an endpoint that served
+// no models, and routing the stored-connection check through the shared
+// instance lost the difference: that instance swallows a failure so a
+// background load stays retryable, and the card reported success with no
+// models and nothing to read.
+describe('LLMProvidersPanel — a failed check on a stored connection says so', () => {
+  beforeEach(() => { jest.clearAllMocks(); });
+
+  it('reports the request failure beside the connection', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockRejectedValue(new Error('503 upstream'));
+    const seen: UseLiveLayerModels[] = [];
+    function Host() {
+      const entry = entriesFrom([form({ id: 'default' })])[0];
+      const live = useLiveLayerModels({
+        projectId: 'proj-1', entries: [entry], savedEntries: [entry],
+      });
+      seen.push(live);
+      return (
+        <MantineProvider>
+          <LLMProvidersPanel
+            projectId="proj-1"
+            providers={PROVIDERS}
+            value={[form({ id: 'default' })]}
+            onChange={jest.fn()}
+            secrets={[{ key: 'llm-credentials', masked: 'sk-***', updated_at: '' }]}
+            layersByProviderId={{}}
+            savedIds={['default']}
+            savedEntries={[entry]}
+            live={live}
+          />
+        </MantineProvider>
+      );
+    }
+    render(<Host />);
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Check connection' })[0]);
+    await act(async () => {});
+
+    expect(document.querySelector('[data-live-error]')?.textContent).toContain('503 upstream');
   });
 });

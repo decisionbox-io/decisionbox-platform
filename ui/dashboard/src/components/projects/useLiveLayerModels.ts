@@ -43,6 +43,21 @@ export function hasUpstreamRows(models: LiveModel[] | null | undefined): boolean
  */
 export const LAYER_TABLE_DESCRIPTIONS = 'table_descriptions';
 
+/**
+ * What a listing came back with: the models, the live_error the API returns
+ * beside catalogue-only rows when upstream discovery failed, and — for a
+ * request that failed outright — the failure itself.
+ *
+ * The last one is why this is a shape rather than a list. A background load
+ * must swallow a failure to stay retryable; a caller that pressed a button
+ * has to be told.
+ */
+export interface LiveListing {
+  models: LiveModel[];
+  liveError?: string;
+  requestError?: string;
+}
+
 export interface UseLiveLayerModelsOptions {
   projectId: string;
   /** The project's provider entries, as currently edited. */
@@ -90,13 +105,9 @@ export interface UseLiveLayerModels {
    * returns the answer for a caller that also reports it — undefined where
    * nothing was asked, or where a save overtook the request.
    */
-  loadModelsFor: (
-    entryId: string, layer?: string,
-  ) => Promise<{ models: LiveModel[]; liveError?: string } | undefined>;
+  loadModelsFor: (entryId: string, layer?: string) => Promise<LiveListing | undefined>;
   /** Drops what was loaded for a layer's connection and fetches it again. */
-  reloadModelsFor: (
-    entryId: string, layer?: string,
-  ) => Promise<{ models: LiveModel[]; liveError?: string } | undefined>;
+  reloadModelsFor: (entryId: string, layer?: string) => Promise<LiveListing | undefined>;
   /** True when the form has moved away from what the server has. */
   connectionUnsaved: (entryId: string) => boolean;
   /**
@@ -242,7 +253,7 @@ export function useLiveLayerModels({
    */
   const loadModelsFor = async (
     entryId: string, layer = DEFAULT_LAYER,
-  ): Promise<{ models: LiveModel[]; liveError?: string } | undefined> => {
+  ): Promise<LiveListing | undefined> => {
     // An empty projectId is the instance a panel creates only because hook
     // order has to stay stable while the HOST owns the real one. There is
     // nothing to load for it, and asking would be a request against no
@@ -271,7 +282,7 @@ export function useLiveLayerModels({
       if (savedGenerationRef.current !== generation) return undefined;
       setLiveByEntry((prev) => ({ ...prev, [key]: resp.models }));
       return { models: resp.models, liveError: resp.live_error };
-    } catch {
+    } catch (e: unknown) {
       // A failure is not a verdict for the session. An entry the user has
       // just added is not on the server yet, so this 404s — and leaving it
       // marked as requested meant the picker stayed empty even after the
@@ -283,7 +294,12 @@ export function useLiveLayerModels({
       requestedRef.current.delete(key);
       if (savedGenerationRef.current !== generation) return undefined;
       setLiveByEntry((prev) => ({ ...prev, [key]: [] }));
-      return undefined;
+      // Swallowed for the BACKGROUND load — a 404 for an entry the server
+      // does not have yet is not a verdict — but handed back to a caller
+      // that asked on purpose. Returning nothing let the card report a
+      // failed check as a successful one with no models, and the credentials
+      // panel advanced past a connection that had not answered.
+      return { models: [], requestError: e instanceof Error ? e.message : String(e) };
     }
   };
 
