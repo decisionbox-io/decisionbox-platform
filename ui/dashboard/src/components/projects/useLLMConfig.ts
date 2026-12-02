@@ -403,12 +403,13 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     // discovery to the draft's lifetime is the missing half of keying by
     // connection.
     const credentialDraftMoved: string[] = [];
-    // The subset where the draft was ABANDONED — a field that held a key and
-    // now holds none, or a card that is gone. A model picked from what that
-    // key could reach has nothing standing behind it any more, while a key
-    // still being EDITED is the credential the next save will write, so a
-    // model picked under it is still the model being chosen.
-    const draftAbandoned = new Set<string>();
+    // The same ids as a set, for the rows that point at them. A draft that
+    // MOVED at all invalidates a model picked under it, not only one that
+    // was emptied: the list came from the key as it was, and the next key
+    // may not serve what the last one did. The list itself is already
+    // dropped on the same edit, so keeping the choice was the inconsistent
+    // half.
+    const draftMoved = new Set<string>();
     const endpointOf = (f: ProviderEntryForm | undefined) => (f?.config?.['endpoint_id'] ?? '').trim();
     for (const f of next) {
       const before = entryForms.find((p) => p.id === f.id);
@@ -428,7 +429,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         // new key has never been tried against, ready to be offered again
         // the moment the form returns to it.
         credentialDraftMoved.push(f.id);
-        if (before.apiKey && !f.apiKey) draftAbandoned.add(f.id);
+        draftMoved.add(f.id);
       }
     }
     // And the forms that are GONE. The loop above walks the survivors, so a
@@ -441,7 +442,7 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       if (!before.apiKey) continue;
       if (next.some((f) => f.id === before.id)) continue;
       credentialDraftMoved.push(before.id);
-      draftAbandoned.add(before.id);
+      draftMoved.add(before.id);
     }
 
     setEntryForms(next);
@@ -449,23 +450,23 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       setCredentialDraftGeneration((n) => n + 1);
       setDiscoveredModels((prev) => dropDiscoveriesForEntries(prev, credentialDraftMoved));
     }
-    if (repointed.size === 0 && endpointed.size === 0 && draftAbandoned.size === 0) return;
+    if (repointed.size === 0 && endpointed.size === 0 && draftMoved.size === 0) return;
     setLayerModels((rows) => {
       const out: Record<string, LayerModel> = {};
       for (const [layer, row] of Object.entries(rows)) {
         const id = row.provider_id || DEFAULT_LLM_PROVIDER_ID;
         let edited = row;
         if (repointed.has(id) || endpointed.has(id)) edited = { ...edited, model: '' };
-        // A model PICKED while the abandoned key was in force, cleared for
-        // the same reason a repointed entry's is: it was chosen against
-        // something that no longer holds. Dropping the LIST alone left the
-        // choice behind and the per-layer save enabled, so a model only that
-        // key could reach could still be stored.
+        // A model PICKED while this entry's previous key was in force,
+        // cleared for the same reason a repointed entry's is: it was chosen
+        // against something that no longer holds. Dropping the LIST alone
+        // left the choice behind and the per-layer save enabled, so a model
+        // only that key could reach could still be stored.
         //
         // Only what was picked under it. A model that was already there —
         // stored, or pre-filled from the legacy fields — was reachable
         // before any of this and is not a credential edit's business.
-        if (draftAbandoned.has(id) && row.model && pickedUnderDraft[layer]) {
+        if (draftMoved.has(id) && row.model && pickedUnderDraft[layer]) {
           edited = { ...edited, model: '' };
         }
         if (endpointed.has(id) && edited.config?.['wire_override']) {

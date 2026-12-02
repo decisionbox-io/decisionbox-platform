@@ -3860,6 +3860,17 @@ func TestGetProjectLLMConfig_SeededDefaultToggles(t *testing.T) {
 			why:              "the orchestrator ORs the field with the config entry, so this project is running with reasoning on",
 		},
 		{
+			// "off" and "0" are the same word to the resolver, so they have
+			// to be the same word to the seed. Written out as "anything but
+			// `false` is on", the pre-fill offered to turn caching ON for a
+			// project that has it off.
+			name:             "the whole vocabulary of off, not just the word false",
+			storedDefaultCfg: map[string]string{gollm.PromptCacheKey: "off"},
+			wantPromptCache:  "false",
+			wantReasoning:    "false",
+			why:              "parseBoolConfig reads off as disabled, and that is what the layer resolves to",
+		},
+		{
 			name:             "an entry that turns caching on does not beat a project field that turned it off",
 			promptCacheField: &no,
 			storedDefaultCfg: map[string]string{gollm.PromptCacheKey: "true"},

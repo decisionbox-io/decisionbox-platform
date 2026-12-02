@@ -1516,28 +1516,32 @@ describe('useLLMConfig — abandoning a credential draft takes the choices made 
     expect(hook.result.current.layerModels['default']?.model).toBe('opus');
   });
 
-  it('keeps a choice while the key is still being edited', async () => {
+  // REPLACED, not only emptied. The list a model was picked from came from
+  // the key as it was, and the next key need not serve what the last one
+  // did — the list is already dropped on the same edit, so keeping the
+  // choice was the inconsistent half.
+  it('clears a choice when the key is replaced with another', async () => {
     const hook = await loadedWith(CONFIGURED);
     act(() => {
       hook.result.current.setEntryForms(
-        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-replacement-ke' })),
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-first-key' })),
       );
     });
     act(() => {
       hook.result.current.setLayerModels({
         ...hook.result.current.layerModels,
-        exploration: { provider_id: 'default', model: 'served-by-the-new-key' },
+        exploration: { provider_id: 'default', model: 'served-by-the-first-key' },
       });
     });
-    // One more character: this key is the one the next save writes, so a
-    // model chosen under it is still the model being chosen.
     act(() => {
       hook.result.current.setEntryForms(
-        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-replacement-key' })),
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-different-key' })),
       );
     });
 
-    expect(hook.result.current.layerModels['exploration']?.model).toBe('served-by-the-new-key');
+    expect(hook.result.current.layerModels['exploration']?.model).toBe('');
+    // Still never the stored pair, which no key of this edit's reached for.
+    expect(hook.result.current.layerModels['default']?.model).toBe('opus');
   });
 });
 

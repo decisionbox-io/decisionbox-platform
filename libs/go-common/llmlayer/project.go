@@ -440,17 +440,24 @@ func (c ProjectConfig) defaultEntryToggleSource() map[string]string {
 // prompt_cache true read back as true, and saving the untouched pre-fill
 // turned caching on.
 func (c ProjectConfig) resolvedPromptCache() bool {
-	if c.Legacy.PromptCache != nil {
-		return *c.Legacy.PromptCache
-	}
-	return !strings.EqualFold(
-		strings.TrimSpace(c.defaultEntryToggleSource()[gollm.PromptCacheKey]), "false")
+	// resolveBoolConfig itself, with configured=false: that IS this rule, and
+	// a second spelling of it did not recognise the whole vocabulary. Written
+	// out as "anything but false is on", it read `prompt_cache: "off"` and
+	// `"0"` as enabled where the resolver reads them as disabled — so the
+	// pre-fill offered to turn caching ON for a project that has it off, and
+	// confirming the untouched form would have done it.
+	return resolveBoolConfig(
+		c.defaultEntryToggleSource(), gollm.PromptCacheKey, c.Legacy.PromptCache, true, false)
 }
 
 func (c ProjectConfig) resolvedReasoning() bool {
 	if c.Legacy.Reasoning != nil && *c.Legacy.Reasoning {
 		return true
 	}
+	// gollm.ReasoningEnabled, not parseBoolConfig: this is the OR the
+	// discovery orchestrator performs, and that is the function it performs
+	// it with. The seed has to match what is running, so it asks the same
+	// question of the same code.
 	return gollm.ReasoningEnabled(c.defaultEntryToggleSource())
 }
 
