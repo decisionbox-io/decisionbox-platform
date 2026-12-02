@@ -3,6 +3,7 @@ package verifier
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,6 +72,22 @@ const (
 	// it: the resolution clamps straight back to the model.
 	OutputBoundByModel
 )
+
+// String names the constraint for a log line or a diagnostic report, so the
+// three names live here beside the values rather than being re-derived by
+// every reader. A value outside the set renders as its number instead of
+// silently reading as one of the three.
+func (c OutputConstraint) String() string {
+	switch c {
+	case OutputBoundByOperator:
+		return "operator"
+	case OutputBoundByEnvelope:
+		return "envelope"
+	case OutputBoundByModel:
+		return "model"
+	}
+	return "unknown(" + strconv.Itoa(int(c)) + ")"
+}
 
 // Config bundles verifier + refuter knobs and the shared bundle
 // truncation settings. Defaults are exposed via DefaultConfig so

@@ -5,9 +5,17 @@ import (
 	"testing"
 )
 
-// allStatuses enumerates every Status the matrix considers. The test
-// iterates all 7×7 verifier-vs-refuter combinations × 2 refuterDisabled
-// values = 98 cells, plus the nil edge cases.
+// allStatuses enumerates every Status that can reach Combine() as a
+// verifier's or refuter's own Overall. The test iterates all 7×7
+// verifier-vs-refuter combinations × 2 refuterDisabled values = 98 cells,
+// plus the nil edge cases.
+//
+// StatusSkippedDuplicate is deliberately absent, and its absence is the one
+// exception the count guard below allows: a consolidated duplicate is stamped
+// straight onto the document by the consolidation phase and never enters the
+// agent, so there are never two verdicts to merge for it and Combine() is
+// never called with it. Every status that IS reachable here belongs in this
+// slice.
 var allStatuses = []Status{
 	StatusConfirmed,
 	StatusSupported,
@@ -172,9 +180,15 @@ func TestCombineNilRefuterDisabled(t *testing.T) {
 // TestCombineMatrixCount sanity-checks that we walk exactly the
 // matrix size the plan documents (98 cells), so a future Status added
 // without updating allStatuses won't silently shrink the test.
+//
+// It pins the count rather than deriving it, which is the point: a new Status
+// makes this fail, and whoever adds it then has to decide whether Combine()
+// can receive it (add it here, and update the count) or whether it is stamped
+// outside the agent like StatusSkippedDuplicate (leave it out, and say so
+// beside allStatuses). What it cannot do is let the question go unanswered.
 func TestCombineMatrixCount(t *testing.T) {
 	if got := len(allStatuses); got != 7 {
-		t.Fatalf("allStatuses has %d entries; expected 7 — every new Status must be added to keep matrix coverage", got)
+		t.Fatalf("allStatuses has %d entries; expected 7 — every Status that can reach Combine() must be added to keep matrix coverage", got)
 	}
 	if got := len(allStatuses) * len(allStatuses) * 2; got != 98 {
 		t.Fatalf("matrix size = %d cells; expected 98", got)

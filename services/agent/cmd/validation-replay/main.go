@@ -284,9 +284,15 @@ func run() error {
 	}
 
 	report := MVPReport{
-		ProjectID:      fl.projectID,
-		DiscoveryID:    fl.discoveryID,
-		LLM:            project.LLM.Provider + ":" + project.LLM.Model,
+		ProjectID:   fl.projectID,
+		DiscoveryID: fl.discoveryID,
+		// Each half's own layer, not the project's legacy `llm` entry. Since
+		// per-layer models (#407) a project's validation halves need not run
+		// on the default entry and need not run on each other's, so the
+		// legacy pair named a model that may have issued none of the calls
+		// below — in a report whose whole purpose is saying what ran.
+		VerifierLayer:  replayLayerReport(verifierSpec, cfg.Verifier, verifierClient != nil, verifierLiveReasoning),
+		RefuterLayer:   replayLayerReport(refuterSpec, cfg.Refuter, refuterClient != nil, refuterLiveReasoning),
 		Warehouse:      project.Warehouse.Provider + ":" + project.Warehouse.Datasets[0],
 		RefuterEnabled: cfg.RefuterEnabled,
 		RunCaps:        runCaps,
@@ -757,12 +763,54 @@ func getEnv(k, fallback string) string {
 type MVPReport struct {
 	ProjectID      string           `json:"project_id"`
 	DiscoveryID    string           `json:"discovery_id"`
-	LLM            string           `json:"llm"`
+	VerifierLayer  LayerReport      `json:"verifier_layer"`
+	RefuterLayer   LayerReport      `json:"refuter_layer"`
 	Warehouse      string           `json:"warehouse"`
 	RefuterEnabled bool             `json:"refuter_enabled"`
 	RunCaps        verifier.RunCaps `json:"run_caps"`
 	Mode           string           `json:"mode"`
 	Targets        []TargetResult   `json:"targets"`
+}
+
+// LayerReport is what one validation half actually ran on, and under which
+// budget. The budget belongs here rather than in RunCaps because it is
+// resolved per layer from that layer's model: reading a truncated verdict
+// without it means guessing which of the three constraints was in force.
+type LayerReport struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	// Ran is false for a half this --mode did not exercise, or a refuter
+	// disabled by configuration. Its budget is still reported, because the
+	// resolution ran and a reader comparing two invocations needs it.
+	Ran bool `json:"ran"`
+	// Reasoning is whether the half asked its model for reasoning effort —
+	// the layer's own setting, widened by live detection exactly as
+	// production widens it.
+	Reasoning bool `json:"reasoning"`
+	// TokenCap is the half's whole envelope; MaxOutputTokens the per-round
+	// output ceiling resolved from the model and bounded by that envelope;
+	// MinOutputTokens what each round reserves out of it for the forced
+	// final verdict, and therefore the floor that verdict can land on.
+	TokenCap        int    `json:"token_cap"`
+	MaxOutputTokens int    `json:"max_output_tokens"`
+	MinOutputTokens int    `json:"min_output_tokens"`
+	MaxRounds       int    `json:"max_rounds"`
+	OutputBoundBy   string `json:"output_bound_by"`
+}
+
+// replayLayerReport renders one half's resolved layer and budget.
+func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, liveReasoning bool) LayerReport {
+	return LayerReport{
+		Provider:        spec.Provider,
+		Model:           spec.Model,
+		Ran:             ran,
+		Reasoning:       spec.Reasoning || liveReasoning,
+		TokenCap:        mode.TokenCap,
+		MaxOutputTokens: mode.MaxOutputTokens,
+		MinOutputTokens: mode.MinOutputTokens,
+		MaxRounds:       mode.MaxRounds,
+		OutputBoundBy:   mode.OutputBound.String(),
+	}
 }
 
 type TargetResult struct {

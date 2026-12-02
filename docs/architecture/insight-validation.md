@@ -68,7 +68,7 @@ Both agents consume a read-only `verifier.Bundle` assembled at the start of each
 - `SourceStepsTruncated` + `SourceStepsOmitted` — set when a recommendation's source-step union exceeded the token budget (`VALIDATION_REC_STEPS_TOKEN_BUDGET`, default 12 000).
 - `PriorClaims` — the verifier's enumerated claim set, copied verbatim into the refuter's bundle so both agents attack the same surface.
 
-The bundle is built in-memory from `explorationResult.Steps` (the live slice the orchestrator already holds); no Mongo round-trip is required. The replay CLI (`services/agent/cmd/validation-replay/`) builds the same bundle from the persisted `discovery_exploration_steps` collection — useful for replay-testing a discovery without re-running the agent. The replay CLI uses a direct `warehouse.GetTableSchemaInDataset` shim for `lookup_schema` instead of the production `ai.SchemaProvider` (Qdrant-backed retrieval + ranking); bundle correctness and validator behaviour are identical because the finaliser doesn't depend on schema-ranking layer. It judges with the project's own LLM, whose API key it resolves as the agent does (the `llm-credentials` secret from `SECRET_PROVIDER`, else `LLM_API_KEY`), and it exits non-zero when every LLM call failed, rather than reporting a set of `unverifiable` verdicts as a result.
+The bundle is built in-memory from `explorationResult.Steps` (the live slice the orchestrator already holds); no Mongo round-trip is required. The replay CLI (`services/agent/cmd/validation-replay/`) builds the same bundle from the persisted `discovery_exploration_steps` collection — useful for replay-testing a discovery without re-running the agent. The replay CLI uses a direct `warehouse.GetTableSchemaInDataset` shim for `lookup_schema` instead of the production `ai.SchemaProvider` (Qdrant-backed retrieval + ranking); bundle correctness and validator behaviour are identical because the finaliser doesn't depend on schema-ranking layer. It judges with the project's own **verifier and refuter layers** — resolved through `llmlayer` exactly as a run resolves them, so a project running its two halves on different models is replayed on both — whose credentials it resolves as the agent does (the per-entry `llm-credentials[-<id>]` secret from `SECRET_PROVIDER`, else the entry's sanctioned env fallback), and it exits non-zero when every LLM call failed, rather than reporting a set of `unverifiable` verdicts as a result. Its `--out` report names each half's resolved provider, model, reasoning setting and budget (`verifier_layer` / `refuter_layer`, including `output_bound_by`), because a truncated verdict cannot be diagnosed without knowing which of the three output constraints was in force.
 
 ## The four tools
 
@@ -139,9 +139,9 @@ The refuter is adversarial: its job is to find row-level evidence that contradic
 1. **In-loop**: every refuter `submit_verdict` on a normal round is rejected if `queries_issued + step_reads_used == 0`. The rejection is appended to `recent_tool_errors`; the model must call a tool and retry. `lookup_schema` does NOT count as evidence-gathering — only `query_warehouse` and `read_step_rows` do.
 2. **Forced final**: when the loop runs out of rounds, the forced-final verdict is accepted but the `Overall` is downgraded to `partial` with reason `refuter discipline: zero tool calls before forced final`.
 
-## Combine() — the 7-status matrix
+## Combine() — the status matrix
 
-After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` merges them into one of seven combined statuses:
+After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` merges them into one of seven combined statuses. An eighth, `skipped_duplicate`, exists in the taxonomy but never reaches `Combine()` — see the note under the table:
 
 | Combined | Meaning |
 |---|---|
@@ -152,6 +152,8 @@ After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` 
 | `unverifiable` | No row evidence available for the headline (binary columns, beyond-snapshot, no tool succeeded). |
 | `validation_disabled` | Validator not constructed (no LLM client at run start). |
 | `skipped_budget_cap` | Run-level cap reached before this doc was reached. |
+
+An eighth status, `skipped_duplicate`, is **stamped directly on the document** by the consolidation phase when it restates another finding of the same run: that document never enters the agent, so there are no two verdicts to merge and `Combine()` is never called with it. The truth table below therefore exercises the seven statuses `Combine()` can actually receive, and `allStatuses` holds those seven deliberately.
 
 `refuterDisabled` distinguishes "refuter intentionally not run" (no penalty — `supported` stays `supported`) from "refuter expected but missing" (treated as evidence gap — `supported` downgrades to `partial`). When `VALIDATION_REFUTER_ENABLED=false`, every doc carries `RefuterDisabled: true` so the dashboard renders a "refuter off" pill instead of a misleading "incomplete refutation" badge.
 
