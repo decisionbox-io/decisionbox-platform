@@ -435,7 +435,9 @@ For each insight (desc by affected_count):
   Stamp insight.Validation = {Verifier, Refuter, Combined, RefuterDisabled}
 ```
 
-The validator **does NOT overwrite** the writer's `affected_count`. The field is stored and served as the writer left it; the dashboard no longer displays it, because nothing recomputes it and no run carries a population denominator to turn it into a share. What the dashboard shows beside a finding is the `Validation` block's verdicts and the severity derived from the figures the validator actually re-checked.
+The validator **does NOT overwrite** the writer's `affected_count`. The field is stored and served as the writer left it, and the dashboard no longer presents it as a property of a finding — not in the insight lists, their sort pickers, or the insight and recommendation detail pages — because nothing recomputes it and no run carries a population denominator to turn it into a share. What the dashboard shows beside a finding is the `Validation` block's verdicts and the severity derived from the figures the validator actually re-checked.
+
+Two surfaces still show the number, and in both it is the input to a check rather than a claim about the finding: a legacy-shaped validation record displays its stored claimed→verified pair, and the agent still orders validation by the count when a run reaches its cap.
 
 See [Insight validation](../architecture/insight-validation.md) for the architecture and the [Configuration → Validation](../reference/configuration.md#validation) reference for every knob.
 
