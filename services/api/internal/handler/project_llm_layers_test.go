@@ -3505,11 +3505,15 @@ func TestLLMConfigFingerprint_AgreesWithWhatTheClientIsShown(t *testing.T) {
 
 	no := func(*models.Project) {}
 	mutations := map[string]func(*models.Project){
-		"nothing at all":              no,
-		"the project name":            func(p *models.Project) { p.Name = "renamed" },
-		"the revision itself":         func(p *models.Project) { p.LLMConfigRevision += 7 },
-		"the default model":           func(p *models.Project) { p.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "sonnet"} },
-		"an added override":           func(p *models.Project) { p.LayerModels[llmlayer.LayerExploration] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "haiku"} },
+		"nothing at all":      no,
+		"the project name":    func(p *models.Project) { p.Name = "renamed" },
+		"the revision itself": func(p *models.Project) { p.LLMConfigRevision += 7 },
+		"the default model": func(p *models.Project) {
+			p.LayerModels[llmlayer.DefaultLayer] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "sonnet"}
+		},
+		"an added override": func(p *models.Project) {
+			p.LayerModels[llmlayer.LayerExploration] = llmlayer.LayerModel{ProviderID: llmlayer.DefaultProviderID, Model: "haiku"}
+		},
 		"the connection's region":     func(p *models.Project) { p.LLMProviders[0].Config["region"] = "eu-west-1" },
 		"the connection's provider":   func(p *models.Project) { p.LLMProviders[0].Provider = "ollama" },
 		"a project-level toggle":      func(p *models.Project) { off := false; p.PromptCacheEnabled = &off },
@@ -3775,5 +3779,110 @@ func TestGetProjectLLMConfig_AStoredEntryToggleBeatsTheDerivation(t *testing.T) 
 	cfg := getLLMConfig(t, h, p.ID)
 	if got := cfg.LayerModels[llmlayer.DefaultLayer].Config[gollm.PromptCacheKey]; got != "false" {
 		t.Errorf("pre-filled prompt_cache = %q, want the stored entry's false", got)
+	}
+}
+
+// --- review round 16 --------------------------------------------------
+
+// The seeded default row's two toggles, over every shape that decides them.
+//
+// Round 15 made a STORED entry's toggle beat the legacy derivation, which is
+// right — but it asked the derived configuration for that entry, and the
+// derived one synthesises a default entry out of project.llm when nothing is
+// stored. So on a project with nothing stored the "entry's" toggle WAS
+// llm.config's, which the derivation had already weighed against the
+// project-level field — and the override handed it the win it had just lost.
+//
+// One table, because the property is about which source wins, and the
+// instances kept coming back one at a time.
+func TestGetProjectLLMConfig_SeededDefaultToggles(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name string
+		// what the project holds
+		promptCacheField *bool
+		reasoningField   *bool
+		legacyConfig     map[string]string
+		storedDefaultCfg map[string]string
+		wantPromptCache  string
+		wantReasoning    string
+		why              string
+	}{
+		{
+			name:             "nothing stored: the project field beats the legacy config entry",
+			promptCacheField: &no,
+			legacyConfig:     map[string]string{gollm.PromptCacheKey: "true"},
+			wantPromptCache:  "false",
+			wantReasoning:    "false",
+			why:              "EffectivePromptCacheEnabled reads prompt_cache_enabled first, and that is what runs",
+		},
+		{
+			name:            "nothing stored: reasoning is the OR that is running",
+			reasoningField:  &no,
+			legacyConfig:    map[string]string{gollm.ReasoningEnabledKey: "true"},
+			wantPromptCache: "true",
+			wantReasoning:   "true",
+			why:             "the orchestrator ORs the project field with the config entry, so this project is running with reasoning on",
+		},
+		{
+			name:             "stored entry names the toggle: it wins",
+			storedDefaultCfg: map[string]string{gollm.PromptCacheKey: "false"},
+			wantPromptCache:  "false",
+			wantReasoning:    "false",
+			why:              "a stored entry's config is merged over the row at run time, so this is what runs",
+		},
+		{
+			name:             "stored entry silent: the project field decides, not the legacy config",
+			promptCacheField: &no,
+			legacyConfig:     map[string]string{gollm.PromptCacheKey: "true"},
+			// Model-scoped, so the entry still describes the same
+			// CONNECTION as the legacy block and the row is seedable.
+			storedDefaultCfg: map[string]string{"max_output_tokens": "1000"},
+			wantPromptCache:  "false",
+			wantReasoning:    "false",
+			why:              "the entry says nothing about caching, so the project field is still the newest word on it",
+		},
+		{
+			name:             "stored entry turns reasoning on where the project field is silent",
+			storedDefaultCfg: map[string]string{gollm.ReasoningEnabledKey: "true"},
+			wantPromptCache:  "true",
+			wantReasoning:    "true",
+			why:              "the entry is the only record of it, and it is merged over the row at run time",
+		},
+		{
+			name:             "stored entry turns reasoning off against a project field that is on",
+			reasoningField:   &yes,
+			storedDefaultCfg: map[string]string{gollm.ReasoningEnabledKey: "false"},
+			wantPromptCache:  "true",
+			wantReasoning:    "false",
+			why:              "with rows to resolve through, the nearer setting wins — which is what choosing per layer means",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newMockProjectRepo()
+			h := NewProjectsHandler(repo, newMockDomainPackRepo())
+			p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+			p.PromptCacheEnabled = tc.promptCacheField
+			p.ReasoningEnabled = tc.reasoningField
+			p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus", Config: tc.legacyConfig}
+			if tc.storedDefaultCfg != nil {
+				p.LLMProviders = []llmlayer.ProviderEntry{{
+					ID: llmlayer.DefaultProviderID, Provider: "bedrock", Config: tc.storedDefaultCfg,
+				}}
+			}
+			if err := repo.Create(context.Background(), p); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+
+			row := getLLMConfig(t, h, p.ID).LayerModels[llmlayer.DefaultLayer]
+			if got := row.Config[gollm.PromptCacheKey]; got != tc.wantPromptCache {
+				t.Errorf("prompt_cache = %q, want %q — %s", got, tc.wantPromptCache, tc.why)
+			}
+			if got := row.Config[gollm.ReasoningEnabledKey]; got != tc.wantReasoning {
+				t.Errorf("reasoning_enabled = %q, want %q — %s", got, tc.wantReasoning, tc.why)
+			}
+		})
 	}
 }

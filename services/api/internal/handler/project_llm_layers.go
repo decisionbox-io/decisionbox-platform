@@ -732,7 +732,12 @@ func seedProjectLLMConfig(project *models.Project, resp *projectLLMConfigRespons
 			// pre-filled as true and saving the untouched form turned
 			// caching back on.
 			if row, ok := kept[llmlayer.DefaultLayer]; ok {
-				row.Config = withEntryToggles(row.Config, derive)
+				// The project as STORED, not `derive`: the legacy model
+				// config has been merged onto derive's entries so the
+				// partition can recover settings a providers-only write
+				// dropped, and an override taken from there would be the
+				// legacy value wearing a stored entry's clothes.
+				row.Config = withEntryToggles(row.Config, project.LLMLayerConfig())
 				kept[llmlayer.DefaultLayer] = row
 			}
 			resp.LayerModels = kept
@@ -1518,9 +1523,25 @@ func ambiguousLLMConfigRevisionPin(body []byte) string {
 // So: the entry's value where it has one, SeedFromLegacy's otherwise. Not a
 // third resolution of the same question; a choice between the two that exist,
 // made on which one has the newer information.
+//
+// "Has one" means STORED, which is why this reads cfg.Providers rather than
+// asking ProviderByID. An effective entry is synthesised from project.llm
+// when nothing is stored, so its toggles ARE the legacy config's — the very
+// input SeedFromLegacy has already reconciled against the project-level
+// field. Overriding the derivation with them inverted that precedence: a
+// project with prompt_cache_enabled false and llm.config.prompt_cache true
+// read back as true, and saving the untouched form turned caching on. An
+// override is only newer information if it comes from somewhere the
+// derivation has not already looked.
 func withEntryToggles(rowConfig map[string]string, cfg llmlayer.ProjectConfig) map[string]string {
-	entry, ok := cfg.ProviderByID(llmlayer.DefaultProviderID)
-	if !ok || len(entry.Config) == 0 {
+	var entry llmlayer.ProviderEntry
+	for _, e := range cfg.Providers {
+		if llmlayer.NormalizeProviderID(e.ID) == llmlayer.DefaultProviderID {
+			entry = e
+			break
+		}
+	}
+	if len(entry.Config) == 0 {
 		return rowConfig
 	}
 	out := make(map[string]string, len(rowConfig)+2)

@@ -271,6 +271,14 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     [],
   );
   draftGenerationRef.current = credentialDraftGeneration;
+  // The same reason draftGenerationRef exists: save() is not rebuilt when
+  // these move, so its closure copy is a previous save's. Both are read ONCE
+  // at the top of a save, where they mean "what the server had, and what it
+  // was already holding wrong, before this write".
+  const savedIdsRef = useRef<string[]>([]);
+  savedIdsRef.current = savedIds;
+  const credentialsPendingRef = useRef<string[]>([]);
+  credentialsPendingRef.current = credentialsPending;
 
   const loadOnce = useRef(false);
   useEffect(() => {
@@ -551,6 +559,10 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
 
   const save = useCallback(async (): Promise<boolean> => {
     if (!projectId || validationError) return false;
+    // Before anything is written: the entries the server has, and the ones
+    // whose stored credential it is holding wrong.
+    const storedBefore = savedIdsRef.current;
+    const pendingBefore = credentialsPendingRef.current;
     setSaving(true);
     try {
       // The CONFIGURATION is written first, and only then the credentials.
@@ -620,14 +632,6 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // did not. There is one pass now, it runs whatever happened, and only
       // the notification and the return value look at whether anything
       // failed.
-      // The connections whose credential this save replaces, with the entry
-      // each belongs to, so a list can be retired per rotation that landed.
-      const rotated = entryForms
-        .filter((f) => f.apiKey)
-        .map((f) => ({ id: f.id, entry: entriesFrom([f])[0] }))
-        .filter(({ entry }) => Boolean(entry))
-        .map(({ id, entry }) => ({ id, key: connectionKeyFor(entry) }));
-
       const writes = pendingCredentialWrites(entryForms);
       // Pending from the moment a write is in flight: a connection whose key
       // is in flight must not be probed, because the server would reach the
@@ -668,33 +672,56 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // Pending is what the server is actually holding wrong: the key
       // landed, or the entry is gone, and either way there is nothing left
       // to retry.
-      setCredentialsPending((prev) => prev.filter((id) => !landed.has(id) && savedIdSet.has(id)));
+      //
+      // Computed, not folded into the setter, because the SAVE'S VERDICT is
+      // this same set — see below — and the two must not be able to disagree.
+      const pendingAfter = Array.from(new Set([...pendingBefore, ...writes.map((x) => x.id)]))
+        .filter((id) => !landed.has(id) && savedIdSet.has(id));
+      setCredentialsPending(pendingAfter);
 
-      // A list discovered or fetched with the PREVIOUS credential is not an
-      // answer about this connection any more, and its identity has not
-      // changed, so nothing else would retire it. Done for the rotations
-      // that LANDED, whatever happened to the others.
-      const retiredEntries = rotated.filter(({ id }) => landed.has(id)).map(({ id }) => id);
-      if (retiredEntries.length > 0) {
-        setDiscoveredModels((prev) => dropDiscoveriesForEntries(prev, retiredEntries));
-      }
-      if (landed.size > 0) {
-        // The signal that invalidates every per-connection model list. A
-        // credential is the one thing that changes what a connection answers
-        // without changing its identity, so this is the only thing that can
-        // retire a list fetched with the old one.
+      // Every entry whose STORED CREDENTIAL this save changed. A model list
+      // is an answer about a connection AND the credential it was reached
+      // with, and the credential is the half that can change without the
+      // connection's identity changing — so nothing else retires such a
+      // list.
+      //
+      // Two things change it, and this was keyed on one. A rotation that
+      // landed is the obvious one. A REMOVAL is the other: the server blanks
+      // a removed entry's credential, and no secret write of ours succeeds,
+      // so `landed` stayed empty — re-adding the same id and the same
+      // connection without a new key then reused the list discovered with
+      // the credential that removal destroyed, and the picker offered models
+      // the recreated connection cannot reach.
+      const credentialChanged = Array.from(new Set([
+        ...landed,
+        ...storedBefore.filter((id) => !savedIdSet.has(id)),
+      ]));
+      if (credentialChanged.length > 0) {
+        setDiscoveredModels((prev) => dropDiscoveriesForEntries(prev, credentialChanged));
         setSavedGeneration((n) => n + 1);
       }
 
-      if (failed) {
-        const e = failed.reason as Error;
+      // The verdict is the STATE this save leaves, not the requests it
+      // happened to make.
+      //
+      // Judged on `failed` alone, a retry that submitted nothing had nothing
+      // to fail: an operator whose credential write failed, and who then
+      // cleared the field before pressing Save again, was shown "Saved"
+      // while that entry was still pending — the per-layer tab still
+      // blocked, and nothing on screen to explain the contradiction. `failed`
+      // stays in the condition because a write can fail for an entry the PUT
+      // did not store, which leaves nothing pending to find.
+      if (failed || pendingAfter.length > 0) {
         // The configuration IS saved; only a credential is not. Saying which
         // is the difference between "press Save again" and "everything you
         // typed is gone" — and the typed key is kept, so the retry is a
         // retry rather than a re-type.
+        const detail = failed
+          ? (failed.reason as Error).message
+          : `${pendingAfter.join(', ')} ${pendingAfter.length === 1 ? 'has' : 'have'} no stored credential`;
         notifications.show({
           title: 'Configuration saved, credential not',
-          message: `${e.message} — the connection and models are stored. Press Save again to store the credential.`,
+          message: `${detail} — the connection and models are stored. Type the credential beside the connection and press Save again.`,
           color: 'orange',
         });
         return false;

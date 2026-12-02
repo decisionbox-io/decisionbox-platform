@@ -26,6 +26,7 @@ jest.mock('@/lib/api', () => {
   };
 });
 
+import { notifications } from '@mantine/notifications';
 import { api } from '@/lib/api';
 
 const CONFIG = {
@@ -1308,5 +1309,80 @@ describe('useLLMConfig.save — a credential typed during the save is kept', () 
     // renaming either would now orphan what points at it.
     expect(keyed('cheap').isNew).toBe(false);
     expect(keyed('default').isNew).toBe(false);
+  });
+});
+
+// --- review round 16 --------------------------------------------------
+
+// What a save REPORTS has to be about the state it leaves, not about the
+// requests it happened to make. The two come apart on a retry: an operator
+// whose credential write failed, who then clears the field before pressing
+// Save again, submits no secret write at all — and nothing failed.
+describe('useLLMConfig.save — a retry that writes no credential is not a success', () => {
+  it('reports the configuration saved and the credential not, and stays pending', async () => {
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-key' })),
+      );
+    });
+    await act(async () => { await hook.result.current.save(); });
+    expect(hook.result.current.credentialsPending).toContain('default');
+
+    // Give up on the key and save again.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: '' })),
+      );
+    });
+    (notifications.show as jest.Mock).mockClear();
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+
+    // The entry is still pending, so the per-layer tab is still blocked —
+    // telling the user it saved left those two facts contradicting on the
+    // same screen.
+    expect(ok).toBe(false);
+    expect(hook.result.current.credentialsPending).toContain('default');
+    const shown = (notifications.show as jest.Mock).mock.calls.map(([arg]) => arg.title);
+    expect(shown).toContain('Configuration saved, credential not');
+    expect(shown).not.toContain('Saved');
+  });
+});
+
+// A model list is an answer about a connection AND the credential it was
+// reached with. A removal changes the credential — the server blanks a
+// removed entry's — without any secret write of ours succeeding, so keying
+// the invalidation on a landed rotation missed it entirely.
+describe('useLLMConfig.save — removing a connection retires its model list', () => {
+  it('drops the discovery and bumps the generation, with no credential written', async () => {
+    const hook = await loadedWith({
+      ...CONFIGURED,
+      providers: [
+        { id: 'default', provider: 'bedrock', config: {} },
+        { id: 'cheap', provider: 'bedrock', config: { region: 'eu-west-1' } },
+      ],
+    });
+    const cheap = hook.result.current.entries.find((e) => e.id === 'cheap')!;
+    const key = connectionKeyFor(cheap);
+    act(() => {
+      hook.result.current.reportDiscoveredModels(key, [{ id: 'reachable-with-the-blanked-key' } as never]);
+    });
+    expect(hook.result.current.discoveredModels[key]).toHaveLength(1);
+    const generationBefore = hook.result.current.savedGeneration;
+
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.filter((f) => f.id !== 'cheap'),
+      );
+    });
+    await act(async () => { await hook.result.current.save(); });
+
+    expect(api.setSecret).not.toHaveBeenCalled();
+    // Re-adding the same id and the same connection must rediscover, not
+    // reuse what the destroyed credential could reach.
+    expect(hook.result.current.discoveredModels[key]).toBeUndefined();
+    expect(hook.result.current.savedGeneration).toBe(generationBefore + 1);
   });
 });
