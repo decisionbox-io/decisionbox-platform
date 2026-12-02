@@ -213,7 +213,7 @@ describe('the "How this was scored" breakdown', () => {
     expect(screen.getByTestId('confidence-dock-words-0'))
       .toHaveTextContent('A figure behind it did not reproduce when it was re-checked.');
     expect(screen.getByTestId('confidence-dock-words-1'))
-      .toHaveTextContent('It refers to a number that was never supplied.');
+      .toHaveTextContent('It carries a figure reference that could not be resolved.');
 
     for (const id of ['scoring-base', 'scoring-final', 'scoring-cutoff', 'scoring-engine']) {
       expect(screen.queryByTestId(id)).not.toBeInTheDocument();

@@ -151,7 +151,11 @@ export function confidenceWords(band: string | undefined): string {
 //     cites" casts doubt on numbers the reader can see when the one that
 //     failed is not among them.
 //   - an UNRESOLVED reference is counted off the prose that ships, so that one
-//     IS cited, and only that one earns the phrase.
+//     IS in what the reader sees -- but it means a PLACEHOLDER survived, not
+//     that the number was missing: `unresolvedRefsInInsight` counts
+//     `{{revenue-total}}` even when a figure was declared under that id,
+//     because the renderer rejects hyphens in figure ids. "Never supplied"
+//     gave the reader the wrong reason for the deduction.
 //   - DEGRADED evidence comes from a source's own quality caveats, which a
 //     step reports whether or not validation ran at all.
 //   - an EXHAUSTED sample says a read went past the retained rows. A validator
@@ -165,7 +169,7 @@ export function confidenceWords(band: string | undefined): string {
 // however many figures or references were affected.
 const DOCK_SENTENCE: Record<string, string> = {
   refuted_arithmetic: 'A figure behind it did not reproduce when it was re-checked.',
-  unresolved_figure: 'It refers to a number that was never supplied.',
+  unresolved_figure: 'It carries a figure reference that could not be resolved.',
   degraded_evidence: 'A source reported that the rows behind it are not a clean answer to the question asked.',
   sample_ended_early: 'Reading went past the end of the rows kept from that step.',
   refuted_quantifier: 'A claim it makes about rank, count or trend does not hold over the rows it cites.',

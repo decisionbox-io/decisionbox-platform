@@ -409,7 +409,7 @@ describe('dockWords', () => {
     // cast doubt on numbers the reader can see when the failure was elsewhere.
     ['refuted_arithmetic', 'A figure behind it did not reproduce when it was re-checked.'],
     // This one IS counted off the prose that ships, so it alone earns "refers".
-    ['unresolved_figure', 'It refers to a number that was never supplied.'],
+    ['unresolved_figure', 'It carries a figure reference that could not be resolved.'],
     // Charged from a source's own quality caveats, which a step reports
     // whether or not validation ran -- so it says nothing about a check.
     ['degraded_evidence', 'A source reported that the rows behind it are not a clean answer to the question asked.'],
@@ -422,9 +422,19 @@ describe('dockWords', () => {
     expect(dockWords([dock(code)])).toEqual([sentence]);
   });
 
-  it('reserves "cites"/"refers" for the deduction counted off the prose', () => {
-    expect(dockWords([dock('refuted_arithmetic')])[0]).not.toMatch(/cites|refers/);
-    expect(dockWords([dock('unresolved_figure')])[0]).toMatch(/refers/);
+  it('reserves the reader-visible phrasing for the deduction counted off the prose', () => {
+    // A refuted figure need not be in what the reader sees; an unresolved
+    // reference is, by construction.
+    expect(dockWords([dock('refuted_arithmetic')])[0]).not.toMatch(/cites|carries/);
+    expect(dockWords([dock('unresolved_figure')])[0]).toMatch(/carries a figure reference/);
+  });
+
+  // It means a PLACEHOLDER survived into the published text, not that the
+  // number was missing: the count picks up `{{revenue-total}}` even when a
+  // figure was declared under that id, because the renderer rejects hyphens in
+  // figure ids. "Never supplied" gave the reader the wrong reason.
+  it('does not claim an unresolved reference had no number', () => {
+    expect(dockWords([dock('unresolved_figure')])[0]).not.toMatch(/never supplied|was absent|missing/i);
   });
 
   it.each(['degraded_evidence', 'sample_ended_early', 'refuted_quantifier', 'refuted_arithmetic'])(
