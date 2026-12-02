@@ -185,7 +185,6 @@ export default function InsightsListPage() {
       case 'Priority': return byPriority(a, b);
       case 'Severity': return severityBandOrder(a.severity) - severityBandOrder(b.severity);
       case 'Confidence': return (b.confidence || 0) - (a.confidence || 0);
-      case 'Users affected': return (b.affected_count || 0) - (a.affected_count || 0);
       case 'Validation': return validationSortRank(a.validation) - validationSortRank(b.validation);
       case 'Date': return new Date(b.discoveryDate).getTime() - new Date(a.discoveryDate).getTime();
       default: return byPriority(a, b);
@@ -276,7 +275,7 @@ export default function InsightsListPage() {
             ...validationFilterValues.map(v => ({ value: v, label: statusMeta(v).label })),
           ]} />
         <SortDropdown value={sortBy} onChange={setSortBy}
-          options={['Priority', 'Severity', 'Confidence', 'Users affected', 'Validation', 'Date']} />
+          options={['Priority', 'Severity', 'Confidence', 'Validation', 'Date']} />
       </div>
 
       {/* Semantic search results */}
@@ -367,7 +366,6 @@ export default function InsightsListPage() {
                 <Th>Severity</Th>
                 <Th>Area</Th>
                 <Th>Validation</Th>
-                <Th align="right">Affected</Th>
                 <Th>Confidence</Th>
                 <Th>Discovery</Th>
                 <Th width="70px">Feedback</Th>
@@ -421,9 +419,6 @@ export default function InsightsListPage() {
                   </td>
                   <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
                     <InsightValidationBadge validation={insight.validation} />
-                  </td>
-                  <td style={{ padding: '10px 12px', textAlign: 'right', verticalAlign: 'top', fontVariantNumeric: 'tabular-nums' }}>
-                    {insight.affected_count > 0 ? insight.affected_count.toLocaleString() : '—'}
                   </td>
                   <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
                     <ConfidenceCell scoring={insight.evidence_scoring} confidence={insight.confidence} labelForm="short" />

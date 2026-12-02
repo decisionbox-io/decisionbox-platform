@@ -107,9 +107,6 @@ export default function RecommendationDetailPage() {
     badge: insight.severity
       ? { label: insight.severity, color: severityColor[insight.severity] || 'gray' }
       : undefined,
-    subtitle: insight.affected_count > 0
-      ? `${insight.affected_count.toLocaleString()} affected`
-      : undefined,
   }));
 
   return (

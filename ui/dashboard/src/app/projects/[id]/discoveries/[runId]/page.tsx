@@ -201,7 +201,6 @@ export default function DiscoveryDetailPage() {
       }
       case 'Severity': return severityBandOrder(a.severity) - severityBandOrder(b.severity);
       case 'Confidence': return b.confidence - a.confidence;
-      case 'Users affected': return (b.affected_count || 0) - (a.affected_count || 0);
       case 'Area': return a.analysis_area.localeCompare(b.analysis_area);
       default: {
         const byTier = tierOf(a) - tierOf(b);
@@ -352,7 +351,6 @@ export default function DiscoveryDetailPage() {
                   <Th>Severity</Th>
                   <Th>Area</Th>
                   <Th>Validation</Th>
-                  <Th align="right">Users affected</Th>
                   <Th>Confidence</Th>
                   <Th width="70px">Feedback</Th>
                 </tr>
@@ -597,9 +595,6 @@ function InsightRow({ insight, projectId, runId, idx, isRead, feedback, onFeedba
       <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
         <InsightValidationBadge validation={insight.validation} />
       </td>
-      <td style={{ padding: '10px 12px', textAlign: 'right', verticalAlign: 'top', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-        {insight.affected_count > 0 ? insight.affected_count.toLocaleString() : '—'}
-      </td>
       <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
         <ConfidenceCell scoring={insight.evidence_scoring} confidence={insight.confidence} labelForm="short" />
       </td>
@@ -758,7 +753,7 @@ function MicroBadge({ children, color }: { children: React.ReactNode; color?: 'r
 
 function SortDropdown({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const [open, { toggle, close }] = useDisclosure(false);
-  const options = ['Priority', 'Severity', 'Confidence', 'Users affected', 'Area'];
+  const options = ['Priority', 'Severity', 'Confidence', 'Area'];
   return (
     <div style={{ position: 'relative' }}>
       <button onClick={toggle} style={{

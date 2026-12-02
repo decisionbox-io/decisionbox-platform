@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The affected count is no longer displayed anywhere ([enterprise#527](https://github.com/decisionbox-io/decisionbox-enterprise/issues/527)).** `affected_count` is an integer the analysis model writes about its own finding. No run carries a population denominator to turn it into a share, so it ranked nothing and measured nothing — and it sat in a right-hand column of both insight lists, beside a severity the platform now derives from figures it re-checked, reading as though it were evidence of the same kind. It is gone from both lists and both sort pickers (a list sorted by it was sorted by a number nothing else on the page explained) and from the insight and recommendation detail pages.
+
+  **It is still stored, still served, and the analysis prompts still ask for it.** This is a display change: a document keeps the field, `GET /api/v1/projects/{id}/insights` keeps serving it, and anything that asks for it by name still gets it.
+
 - **Severity weights stop being uniform: a pack declares what kinds of business risk its domain has, and a project says what each is worth.** Severity has been grounded magnitude × the analysis area's weight since the axis shipped, and that weight was `1.0` everywhere — so a compliance gap and a weekday-versus-weekend engagement dip with the same measured share got the same band and sorted next to each other. A domain pack now declares a **risk taxonomy** — the business-risk categories its domain has, with a weight each — maps every analysis area to one or more of them, and a project overrides any category's weight across its datasources.
 
   **The weight attaches to the category, not to the area**, and that is the whole design. A customer's statement is about a category: "compliance matters three times as much to us" is true of every area that touches compliance, including the one a pack update adds next month — which area-by-area tuning would have left at `1.0` with nobody noticing. A single area can still override its categories' weight, for the one that genuinely differs.

@@ -3,6 +3,7 @@
  */
 import '@testing-library/jest-dom';
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MantineProvider } from '@mantine/core';
 import InsightsPage from '@/app/projects/[id]/insights/page';
 import RunPage from '@/app/projects/[id]/discoveries/[runId]/page';
@@ -94,5 +95,33 @@ describe('both insight lists show the row its own business-risk flags', () => {
     // beside the analysis-area id and two spellings read as two kinds of thing.
     expect(screen.getByTestId('risk-flag-payment-risk')).toHaveTextContent('payment-risk');
     expect(screen.getByTestId('risk-flag-revenue-leak')).toHaveTextContent('revenue-leak');
+  });
+});
+
+// The affected count is a model-authored integer with no population
+// denominator behind it, so it ranked nothing and measured nothing -- it is
+// stored and served, and no longer shown. Both lists, in one place, because
+// the two tables are hand-rolled and a header removed without its cell (or
+// the other way round) shifts every column after it.
+//
+// The fixture's count is 2,803 and non-zero on purpose: a zero one would make
+// this pass with the column still there, since the cell rendered an em dash
+// for it.
+describe('neither insight list shows the affected count', () => {
+  it.each([
+    ['the project insights list', () => <InsightsPage />],
+    ['the discovery run page', () => <RunPage />],
+  ])('%s', async (_name, Page) => {
+    wrap(<Page />);
+    await waitFor(() => expect(screen.getByText(/Swiftpay failures rose/)).toBeInTheDocument());
+
+    expect(screen.queryByText('2,803')).not.toBeInTheDocument();
+    expect(screen.queryByText(/affected/i)).not.toBeInTheDocument();
+
+    // And it is gone from the sort picker, which otherwise offers an order
+    // nothing on screen explains.
+    await userEvent.click(screen.getByText(/^Sort:/));
+    expect(screen.queryByText('Users affected')).not.toBeInTheDocument();
+    expect(screen.getByText(/^Sort:/)).toHaveTextContent('Sort: Priority');
   });
 });

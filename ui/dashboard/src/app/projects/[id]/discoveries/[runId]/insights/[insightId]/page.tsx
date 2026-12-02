@@ -218,9 +218,6 @@ export default function InsightDetailPage() {
           <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} />
           <PriorityCell scoring={insight.evidence_scoring} />
           <Badge variant="outline">{insight.analysis_area}</Badge>
-          {insight.affected_count > 0 && (
-            <Badge variant="outline">{insight.affected_count.toLocaleString()} affected</Badge>
-          )}
           {insightDatasources.map((ds) => (
             <Badge key={ds} color="blue" variant="light" title="Datasource this insight was derived from">{ds}</Badge>
           ))}
