@@ -43,6 +43,27 @@ import {
 import { DEFAULT_LAYER } from './LayerModelsPanel';
 import { UseLiveLayerModels, useLiveLayerModels } from './useLiveLayerModels';
 
+/**
+ * Drops every discovery filed against any connection of these entries.
+ *
+ * connectionKeyFor starts each key with the entry id and a NUL, which is what
+ * makes "every connection of this entry" askable — and asking it is the
+ * point: one entry can have been checked against several connections, and a
+ * list from a credential that is gone is not an answer about any of them.
+ */
+function dropDiscoveriesForEntries(
+  discovered: Record<string, LiveModel[]>,
+  entryIds: string[],
+): Record<string, LiveModel[]> {
+  const prefixes = entryIds.map((id) => `${id}\u0000`);
+  const out: Record<string, LiveModel[]> = {};
+  for (const [key, models] of Object.entries(discovered)) {
+    if (prefixes.some((p) => key.startsWith(p))) continue;
+    out[key] = models;
+  }
+  return out;
+}
+
 /** The two settings tabs the LLM configuration is spread across. */
 export type LLMConfigTab = 'providers' | 'models';
 
@@ -364,18 +385,20 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
         endpointed.add(f.id);
       }
       if (before.apiKey !== f.apiKey) {
-        const [asEntry] = entriesFrom([before]);
-        if (asEntry) credentialDraftMoved.push(connectionKeyFor(asEntry));
+        // The ENTRY, not the one connection the form happens to show.
+        //
+        // A discovery is filed per connection, and one entry can have been
+        // checked against several: endpoint A, then B, then back to A. Only
+        // evicting A's left B's list behind, filed under a connection the
+        // new key has never been tried against, ready to be offered again
+        // the moment the form returns to it.
+        credentialDraftMoved.push(f.id);
       }
     }
     setEntryForms(next);
     if (credentialDraftMoved.length > 0) {
       setCredentialDraftGeneration((n) => n + 1);
-      setDiscoveredModels((prev) => {
-        const out = { ...prev };
-        for (const key of credentialDraftMoved) delete out[key];
-        return out;
-      });
+      setDiscoveredModels((prev) => dropDiscoveriesForEntries(prev, credentialDraftMoved));
     }
     if (repointed.size === 0 && endpointed.size === 0) return;
     setLayerModels((rows) => {
@@ -624,10 +647,18 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // Every form the PUT persisted is saved now — which freezes its id,
       // and is true whether or not it had a credential to write. Only a form
       // still waiting on its own key keeps its draft.
+      const written = new Map(writes.map(({ id, value }) => [id, value]));
       setEntryForms((prev) => prev.map((f) => {
         if (!savedIdSet.has(f.id)) return f;
-        const stillPending = writes.some((x) => x.id === f.id) && !landed.has(f.id);
+        const stillPending = written.has(f.id) && !landed.has(f.id);
         if (stillPending) return { ...f, isNew: false };
+        // Cleared only when the field still holds the key that was
+        // written. The fields stay editable while a save is in flight, so
+        // an operator can have typed a NEWER key into one whose earlier
+        // value landed — and that one was never submitted.
+        if (written.has(f.id) && f.apiKey !== written.get(f.id)) {
+          return { ...f, isNew: false };
+        }
         return { ...f, apiKey: '', isNew: false };
       }));
 
@@ -640,13 +671,9 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // answer about this connection any more, and its identity has not
       // changed, so nothing else would retire it. Done for the rotations
       // that LANDED, whatever happened to the others.
-      const retired = rotated.filter(({ id }) => landed.has(id)).map(({ key }) => key);
-      if (retired.length > 0) {
-        setDiscoveredModels((prev) => {
-          const next = { ...prev };
-          for (const key of retired) delete next[key];
-          return next;
-        });
+      const retiredEntries = rotated.filter(({ id }) => landed.has(id)).map(({ id }) => id);
+      if (retiredEntries.length > 0) {
+        setDiscoveredModels((prev) => dropDiscoveriesForEntries(prev, retiredEntries));
       }
       if (landed.size > 0) {
         // The signal that invalidates every per-connection model list. A

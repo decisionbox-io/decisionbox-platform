@@ -55,9 +55,12 @@ const BEDROCK_META = {
   ],
 };
 
+// `source` is not decoration: the picker shows only rows the upstream
+// endpoint reported, so a list of catalogue-only rows is an empty picker.
+// A fixture without it was testing a response shape the API cannot return.
 const LIVE: LiveModel[] = [
-  { id: 'big-200k', name: 'Big', live_max_input_tokens: 200000, live_max_output_tokens: 8192 } as never,
-  { id: 'small-8k', name: 'Small', live_max_input_tokens: 8192, live_max_output_tokens: 1024 } as never,
+  { id: 'big-200k', name: 'Big', source: 'live', dispatchable: true, live_max_input_tokens: 200000, live_max_output_tokens: 8192 } as never,
+  { id: 'small-8k', name: 'Small', source: 'live', dispatchable: true, live_max_input_tokens: 8192, live_max_output_tokens: 1024 } as never,
 ];
 
 /**
@@ -273,7 +276,7 @@ describe('DefaultLayerModel — selecting a model records its reported limits', 
 
   it('clears its own stale value when the new model reports none', async () => {
     (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
-      models: [...LIVE, { id: 'unknown', name: 'Unknown' } as never],
+      models: [...LIVE, { id: 'unknown', name: 'Unknown', source: 'live', dispatchable: true } as never],
     });
     const latest = renderCard({ row: { provider_id: 'default', model: '' } });
     await loadedPicker();
@@ -292,7 +295,7 @@ describe('DefaultLayerModel — selecting a model records its reported limits', 
   // then switched model and watched their 8192 become 200000, or vanish.
   it('leaves a typed limit alone even when it matches the current model', async () => {
     (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
-      models: [...LIVE, { id: 'unknown', name: 'Unknown' } as never],
+      models: [...LIVE, { id: 'unknown', name: 'Unknown', source: 'live', dispatchable: true } as never],
     });
     const latest = renderCard({
       row: { provider_id: 'default', model: 'small-8k', config: { max_input_tokens: '8192' } },
@@ -331,7 +334,7 @@ describe('DefaultLayerModel — the connection test', () => {
 describe('DefaultLayerModel — a checked credential beats a fetched list', () => {
   it('shows what Check connection found for this connection', async () => {
     (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
-      models: [{ id: 'what-the-old-key-reached', name: 'Old' } as never],
+      models: [{ id: 'what-the-old-key-reached', name: 'Old', source: 'live', dispatchable: true } as never],
     });
     renderCard({
       // The connection is unchanged — stored and edited are the same — so
@@ -354,7 +357,7 @@ describe('DefaultLayerModel — a checked credential beats a fetched list', () =
 
   it('falls back to the fetched list when nothing has been checked', async () => {
     (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
-      models: [{ id: 'from-the-server', name: 'Server' } as never],
+      models: [{ id: 'from-the-server', name: 'Server', source: 'live', dispatchable: true } as never],
     });
     renderCard();
     const picker = await screen.findByLabelText('Model');
@@ -370,5 +373,31 @@ describe('DefaultLayerModel — the connection test waits for the credential', (
     renderCard({ credentialsPending: ['default'] });
     await screen.findByLabelText('Model');
     expect(screen.queryByRole('button', { name: 'Test default model' })).not.toBeInTheDocument();
+  });
+});
+
+// A catalogue-only answer is an empty picker, so a later successful listing
+// must be able to replace it — and Reload must stay on offer until there is
+// something to pick.
+describe('DefaultLayerModel — a catalogue-only answer is not an answer', () => {
+  it('lets a successful fetch replace it', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({ models: LIVE });
+    renderCard({
+      discoveredModels: {
+        [connectionKeyFor(ENTRY)]: [
+          { id: 'catalogue-only', name: 'Catalogue', source: 'catalog', dispatchable: false } as never,
+        ],
+      },
+    });
+    const picker = await screen.findByLabelText('Model');
+    await waitFor(() => expect(picker.getAttribute('data-models')).toBe('big-200k,small-8k'));
+  });
+
+  it('keeps Reload on offer while only catalogue rows are known', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
+      models: [{ id: 'catalogue-only', name: 'Catalogue', source: 'catalog', dispatchable: false } as never],
+    });
+    renderCard();
+    expect(await screen.findByRole('button', { name: 'Reload models' })).toBeInTheDocument();
   });
 });

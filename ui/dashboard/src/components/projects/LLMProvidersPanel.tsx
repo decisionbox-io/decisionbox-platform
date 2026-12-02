@@ -457,6 +457,22 @@ export function LLMProvidersPanel({
                 // that uses it would send it to the host just stored.
                 hasStoredCredential={Boolean(savedSecret) && !credentialsPending?.includes(form.id)}
                 onLoad={async (cfg) => {
+                  // Checked HERE, not only on the button.
+                  //
+                  // hasStoredCredential disables the first Check connection,
+                  // but onLoad is reached again from Refresh model list once
+                  // the phase has advanced — and its saved-entry branch asks
+                  // the server, which uses the credential it HOLDS. On a
+                  // connection whose replacement has not landed that is the
+                  // previous host's key, sent to the newly stored host. The
+                  // guard belongs where the request is made.
+                  if (credentialsPending?.includes(form.id)) {
+                    return {
+                      ok: true,
+                      liveError: 'This connection\u2019s credential has not been saved yet. '
+                        + 'Type it again and press Save LLM configuration, then check it.',
+                    };
+                  }
                   // Which endpoint this check actually exercises matters, and
                   // the two routes answer different questions:
                   //

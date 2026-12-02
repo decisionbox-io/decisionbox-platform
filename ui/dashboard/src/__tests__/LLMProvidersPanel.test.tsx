@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  */
 import '@testing-library/jest-dom';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
 import {
   LLMProvidersPanel, ProviderEntryForm, connectionKeyFor, entriesFrom, entryFormsFrom,
@@ -459,5 +459,37 @@ describe('LLMProvidersPanel — a stored credential is offered when nothing is p
       </MantineProvider>,
     );
     expect(document.querySelector('[data-has-stored-credential="yes"]')).not.toBeNull();
+  });
+});
+
+// hasStoredCredential disables the FIRST Check connection, but onLoad is
+// reached again from Refresh model list once the phase has advanced — and
+// its saved-entry branch asks the server, which uses the credential it
+// HOLDS. The guard has to be where the request is made.
+describe('LLMProvidersPanel — a pending credential stops the request itself', () => {
+  // Its own, because the file-wide mocks are cleared inside another describe
+  // and "was this never called" is only an assertion about THIS test.
+  beforeEach(() => { jest.clearAllMocks(); });
+
+  it('does not ask the server about the entry while a replacement is pending', async () => {
+    render(
+      <MantineProvider>
+        <LLMProvidersPanel
+          projectId="proj-1"
+          providers={PROVIDERS}
+          value={[form({ id: 'default', apiKey: '' })]}
+          onChange={jest.fn()}
+          secrets={[{ key: 'llm-credentials', masked: 'sk-***old', updated_at: '' }]}
+          layersByProviderId={{}}
+          savedIds={['default']}
+          savedEntries={entriesFrom([form({ id: 'default' })])}
+          credentialsPending={['default']}
+        />
+      </MantineProvider>,
+    );
+    fireEvent.click(screen.getAllByRole('button', { name: 'Check connection' })[0]);
+    await act(async () => {});
+    expect(api.listLiveLLMModelsForProvider).not.toHaveBeenCalled();
+    expect(api.listLiveLLMModels).not.toHaveBeenCalled();
   });
 });

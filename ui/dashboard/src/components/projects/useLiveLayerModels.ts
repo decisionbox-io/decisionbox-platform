@@ -24,6 +24,19 @@ import { connectionKeyFor } from './LLMProvidersPanel';
 export const DEFAULT_LAYER = 'default';
 
 /**
+ * Whether a list holds anything the picker can offer.
+ *
+ * LiveModelCombobox shows only rows the upstream endpoint reported — `live`
+ * or `both` — so a list of catalogue-only rows is an empty picker however
+ * long it is. Judging those two the same is what lets a successful listing
+ * replace a catalogue-only answer, and what keeps "Reload models" on offer
+ * while there is still nothing to pick.
+ */
+export function hasUpstreamRows(models: LiveModel[] | null | undefined): boolean {
+  return Boolean(models?.some((m) => m.source === 'live' || m.source === 'both'));
+}
+
+/**
  * The one layer whose CREDENTIAL chain differs from its entry's: it tries
  * the blurb secret first. Its model list therefore has to be fetched for
  * the layer, not the entry. The key matches the server's vocabulary.
@@ -271,11 +284,14 @@ export function useLiveLayerModels({
     // model be saved that schema indexing cannot reach.
     if (listsByLayer(layer)) return fetched;
     const discovered = discoveredModels?.[editedConnectionKey(entryId)];
-    // An empty discovery is not preferred over a populated fetch: Check
-    // connection finding nothing and Reload models finding something are
-    // both answers about this connection, and the useful one is the list.
-    // Preferring the empty array left Reload unable to fill the picker.
-    if (discovered && discovered.length > 0) return discovered;
+    // Preferred only while it has something the picker can actually offer.
+    //
+    // LiveModelCombobox shows only rows the upstream endpoint reported —
+    // `live` or `both` — so a discovery of catalogue-only rows renders as an
+    // empty picker, and counting it as an answer meant a later successful
+    // listing could not replace it. Empty and catalogue-only are the same
+    // thing from here: no models to choose from.
+    if (discovered && hasUpstreamRows(discovered)) return discovered;
     return fetched;
   };
 
@@ -287,7 +303,7 @@ export function useLiveLayerModels({
    * deliberately empty.
    */
   const needsReload = (entryId: string, layer = DEFAULT_LAYER) =>
-    (modelsFor(entryId, layer)?.length ?? 0) === 0
+    !hasUpstreamRows(modelsFor(entryId, layer))
     || Boolean(liveErrors[cacheKeyFor(entryId, layer)]);
 
   /**

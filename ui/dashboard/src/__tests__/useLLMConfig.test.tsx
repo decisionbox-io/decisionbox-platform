@@ -1204,3 +1204,63 @@ describe('useLLMConfig.save — the form is reconciled once, whatever happened',
     expect(hook.result.current.savedGeneration).toBeGreaterThan(generationBefore);
   });
 });
+
+// --- review round 14 --------------------------------------------------
+
+describe('useLLMConfig — a credential draft invalidates the whole entry', () => {
+  // A discovery is filed per CONNECTION, and one entry can have been checked
+  // against several: endpoint A, then B, then back to A. Evicting only the
+  // connection the form happens to show left the other list behind, filed
+  // under a connection the new key has never been tried against.
+  it('drops lists for every connection that entry was checked against', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    const keyA = connectionKeyFor({ id: 'default', provider: 'bedrock', config: { region: 'us-east-1' } });
+    const keyB = connectionKeyFor({ id: 'default', provider: 'bedrock', config: { region: 'eu-west-1' } });
+    const otherEntry = connectionKeyFor({ id: 'cheap', provider: 'bedrock', config: {} });
+    act(() => {
+      hook.result.current.reportDiscoveredModels(keyA, [{ id: 'a' } as never]);
+      hook.result.current.reportDiscoveredModels(keyB, [{ id: 'b' } as never]);
+      hook.result.current.reportDiscoveredModels(otherEntry, [{ id: 'c' } as never]);
+    });
+
+    act(() => {
+      hook.result.current.setEntryForms(hook.result.current.entryForms.map((f) => (
+        f.id === 'default' ? { ...f, apiKey: 'a-new-key' } : f
+      )));
+    });
+
+    expect(hook.result.current.discoveredModels[keyA]).toBeUndefined();
+    expect(hook.result.current.discoveredModels[keyB]).toBeUndefined();
+    // Another entry's list is not this entry's business.
+    expect(hook.result.current.discoveredModels[otherEntry]).toHaveLength(1);
+  });
+});
+
+// The credential fields stay editable while a save is in flight, so an
+// operator can have typed a NEWER key into a field whose earlier value
+// landed — and that newer one was never submitted.
+describe('useLLMConfig.save — a credential typed during the save is kept', () => {
+  it('clears a field only when it still holds what was written', async () => {
+    let release: (v: unknown) => void = () => {};
+    (api.setSecret as jest.Mock).mockImplementation(() => new Promise((res) => { release = res; }));
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-submitted-key' })),
+      );
+    });
+
+    let saving: Promise<boolean> | undefined;
+    act(() => { saving = hook.result.current.save(); });
+    // The operator types a different key while it is in flight.
+    await waitFor(() => expect(api.setSecret).toHaveBeenCalled());
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-newer-key' })),
+      );
+    });
+    await act(async () => { release({}); await saving; });
+
+    expect(hook.result.current.entryForms[0].apiKey).toBe('a-newer-key');
+  });
+});
