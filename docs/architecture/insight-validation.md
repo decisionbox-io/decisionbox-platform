@@ -141,7 +141,7 @@ The refuter is adversarial: its job is to find row-level evidence that contradic
 
 ## Combine() — the status matrix
 
-After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` merges them into one of seven combined statuses. An eighth, `skipped_duplicate`, exists in the taxonomy but never reaches `Combine()` — see the note under the table:
+After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` merges them into one of seven combined statuses. An eighth, `skipped_duplicate`, is normally stamped outside `Combine()` but can still be handed to it — see the note under the table:
 
 | Combined | Meaning |
 |---|---|
@@ -153,11 +153,11 @@ After verifier and refuter finalise, `valmodels.Combine(v, r, refuterDisabled)` 
 | `validation_disabled` | Validator not constructed (no LLM client at run start). |
 | `skipped_budget_cap` | Run-level cap reached before this doc was reached. |
 
-An eighth status, `skipped_duplicate`, is **stamped directly on the document** by the consolidation phase when it restates another finding of the same run: that document never enters the agent, so there are no two verdicts to merge and `Combine()` is never called with it. The truth table below therefore exercises the seven statuses `Combine()` can actually receive, and `allStatuses` holds those seven deliberately.
+An eighth status, `skipped_duplicate`, is **stamped directly on the document** by the consolidation phase when it restates another finding of the same run: that document never enters the agent, so there are no two verdicts to merge and `Combine()` is not called on that path. It is not unreachable, though — the finaliser rewrites a verdict's `Overall` only when the value is empty or fails `Status.IsKnown()`, and `IsKnown()` accepts `skipped_duplicate`, so a model that emits it as its own top-level verdict has it preserved and handed to `Combine()`. Both sides fall through to the conservative branches there (as a verifier verdict it combines to `unverifiable`; as a refuter verdict it counts as "did not reach a verdict"), and the truth table covers all 8×8×2 = 128 cells rather than assuming the path away.
 
 `refuterDisabled` distinguishes "refuter intentionally not run" (no penalty — `supported` stays `supported`) from "refuter expected but missing" (treated as evidence gap — `supported` downgrades to `partial`). When `VALIDATION_REFUTER_ENABLED=false`, every doc carries `RefuterDisabled: true` so the dashboard renders a "refuter off" pill instead of a misleading "incomplete refutation" badge.
 
-The full 7×7×2 = 98-cell truth table is exhaustively tested in `libs/go-common/models/validation/verdict_test.go`.
+The full 8×8×2 = 128-cell truth table is exhaustively tested in `libs/go-common/models/validation/verdict_test.go`.
 
 ## Wire-type ownership
 

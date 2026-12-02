@@ -36,6 +36,7 @@ import (
 	"fmt"
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -223,6 +224,16 @@ func run() error {
 	if refuterLiveReasoning && refuterClient != nil {
 		refuterClient.SetReasoning(true)
 	}
+	// The effective per-half reasoning, for the report. A shared client is set
+	// by EITHER half's probe, so both halves then reason — and two probes of
+	// the same target can disagree when one of them times out, which is the
+	// case that would otherwise have the report contradict the request.
+	verifierReasoning := verifierSpec.Reasoning || verifierLiveReasoning
+	refuterReasoning := refuterSpec.Reasoning || refuterLiveReasoning
+	if refuterClient != nil && refuterClient == verifierClient {
+		shared := verifierReasoning || refuterReasoning
+		verifierReasoning, refuterReasoning = shared, shared
+	}
 
 	// A typed nil in the map would satisfy llmFor's non-nil check and be
 	// called, so only the clients that were actually built go in — and the
@@ -291,8 +302,20 @@ func run() error {
 		// on the default entry and need not run on each other's, so the
 		// legacy pair named a model that may have issued none of the calls
 		// below — in a report whose whole purpose is saying what ran.
-		VerifierLayer:  replayLayerReport(verifierSpec, cfg.Verifier, verifierClient != nil, verifierLiveReasoning),
-		RefuterLayer:   replayLayerReport(refuterSpec, cfg.Refuter, refuterClient != nil, refuterLiveReasoning),
+		//
+		// The reasoning flags are the EFFECTIVE ones: when the two halves
+		// share a client, SetReasoning applies to both, and the two live
+		// probes can disagree simply because one of them timed out. The
+		// report has to state what the client was set to, not what one
+		// probe happened to answer.
+		//
+		// The budget-resolved flags are asymmetric for a reason: the
+		// verifier's model cap is looked up unconditionally above (the
+		// catalogue answers without a client), while the refuter's lookup is
+		// skipped entirely when the refuter is switched off — so its ceiling
+		// is then the documented fallback and not this model's cap.
+		VerifierLayer:  replayLayerReport(verifierSpec, cfg.Verifier, verifierClient != nil, verifierReasoning, true),
+		RefuterLayer:   replayLayerReport(refuterSpec, cfg.Refuter, refuterClient != nil, refuterReasoning, cfg.RefuterEnabled),
 		Warehouse:      project.Warehouse.Provider + ":" + project.Warehouse.Datasets[0],
 		RefuterEnabled: cfg.RefuterEnabled,
 		RunCaps:        runCaps,
@@ -568,7 +591,24 @@ func parseFlags() cliFlags {
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
+	// A typo is rejected here rather than silently producing a report of a
+	// replay that never happened: replayLayers tests for the OPPOSITE mode,
+	// so `--mode=verfiy` builds both clients, while the execution loop
+	// matches exactly and calls neither half.
+	if !validReplayMode(fl.mode) {
+		fmt.Fprintf(os.Stderr, "invalid --mode %q (want verify, refute or both)\n", fl.mode)
+		os.Exit(2)
+	}
 	return fl
+}
+
+// validReplayMode reports whether mode is one the execution loop acts on.
+func validReplayMode(mode string) bool {
+	switch mode {
+	case "verify", "refute", "both":
+		return true
+	}
+	return false
 }
 
 // replayClient builds one layer's provider + client for the replay, counting
@@ -777,8 +817,17 @@ type MVPReport struct {
 // resolved per layer from that layer's model: reading a truncated verdict
 // without it means guessing which of the three constraints was in force.
 type LayerReport struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
+	// ProviderID is the project's provider-entry id. It is what tells two
+	// layers apart when neither carries a model: an endpoint-backed target
+	// names no model, because the deployed endpoint selects it, so provider
+	// and model alone can serialise identically for two different endpoints.
+	ProviderID string `json:"provider_id"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model,omitempty"`
+	// EndpointID is set only for a layer pointed at a user-deployed
+	// endpoint. The rest of the connection config is deliberately not
+	// reported: it carries credentials and base URLs.
+	EndpointID string `json:"endpoint_id,omitempty"`
 	// Ran is false for a half this --mode did not exercise, or a refuter
 	// disabled by configuration. Its budget is still reported, because the
 	// resolution ran and a reader comparing two invocations needs it.
@@ -796,20 +845,35 @@ type LayerReport struct {
 	MinOutputTokens int    `json:"min_output_tokens"`
 	MaxRounds       int    `json:"max_rounds"`
 	OutputBoundBy   string `json:"output_bound_by"`
+	// BudgetResolved is false when this half's model cap was never looked
+	// up — a refuter switched off by configuration is never probed, so its
+	// ceiling falls back to the documented literal. Without this flag the
+	// report presents that fallback as a model-resolved budget, and turning
+	// the refuter off appears to change the model's output cap.
+	BudgetResolved bool `json:"budget_resolved"`
 }
 
 // replayLayerReport renders one half's resolved layer and budget.
-func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, liveReasoning bool) LayerReport {
+//
+// reasoning is the EFFECTIVE setting the client was given, not one probe's
+// answer, and budgetResolved says whether this half's model cap was looked up
+// at all. Both are passed in rather than derived here, because both depend on
+// decisions made outside one layer: client sharing, and whether the half was
+// going to run.
+func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, reasoning, budgetResolved bool) LayerReport {
 	return LayerReport{
+		ProviderID:      spec.ProviderID,
 		Provider:        spec.Provider,
 		Model:           spec.Model,
+		EndpointID:      strings.TrimSpace(spec.Config[llmlayer.EndpointIDConfigKey]),
 		Ran:             ran,
-		Reasoning:       spec.Reasoning || liveReasoning,
+		Reasoning:       reasoning,
 		TokenCap:        mode.TokenCap,
 		MaxOutputTokens: mode.MaxOutputTokens,
 		MinOutputTokens: mode.MinOutputTokens,
 		MaxRounds:       mode.MaxRounds,
 		OutputBoundBy:   mode.OutputBound.String(),
+		BudgetResolved:  budgetResolved,
 	}
 }
 

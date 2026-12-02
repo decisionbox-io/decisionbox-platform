@@ -6,16 +6,17 @@ import (
 )
 
 // allStatuses enumerates every Status that can reach Combine() as a
-// verifier's or refuter's own Overall. The test iterates all 7×7
-// verifier-vs-refuter combinations × 2 refuterDisabled values = 98 cells,
+// verifier's or refuter's own Overall. The test iterates all 8×8
+// verifier-vs-refuter combinations × 2 refuterDisabled values = 128 cells,
 // plus the nil edge cases.
 //
-// StatusSkippedDuplicate is deliberately absent, and its absence is the one
-// exception the count guard below allows: a consolidated duplicate is stamped
-// straight onto the document by the consolidation phase and never enters the
-// agent, so there are never two verdicts to merge for it and Combine() is
-// never called with it. Every status that IS reachable here belongs in this
-// slice.
+// StatusSkippedDuplicate belongs here even though the consolidation phase
+// stamps it straight onto the document, bypassing Combine() entirely: the
+// agent's finaliser rewrites Overall only when it is empty or fails
+// IsKnown(), and IsKnown() accepts skipped_duplicate — so a model that emits
+// it as its top-level verdict has it preserved, and Combine() is handed it.
+// Both sides fall through to the conservative branches, which is the right
+// answer and now a tested one.
 var allStatuses = []Status{
 	StatusConfirmed,
 	StatusSupported,
@@ -24,11 +25,12 @@ var allStatuses = []Status{
 	StatusUnverifiable,
 	StatusValidationDisabled,
 	StatusSkippedBudgetCap,
+	StatusSkippedDuplicate,
 }
 
-// TestCombineMatrix exhausts every cell of the 7×7×2 = 98-cell truth
+// TestCombineMatrix exhausts every cell of the 8×8×2 = 128-cell truth
 // table. The expected outcome is derived from the rules in plan
-// §"Combine() — full 7-status matrix":
+// §"Combine() — full status matrix":
 //
 //  1. Verifier trip-wires (validation_disabled, skipped_budget_cap)
 //     short-circuit to themselves.
@@ -60,7 +62,7 @@ func TestCombineMatrix(t *testing.T) {
 	}
 }
 
-// expectedCombined is the same 7-status logic Combine encodes,
+// expectedCombined is the same logic Combine encodes,
 // re-expressed in test code so the matrix has an independent oracle.
 // If the implementation drifts from the spec one will diverge from the
 // other.
@@ -178,20 +180,21 @@ func TestCombineNilRefuterDisabled(t *testing.T) {
 }
 
 // TestCombineMatrixCount sanity-checks that we walk exactly the
-// matrix size the plan documents (98 cells), so a future Status added
+// matrix size the plan documents (128 cells), so a future Status added
 // without updating allStatuses won't silently shrink the test.
 //
 // It pins the count rather than deriving it, which is the point: a new Status
 // makes this fail, and whoever adds it then has to decide whether Combine()
-// can receive it (add it here, and update the count) or whether it is stamped
-// outside the agent like StatusSkippedDuplicate (leave it out, and say so
-// beside allStatuses). What it cannot do is let the question go unanswered.
+// can be handed it. The bar for "cannot" is high — a status is reachable as
+// long as the finaliser's IsKnown() gate accepts it, whatever the phase that
+// usually sets it does — so the default answer is to add it here and raise
+// the count. What this guard will not allow is leaving the question unasked.
 func TestCombineMatrixCount(t *testing.T) {
-	if got := len(allStatuses); got != 7 {
-		t.Fatalf("allStatuses has %d entries; expected 7 — every Status that can reach Combine() must be added to keep matrix coverage", got)
+	if got := len(allStatuses); got != 8 {
+		t.Fatalf("allStatuses has %d entries; expected 8 — every Status that can reach Combine() must be added to keep matrix coverage", got)
 	}
-	if got := len(allStatuses) * len(allStatuses) * 2; got != 98 {
-		t.Fatalf("matrix size = %d cells; expected 98", got)
+	if got := len(allStatuses) * len(allStatuses) * 2; got != 128 {
+		t.Fatalf("matrix size = %d cells; expected 128", got)
 	}
 }
 
