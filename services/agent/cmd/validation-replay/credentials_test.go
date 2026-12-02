@@ -328,9 +328,22 @@ func TestReplayModelCaps_ClampsTheOverrideToTheCatalogue(t *testing.T) {
 		Model:  "mistral.mistral-large-2407-v1:0",
 		Config: map[string]string{"max_output_tokens": "8000"},
 	}
-	catalogCap := gollm.GetMaxOutputTokens(spec.Provider, spec.Model)
-	if catalogCap <= 0 || catalogCap >= 8000 {
-		t.Skipf("premise: need a catalogued cap below the 8000 override, got %d", catalogCap)
+	// GetMaxOutputTokens answers with a provider- or package-level fallback
+	// for a model it has never heard of, so a positive result does not mean
+	// the fixture is catalogued — the premise has to be checked against the
+	// catalog entry itself, and a missing fixture is a failure rather than a
+	// skip.
+	meta, ok := gollm.GetProviderMeta(spec.Provider)
+	if !ok {
+		t.Fatalf("premise: provider %q is not registered", spec.Provider)
+	}
+	entry, found := meta.FindModel(spec.Model)
+	if !found || entry.MaxOutputTokens <= 0 {
+		t.Fatalf("premise: %q has no catalogued output cap; pick a fixture that does", spec.Model)
+	}
+	catalogCap := entry.MaxOutputTokens
+	if catalogCap >= 8000 {
+		t.Fatalf("premise: %q's cap is %d, which the 8000 override does not exceed; pick a smaller fixture", spec.Model, catalogCap)
 	}
 	// No live metadata (Bedrock does not report any), so the catalogue answers.
 	p := &countingProvider{Provider: stubProvider{}}

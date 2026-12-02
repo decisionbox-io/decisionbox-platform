@@ -943,16 +943,18 @@ type LayerReport struct {
 	// connection config is deliberately not reported: it carries credentials
 	// and base URLs.
 	EndpointID string `json:"endpoint_id,omitempty"`
-	// ModelChosenByProvider marks the case where this layer named no model
-	// and nothing else explains it: the provider picked its own default.
+	// ModelNotConfigured marks a layer that named no model where nothing else
+	// explains it — i.e. not an endpoint-backed layer, whose endpoint selects
+	// the model and for which a blank one is correct.
 	//
-	// A blank `model` is legitimate for an endpoint-backed layer, because the
-	// endpoint selects it — so without this flag, a blank model on a provider
-	// that ignores `endpoint_id` (OpenAI defaults to its own model, for
-	// instance) reads as "endpoint-backed" when it is really "nobody said",
-	// and the cap attributed to a generic default is a guess about a model
-	// the report never names.
-	ModelChosenByProvider bool `json:"model_chosen_by_provider,omitempty"`
+	// It states the fact and stops there, deliberately. The first version
+	// called this `model_chosen_by_provider`, which is only true of some
+	// providers: OpenAI falls back to its own default, while LiteLLM and
+	// Bedrock reject a blank model at call time instead. Naming the
+	// consequence meant naming the wrong one for two providers out of three;
+	// naming the configuration is right for all of them, and a reader who
+	// knows the provider can draw the rest.
+	ModelNotConfigured bool `json:"model_not_configured,omitempty"`
 	// Ran is false for a half this --mode did not exercise, or a refuter
 	// disabled by configuration. Its budget is still reported, because the
 	// resolution ran and a reader comparing two invocations needs it.
@@ -1014,7 +1016,7 @@ func replayLayerReport(spec llmlayer.LayerSpec, mode verifier.ModeConfig, ran, o
 		Provider:                spec.Provider,
 		Model:                   spec.Model,
 		EndpointID:              routedEndpointID(spec),
-		ModelChosenByProvider:   strings.TrimSpace(spec.Model) == "" && routedEndpointID(spec) == "",
+		ModelNotConfigured:      strings.TrimSpace(spec.Model) == "" && routedEndpointID(spec) == "",
 		Ran:                     ran,
 		ClientReasoningOptIn:    optInFor(ran, optIn),
 		TokenCap:                mode.TokenCap,

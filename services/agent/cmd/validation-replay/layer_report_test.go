@@ -154,27 +154,31 @@ func TestReplayLayerReportOnlyNamesARoutedEndpoint(t *testing.T) {
 
 // A blank model is legitimate for an endpoint-backed layer and a
 // misconfiguration anywhere else — and the two look identical in the report
-// unless it says which. A provider that ignores `endpoint_id` picks its own
-// default, so the cap attributed to a generic figure is a guess about a model
-// the report never names.
-func TestReplayLayerReportFlagsAProviderChosenModel(t *testing.T) {
+// unless it says which. The flag states the configuration, not what the
+// provider then does with it: OpenAI falls back to its own default while
+// LiteLLM and Bedrock reject the call, so naming a consequence would name the
+// wrong one for most providers.
+func TestReplayLayerReportFlagsAnUnconfiguredModel(t *testing.T) {
 	cfg := resolvedConfig(t, 0)
 	endpointCfg := map[string]string{llmlayer.EndpointIDConfigKey: "ep-1"}
 
 	// Endpoint-backed on a provider that routes on it: the endpoint selects
 	// the model, so a blank one is expected and not flagged.
 	vertex := replayLayerReport(llmlayer.LayerSpec{Provider: "vertex-ai", Config: endpointCfg}, cfg.Verifier, true, false, false, capSourceCatalog)
-	if vertex.ModelChosenByProvider {
-		t.Error("an endpoint-backed layer's blank model is the endpoint's choice, not the provider's default")
+	if vertex.ModelNotConfigured {
+		t.Error("an endpoint-backed layer's blank model is the endpoint's choice, and correct")
 	}
-	// Same stray key on a provider that ignores it: nobody named a model.
-	openai := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Config: endpointCfg}, cfg.Verifier, true, false, false, capSourceGenericDefault)
-	if !openai.ModelChosenByProvider {
-		t.Error("a blank model on a provider that ignores endpoint_id must be flagged; the provider picked its own")
+	// Same stray key on providers that ignore it: nobody named a model, and
+	// the flag says exactly that whatever each provider does next.
+	for _, provider := range []string{"openai", "litellm", "bedrock"} {
+		got := replayLayerReport(llmlayer.LayerSpec{Provider: provider, Config: endpointCfg}, cfg.Verifier, true, false, false, capSourceGenericDefault)
+		if !got.ModelNotConfigured {
+			t.Errorf("%s: a blank model on a provider that ignores endpoint_id must be flagged", provider)
+		}
 	}
 	// A named model is never flagged.
 	named := replayLayerReport(llmlayer.LayerSpec{Provider: "openai", Model: "gpt-4o"}, cfg.Verifier, true, false, false, capSourceCatalog)
-	if named.ModelChosenByProvider {
+	if named.ModelNotConfigured {
 		t.Error("a layer that named its model must not be flagged")
 	}
 }
