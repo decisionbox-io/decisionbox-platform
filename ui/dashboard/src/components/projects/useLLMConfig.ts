@@ -524,7 +524,10 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
    * the form as it stands, which the two can differ by: the save is awaited,
    * and the other tab is editable while it runs.
    */
-  const forgetDraftChoicesWritten = useCallback((written: Record<string, LayerModel>) => {
+  const forgetDraftChoicesWritten = useCallback((
+    written: Record<string, LayerModel>,
+    credentialSettled: (entryId: string) => boolean,
+  ) => {
     // The whole pair, not the model alone: a layer switched to another
     // connection mid-save can land on the same model id, and comparing ids
     // called that a settled write — so a choice made with a draft key lost
@@ -532,7 +535,14 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
     const settled = Object.entries(written)
       .filter(([layer, row]) => {
         const now = layerModelsRef.current[layer];
-        return now?.model === row.model && now?.provider_id === row.provider_id;
+        if (now?.model !== row.model || now?.provider_id !== row.provider_id) return false;
+        // And the CREDENTIAL it was picked under has to be stored too. A
+        // configuration write can land while the credential write fails, and
+        // forgetting on the row alone left a model picked under a key the
+        // server has not got untracked — so replacing that key on the retry
+        // no longer took the model with it, and the retry could store a
+        // model the new key cannot reach.
+        return credentialSettled(row.provider_id || DEFAULT_LLM_PROVIDER_ID);
       })
       .map(([layer]) => layer);
     if (settled.length === 0) return;
@@ -738,7 +748,6 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // model picked under a replacement credential meanwhile was never in
       // this payload; forgetting it wholesale left that choice untracked,
       // and clearing the key afterwards no longer took it with them.
-      forgetDraftChoicesWritten(layerModels);
       setSeeded(false);
       setConfigured(true);
       setConfigRevision(nextRevision(saved, configRevision));
@@ -822,6 +831,11 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       const pendingAfter = Array.from(new Set([...pendingBefore, ...writes.map((x) => x.id)]))
         .filter((id) => !landed.has(id) && savedIdSet.has(id) && stillNeedsCredential(id));
       setCredentialsPending(pendingAfter);
+
+      // The rows this write stored are no longer draft-only choices, for
+      // every entry whose credential is settled too — which is only known
+      // here, after the credential writes.
+      forgetDraftChoicesWritten(layerModels, (id) => !pendingAfter.includes(id));
 
       // Every entry whose STORED CREDENTIAL this save changed. A model list
       // is an answer about a connection AND the credential it was reached
@@ -944,7 +958,11 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
       // model picked under a replacement credential meanwhile was never in
       // this payload; forgetting it wholesale left that choice untracked,
       // and clearing the key afterwards no longer took it with them.
-      forgetDraftChoicesWritten(layerModels);
+      // No credential writes of its own, so the pending set is whatever it
+      // already was.
+      forgetDraftChoicesWritten(
+        layerModels, (id) => !credentialsPendingRef.current.includes(id),
+      );
       notifications.show({ title: 'Saved', message: 'Per-layer models updated', color: 'green' });
       onSaved?.(saved);
       return true;

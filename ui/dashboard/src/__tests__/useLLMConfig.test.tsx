@@ -1854,3 +1854,71 @@ describe('useLLMConfig.save — provenance survives a provider switch mid-save',
     expect(hook.result.current.layerModels['exploration']?.model).toBe('');
   });
 });
+
+// --- review round 24 --------------------------------------------------
+
+// A choice is settled when the ROW is stored and the credential it was
+// picked under is too. The configuration write can land while the credential
+// write fails — that is the whole failure this screen recovers from — and
+// forgetting the provenance on the row alone left a model picked under a key
+// the server has not got untracked. Replacing that key on the retry then no
+// longer took the model with it, so the retry could store a model the new
+// key cannot reach.
+describe('useLLMConfig.save — a choice stays tied to its key until the key is stored', () => {
+  it('keeps the provenance when the credential write fails', async () => {
+    (api.setSecret as jest.Mock).mockRejectedValue(new Error('403 forbidden'));
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'the-unsaved-key' })),
+      );
+    });
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        exploration: { provider_id: 'default', model: 'only-the-unsaved-key-serves-this' },
+      });
+    });
+
+    let ok: boolean | undefined;
+    await act(async () => { ok = await hook.result.current.save(); });
+    expect(ok).toBe(false);
+    expect(hook.result.current.credentialsPending).toContain('default');
+    // The row IS stored, and the choice is still known to be that key's.
+    expect(hook.result.current.layerModels['exploration']?.model)
+      .toBe('only-the-unsaved-key-serves-this');
+
+    // The retry replaces the key: the model picked under the old one goes.
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-different-key' })),
+      );
+    });
+    expect(hook.result.current.layerModels['exploration']?.model).toBe('');
+  });
+
+  // And where the credential did land, the choice is settled and survives a
+  // later edit of that field.
+  it('forgets it once the credential is stored', async () => {
+    const hook = await loadedWith(CONFIGURED);
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-key-that-lands' })),
+      );
+    });
+    act(() => {
+      hook.result.current.setLayerModels({
+        ...hook.result.current.layerModels,
+        exploration: { provider_id: 'default', model: 'reachable-and-stored' },
+      });
+    });
+    await act(async () => { await hook.result.current.save(); });
+
+    act(() => {
+      hook.result.current.setEntryForms(
+        hook.result.current.entryForms.map((f) => ({ ...f, apiKey: 'a-later-rotation' })),
+      );
+    });
+    expect(hook.result.current.layerModels['exploration']?.model).toBe('reachable-and-stored');
+  });
+});

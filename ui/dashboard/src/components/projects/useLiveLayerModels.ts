@@ -85,10 +85,18 @@ export interface UseLiveLayerModels {
   modelsFor: (entryId: string, layer?: string) => LiveModel[] | null;
   /** Whether offering a reload is worth it for this connection. */
   needsReload: (entryId: string, layer?: string) => boolean;
-  /** Fetches a layer's connection's list unless it has been asked for. */
-  loadModelsFor: (entryId: string, layer?: string) => Promise<void>;
+  /**
+   * Fetches a layer's connection's list unless it has been asked for, and
+   * returns the answer for a caller that also reports it — undefined where
+   * nothing was asked, or where a save overtook the request.
+   */
+  loadModelsFor: (
+    entryId: string, layer?: string,
+  ) => Promise<{ models: LiveModel[]; liveError?: string } | undefined>;
   /** Drops what was loaded for a layer's connection and fetches it again. */
-  reloadModelsFor: (entryId: string, layer?: string) => Promise<void>;
+  reloadModelsFor: (
+    entryId: string, layer?: string,
+  ) => Promise<{ models: LiveModel[]; liveError?: string } | undefined>;
   /** True when the form has moved away from what the server has. */
   connectionUnsaved: (entryId: string) => boolean;
   /**
@@ -222,17 +230,29 @@ export function useLiveLayerModels({
   const cacheKeyFor = (entryId: string, layer: string) =>
     (listsByLayer(layer) ? `${layer}\u0002` : '') + connectionKey(entryId);
 
-  const loadModelsFor = async (entryId: string, layer = DEFAULT_LAYER) => {
+  /**
+   * Lists the models the SERVER can reach for an entry, caching the answer.
+   *
+   * Returns it as well, so a caller that also has something to say about it
+   * — the Providers card reports the live_error beside the connection — does
+   * not have to ask the same endpoint a second time. It asked separately
+   * before, and filed its answer as a draft DISCOVERY: once discoveries
+   * stopped outranking the stored cache, a manual check on a saved
+   * connection updated nothing the picker reads.
+   */
+  const loadModelsFor = async (
+    entryId: string, layer = DEFAULT_LAYER,
+  ): Promise<{ models: LiveModel[]; liveError?: string } | undefined> => {
     // An empty projectId is the instance a panel creates only because hook
     // order has to stay stable while the HOST owns the real one. There is
     // nothing to load for it, and asking would be a request against no
     // project at all.
-    if (!projectId) return;
+    if (!projectId) return undefined;
     // The server can only answer about a connection it has, with the
     // credential that belongs to it. See connectionReady.
-    if (!connectionReady(entryId)) return;
+    if (!connectionReady(entryId)) return undefined;
     const key = cacheKeyFor(entryId, layer);
-    if (requestedRef.current.has(key)) return;
+    if (requestedRef.current.has(key)) return undefined;
     requestedRef.current.add(key);
     // The generation this request belongs to. A save does not change the
     // cache key — the credential is not part of the connection's identity —
@@ -248,8 +268,9 @@ export function useLiveLayerModels({
       // listing different from the entry's.
       const body = listsByLayer(layer) ? { layer, provider_id: entryId } : { provider_id: entryId };
       const resp = await api.listLiveLLMModelsForProvider(projectId, body);
-      if (savedGenerationRef.current !== generation) return;
+      if (savedGenerationRef.current !== generation) return undefined;
       setLiveByEntry((prev) => ({ ...prev, [key]: resp.models }));
+      return { models: resp.models, liveError: resp.live_error };
     } catch {
       // A failure is not a verdict for the session. An entry the user has
       // just added is not on the server yet, so this 404s — and leaving it
@@ -260,15 +281,16 @@ export function useLiveLayerModels({
       // Emptying the list is skipped for a request a save has overtaken:
       // the old credential's failure is not this connection's answer.
       requestedRef.current.delete(key);
-      if (savedGenerationRef.current !== generation) return;
+      if (savedGenerationRef.current !== generation) return undefined;
       setLiveByEntry((prev) => ({ ...prev, [key]: [] }));
+      return undefined;
     }
   };
 
   /** Drops what was loaded for a layer's connection and fetches it again. */
   const reloadModelsFor = async (entryId: string, layer = DEFAULT_LAYER) => {
     requestedRef.current.delete(cacheKeyFor(entryId, layer));
-    await loadModelsFor(entryId, layer);
+    return loadModelsFor(entryId, layer);
   };
 
   /**

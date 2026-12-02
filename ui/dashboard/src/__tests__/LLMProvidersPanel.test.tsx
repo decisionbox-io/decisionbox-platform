@@ -54,6 +54,9 @@ jest.mock('@/lib/api', () => {
 });
 
 import { api } from '@/lib/api';
+import {
+  UseLiveLayerModels, useLiveLayerModels,
+} from '@/components/projects/useLiveLayerModels';
 
 const PROVIDERS = [
   { id: 'bedrock', name: 'Bedrock', description: '', config_fields: [], auth_methods: [] },
@@ -605,5 +608,58 @@ describe('LLMProvidersPanel — renaming the unsaved reserved slot', () => {
     const onChange = renderPanel([form({ id: 'default' }), form({ id: '', isNew: true })]);
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Cheap' } });
     expect(onChange.mock.calls.at(-1)![0][1].id).toBe('cheap');
+  });
+});
+
+// --- review round 24 --------------------------------------------------
+
+// A check on a SAVED, unedited connection asks the server about the stored
+// entry, with the stored credential — the same question the shared
+// model-list instance asks and caches. Asking it here separately and filing
+// the answer as a draft DISCOVERY meant that once discoveries stopped
+// outranking the stored cache, a successful check updated nothing the picker
+// reads: a fresh result reported beside a stale list.
+describe('LLMProvidersPanel — a check on a stored connection updates the shared list', () => {
+  beforeEach(() => { jest.clearAllMocks(); });
+
+  it('writes it to the stored cache and files no discovery', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({
+      models: [{ id: 'fresh-from-the-server', name: 'Fresh', source: 'live', dispatchable: true }],
+    });
+    const discovered = jest.fn();
+    const seen: UseLiveLayerModels[] = [];
+    function Host() {
+      const entry = entriesFrom([form({ id: 'default' })])[0];
+      const live = useLiveLayerModels({
+        projectId: 'proj-1', entries: [entry], savedEntries: [entry],
+      });
+      seen.push(live);
+      return (
+        <MantineProvider>
+          <LLMProvidersPanel
+            projectId="proj-1"
+            providers={PROVIDERS}
+            value={[form({ id: 'default' })]}
+            onChange={jest.fn()}
+            secrets={[{ key: 'llm-credentials', masked: 'sk-***', updated_at: '' }]}
+            layersByProviderId={{}}
+            savedIds={['default']}
+            savedEntries={[entry]}
+            onModelsDiscovered={discovered}
+            live={live}
+          />
+        </MantineProvider>
+      );
+    }
+    render(<Host />);
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Check connection' })[0]);
+    await act(async () => {});
+
+    // The shared instance is what the pickers read.
+    expect(seen[seen.length - 1].modelsFor('default')?.map((m) => m.id))
+      .toEqual(['fresh-from-the-server']);
+    // And it is not a draft answer, so nothing is filed as one.
+    expect(discovered).not.toHaveBeenCalled();
   });
 });

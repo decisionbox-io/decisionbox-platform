@@ -545,13 +545,36 @@ export function LLMProvidersPanel({
                   }
                   const inFlight = form.isNew || !savedIds.includes(form.id) || typedCredential || edited || pending;
                   try {
-                    const resp = inFlight
-                      ? await api.listLiveLLMModels(form.provider, cfg)
-                      : await api.listLiveLLMModelsForProvider(projectId, { provider_id: form.id });
+                    // The STORED-entry route goes through the shared
+                    // model-list instance, which owns that cache and its own
+                    // staleness guard. Asking the endpoint here instead
+                    // filed the answer as a draft DISCOVERY — and once a
+                    // discovery stopped outranking the stored cache, a
+                    // successful check on a saved connection updated nothing
+                    // the picker reads: a fresh result reported beside a
+                    // stale list.
+                    if (!inFlight && live) {
+                      const answer = await live.reloadModelsFor(form.id);
+                      setLiveModels((prev) => ({ ...prev, [form.id]: answer?.models ?? [] }));
+                      return { ok: true, liveError: answer?.liveError };
+                    }
+                    if (!inFlight) {
+                      // No shared instance: this card is being rendered on
+                      // its own, so its own state is the only thing reading
+                      // the answer and there is no cache to update.
+                      const stored = await api.listLiveLLMModelsForProvider(
+                        projectId, { provider_id: form.id },
+                      );
+                      setLiveModels((prev) => ({ ...prev, [form.id]: stored.models }));
+                      return { ok: true, liveError: stored.live_error };
+                    }
+                    const resp = await api.listLiveLLMModels(form.provider, cfg);
                     setLiveModels((prev) => ({ ...prev, [form.id]: resp.models }));
                     // Keyed by the connection that was actually checked —
                     // `form` is this render's, so an edit made while the
-                    // request was in flight cannot relabel the answer.
+                    // request was in flight cannot relabel the answer. Only
+                    // the DRAFT route files one: its answer is about the
+                    // form, which is what the server has not got.
                     if (formEntry) onModelsDiscovered?.(connectionKeyFor(formEntry), resp.models, startedAt);
                     return { ok: true, liveError: resp.live_error };
                   } catch (e: unknown) {
