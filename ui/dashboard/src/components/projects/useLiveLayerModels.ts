@@ -63,6 +63,15 @@ export interface UseLiveLayerModelsOptions {
   /** Discovered model lists, keyed by connection — see connectionKeyFor. */
   discoveredModels?: Record<string, LiveModel[]>;
   /**
+   * Entry ids with a credential typed into the form and not yet written.
+   *
+   * A discovery is a DRAFT-TIME answer, and this is half of knowing whether
+   * the draft is still in force: the other half, an edited connection, is
+   * visible from `entries` against `savedEntries`, but a typed key leaves
+   * the connection identical and only the form knows about it.
+   */
+  draftCredentialIds?: string[];
+  /**
    * Entry ids whose credential write has not landed. The server would reach
    * the stored host with the credential it still holds, which for a
    * connection that was just repointed is the previous one — so these are
@@ -133,7 +142,7 @@ export interface UseLiveLayerModels {
 }
 
 export function useLiveLayerModels({
-  projectId, entries, savedEntries, savedGeneration = 0, discoveredModels,
+  projectId, entries, savedEntries, savedGeneration = 0, discoveredModels, draftCredentialIds,
   credentialsPending,
 }: UseLiveLayerModelsOptions): UseLiveLayerModels {
   const stored = savedEntries ?? entries;
@@ -181,6 +190,24 @@ export function useLiveLayerModels({
   // See UseLiveLayerModels.connectionReady.
   const connectionReady = (entryId: string) =>
     !connectionUnsaved(entryId) && !credentialsPending?.includes(entryId);
+
+  /**
+   * Whether this entry is still being drafted — its connection, its
+   * credential, or both.
+   *
+   * What makes a DISCOVERY the better answer: it was taken against the form,
+   * and the form is what the server has not got. Once the connection and the
+   * credential are both what the server holds, the server's own probe is the
+   * better answer, because it runs the real credential chain. Preferring the
+   * discovery past that point hid models the saved connection can call and
+   * offered ones it cannot: an edited connection checked WITHOUT a typed key
+   * reaches the endpoint as whatever the form says and no credential, which
+   * is not what a run will do.
+   */
+  const draftInForce = (entryId: string) =>
+    connectionUnsaved(entryId)
+    || Boolean(draftCredentialIds?.includes(entryId))
+    || Boolean(credentialsPending?.includes(entryId));
 
   /**
    * Table descriptions resolve a different CREDENTIAL from every other
@@ -278,6 +305,7 @@ export function useLiveLayerModels({
     // otherwise answer for a layer it has not authenticated as, and let a
     // model be saved that schema indexing cannot reach.
     if (listsByLayer(layer)) return fetched;
+    if (!draftInForce(entryId)) return fetched;
     const discovered = discoveredModels?.[editedConnectionKey(entryId)];
     // Preferred only while it has something the picker can actually offer.
     //

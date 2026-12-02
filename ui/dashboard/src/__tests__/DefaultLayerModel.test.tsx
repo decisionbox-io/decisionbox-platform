@@ -77,6 +77,7 @@ function renderCard(opts: {
   discoveredModels?: Record<string, LiveModel[]>;
   savedGeneration?: number;
   credentialsPending?: string[];
+  draftCredentialIds?: string[];
 } = {}) {
   const seen: LayerModel[] = [];
   function Host() {
@@ -89,6 +90,7 @@ function renderCard(opts: {
       savedGeneration: opts.savedGeneration ?? 0,
       discoveredModels: opts.discoveredModels,
       credentialsPending: opts.credentialsPending,
+      draftCredentialIds: opts.draftCredentialIds,
     });
     live.useAutoLoad(['default'], connectionKeyFor(opts.savedEntries?.[0] ?? opts.entry ?? ENTRY));
     return (
@@ -338,8 +340,12 @@ describe('DefaultLayerModel — a checked credential beats a fetched list', () =
     });
     renderCard({
       // The connection is unchanged — stored and edited are the same — so
-      // nothing marks it unsaved.
+      // nothing marks it unsaved. The replacement CREDENTIAL is what makes
+      // the check the better answer, and it is the only thing that does: a
+      // typed key leaves the connection identical, so the form is the only
+      // place that knows the draft is still in force.
       discoveredModels: { [connectionKeyFor(ENTRY)]: LIVE },
+      draftCredentialIds: ['default'],
     });
     const picker = await screen.findByLabelText('Model');
     await waitFor(() => expect(picker.getAttribute('data-models')).toBe('big-200k,small-8k'));
@@ -454,12 +460,55 @@ describe('DefaultLayerModel — no reload beside a list that is already usable',
       models: [{ id: 'catalogue-only', name: 'Catalogue', source: 'catalogue', dispatchable: true }],
       live_error: 'upstream listing failed',
     });
-    renderCard({ discoveredModels: { [connectionKeyFor(ENTRY)]: LIVE } });
+    renderCard({
+      discoveredModels: { [connectionKeyFor(ENTRY)]: LIVE },
+      draftCredentialIds: ['default'],
+    });
     await act(async () => {});
 
     // The discovered list is what the picker is offering.
     expect((await screen.findByLabelText('Model')).getAttribute('data-models'))
       .toBe('big-200k,small-8k');
     expect(screen.queryByRole('button', { name: /Reload models/i })).not.toBeInTheDocument();
+  });
+});
+
+// --- review round 23 --------------------------------------------------
+
+// A discovery is a DRAFT-TIME answer, and once the draft is gone it is the
+// weaker one. The project probe runs the real credential chain; a draft
+// check on an edited connection with no key typed reaches the endpoint as
+// whatever the form says and no credential, which is not what a run does.
+//
+// Preferring it past the save therefore hid models the saved connection can
+// call and offered ones it cannot.
+describe('DefaultLayerModel — a draft discovery does not outlive the draft', () => {
+  const FETCHED = [
+    { id: 'what-the-stored-credential-reaches', name: 'Stored', source: 'live', dispatchable: true },
+  ];
+
+  it('prefers the project probe once the connection and credential are stored', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({ models: FETCHED });
+    renderCard({
+      // Checked while the connection was edited, then saved: the connection
+      // now matches, nothing was typed, and nothing landed — so the
+      // discovery survives the save with nothing to retire it.
+      discoveredModels: { [connectionKeyFor(ENTRY)]: LIVE },
+    });
+    const picker = await screen.findByLabelText('Model');
+    await waitFor(() => expect(picker.getAttribute('data-models'))
+      .toBe('what-the-stored-credential-reaches'));
+  });
+
+  // And while the credential IS a draft it still wins, which is the case the
+  // discovery exists for.
+  it('still prefers the discovery while a key is typed', async () => {
+    (api.listLiveLLMModelsForProvider as jest.Mock).mockResolvedValue({ models: FETCHED });
+    renderCard({
+      discoveredModels: { [connectionKeyFor(ENTRY)]: LIVE },
+      draftCredentialIds: ['default'],
+    });
+    const picker = await screen.findByLabelText('Model');
+    await waitFor(() => expect(picker.getAttribute('data-models')).toBe('big-200k,small-8k'));
   });
 });

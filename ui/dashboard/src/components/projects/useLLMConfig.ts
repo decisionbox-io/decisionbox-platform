@@ -601,6 +601,9 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   const liveModels = useLiveLayerModels({
     projectId, entries, savedEntries, savedGeneration, discoveredModels,
     credentialsPending,
+    // A typed key leaves the connection identical, so only the form knows
+    // the draft is still in force — and a discovery is a draft-time answer.
+    draftCredentialIds: entryForms.filter((f) => f.apiKey).map((f) => f.id),
   });
 
   const layersByProviderId = useMemo(() => {
