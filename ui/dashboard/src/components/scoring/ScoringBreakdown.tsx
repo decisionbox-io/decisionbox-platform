@@ -373,6 +373,48 @@ function Disclosure({ children }: { children: React.ReactNode }) {
   );
 }
 
+// The engine calibration is fetched HERE rather than in ScoringBreakdown,
+// because only the cutoff lines inside the derivation read it and those render
+// on the detail shape alone. With the hook at the top, opening a
+// summary-only hover fired a request for `/api/v1/scoring/engines` whose
+// result nothing on that card could use.
+function Derivations({ scoring, showSeverity, showConfidence, showPriority }: {
+  scoring: Scoring;
+  showSeverity: boolean;
+  showConfidence: boolean;
+  showPriority: boolean;
+}) {
+  const engines = useScoringEngines();
+  const engine = engineFor(engines, scoring.engine_version);
+  return (
+    <Disclosure>
+      {showSeverity && (
+        <>
+          <Text size="xs" fw={600}>Severity</Text>
+          <SeverityDerivation scoring={scoring} engine={engine} />
+        </>
+      )}
+      {showSeverity && showConfidence && <Divider />}
+      {showConfidence && (
+        <>
+          <Text size="xs" fw={600}>Confidence</Text>
+          <ConfidenceDerivation scoring={scoring} engine={engine} />
+        </>
+      )}
+      {showPriority && (showSeverity || showConfidence) && <Divider />}
+      {showPriority && (
+        <>
+          <Text size="xs" fw={600}>Priority</Text>
+          <PriorityDerivation scoring={scoring} />
+        </>
+      )}
+      <Text size="xs" c="dimmed" data-testid="scoring-engine">
+        Scoring engine v{scoring.engine_version}
+      </Text>
+    </Disclosure>
+  );
+}
+
 export function ScoringBreakdown({
   scoring,
   axis = 'confidence',
@@ -394,9 +436,6 @@ export function ScoringBreakdown({
    */
   inherited?: boolean;
 }) {
-  const engines = useScoringEngines();
-  const engine = engineFor(engines, scoring.engine_version);
-
   // A document an earlier engine version scored on the confidence axis alone
   // has no severity half, so the sections that would describe it are skipped
   // rather than rendered against zeroes.
@@ -423,31 +462,12 @@ export function ScoringBreakdown({
           number or a note about one. Each guard below is unconditional on
           `all` because this whole subtree already is. */}
       {all && (
-        <Disclosure>
-          {showSeverity && (
-            <>
-              <Text size="xs" fw={600}>Severity</Text>
-              <SeverityDerivation scoring={scoring} engine={engine} />
-            </>
-          )}
-          {showSeverity && showConfidence && <Divider />}
-          {showConfidence && (
-            <>
-              <Text size="xs" fw={600}>Confidence</Text>
-              <ConfidenceDerivation scoring={scoring} engine={engine} />
-            </>
-          )}
-          {showPriority && (showSeverity || showConfidence) && <Divider />}
-          {showPriority && (
-            <>
-              <Text size="xs" fw={600}>Priority</Text>
-              <PriorityDerivation scoring={scoring} />
-            </>
-          )}
-          <Text size="xs" c="dimmed" data-testid="scoring-engine">
-            Scoring engine v{scoring.engine_version}
-          </Text>
-        </Disclosure>
+        <Derivations
+          scoring={scoring}
+          showSeverity={showSeverity}
+          showConfidence={showConfidence}
+          showPriority={showPriority}
+        />
       )}
     </Stack>
   );

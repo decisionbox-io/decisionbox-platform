@@ -248,8 +248,12 @@ export default function InsightsListPage() {
 
       {/* Filter bar */}
       <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
+        {/* Each chip resets to page 1, as the validation filter and the
+            restated toggle already do. Without it, narrowing from page 2 to a
+            single page of matches leaves `paged` empty -- and the tally now
+            sits above that empty table saying how many findings are in it. */}
         {severityChips.map(chip => (
-          <button key={chip.value} onClick={() => setSeverityFilter(chip.value)} style={{
+          <button key={chip.value} onClick={() => { setSeverityFilter(chip.value); setPage(1); }} style={{
             fontSize: 12, padding: '4px 12px',
             border: '0.5px solid var(--db-border-strong)',
             borderRadius: 'var(--db-radius)',

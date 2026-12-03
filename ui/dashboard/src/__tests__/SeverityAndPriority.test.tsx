@@ -271,7 +271,10 @@ describe('ScoringBreakdown, severity axis', () => {
     }
     // And no stray engine arithmetic in the prose either.
     expect(screen.queryByText(/Magnitude|at or above|\(holds\)/)).not.toBeInTheDocument();
-    await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
+    // Nor is the calibration even fetched. Only the derivation's cutoff lines
+    // read it and those are the detail card's, so a hover that requested it
+    // would be asking the API for something it cannot display.
+    expect(api.getScoringEngines).not.toHaveBeenCalled();
   });
 
   it('shows the checked figure behind the number, with its verdict', async () => {

@@ -64,14 +64,24 @@ export function SeverityBadge({
           >
             {labelForm === 'short' ? meta.short : meta.label}
           </Badge>
-          {showDriver && driver !== '' && (
+          {/* The FIGURE is what a dense list drops; the "not quantified"
+              MARKER is not a figure and survives `showDriver={false}`.
+              Without it a band assigned from an area baseline looks identical
+              to one derived from re-checked figures, and "we could not
+              measure this" is not evidence that the thing is small -- a
+              reader shown a band with no number is entitled to know which of
+              the two they have. Marker-only drops any amount from the text:
+              `driverSummary` renders an unquantified driver that carries one
+              as "₺2.40M · not quantified", and the amount is exactly the part
+              a dense list is removing. */}
+          {(showDriver || unquantified) && driver !== '' && (
             <Text
               size="xs"
               c={unquantified ? 'dimmed' : undefined}
               fs={unquantified ? 'italic' : undefined}
               data-testid="severity-driver"
             >
-              {driver}
+              {showDriver ? driver : 'not quantified'}
             </Text>
           )}
         </span>

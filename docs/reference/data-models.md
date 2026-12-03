@@ -148,7 +148,18 @@ The matrix, over the severity band and whether the confidence band is trusted (`
 
 `investigate` outranks the `high` tier deliberately: a severe finding nothing could check is the one a reader most needs to see, because severity sets the ceiling and confidence only refines inside it.
 
-No derivation is stored for priority — the cell is recomputable from the two bands, which is what a reader is shown. The per-run tier tally is computed where the list renders rather than persisted, so it cannot go stale when a document is re-validated.
+No derivation is stored for priority — the cell is recomputable from the two bands, which is what a reader is shown. The tier tally is computed where the list renders rather than persisted, so it cannot go stale when a document is re-validated.
+
+Two lists carry that tally, over different sets:
+
+| Surface | Counted over |
+|---|---|
+| A discovery run | every insight in the run, **unfiltered** — a run is a fixed set of findings, so the tally describes the run and does not move when a filter chip is clicked |
+| A project's insight list | the **filtered** rows, after the restatement split — that list is mostly filters, and a count that ignored them would sit directly above rows it contradicted |
+
+Neither is shown over semantic-search results: those come from the search API, whose items carry no scoring block, so every row would report as ungraded.
+
+A document with no `priority_tier` is reported as ungraded rather than folded into a tier. An older severity word is not mapped onto a tier the document was never triaged by.
 
 #### ConfidenceDock
 

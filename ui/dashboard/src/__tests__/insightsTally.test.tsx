@@ -64,7 +64,10 @@ jest.mock('@/lib/api', () => {
   return {
     ApiError: class extends Error { status = 0; },
     api: {
-      getProject: jest.fn().mockResolvedValue({ id: 'p1', name: 'Acme', domain: 'd', category: 'c' }),
+      getProject: jest.fn().mockResolvedValue({ id: 'p1', name: 'Acme', domain: 'd', category: 'c',
+        // An embedding provider, so a typed query takes the SEMANTIC path.
+        // Without one the guard below is unreachable and its test vacuous.
+        embedding: { provider: 'openai' } }),
       listDiscoveries: jest.fn().mockResolvedValue([{
         id: 'd1', run_id: 'r1', project_id: 'p1', status: 'completed',
         created_at: '2026-11-26T00:00:00Z', discovery_date: '2026-11-26T00:00:00Z',
@@ -101,5 +104,36 @@ describe('the project insights list tallies the rows it is showing', () => {
     const after = screen.getByTestId('tier-tally');
     expect(within(after).getByTestId('tier-tally-low')).toHaveTextContent('0');
     expect(within(after).getByTestId('tier-tally-critical')).toHaveTextContent('1');
+  });
+});
+
+// The tally is NOT rendered over semantic-search results: those come from the
+// search API, whose items carry no scoring block, so every row would report as
+// "not graded".
+//
+// Needs an embedding-enabled project and a query that actually returns hits --
+// with neither, the guard is unreachable and a test of it passes against a
+// build that has no guard at all.
+describe('the tally is withheld from semantic-search results', () => {
+  it('disappears when search results replace the local list', async () => {
+    const { api } = jest.requireMock('@/lib/api');
+    api.searchInsights.mockResolvedValue({
+      results: [{
+        id: 'i1', type: 'insight', score: 0.9,
+        name: 'Swiftpay failures rose 7.1x', description: 'd',
+        severity: 'high', analysis_area: 'payment-failure-analysis',
+        discovery_id: 'd1', discovered_at: '2026-11-26T00:00:00Z',
+      }],
+    });
+
+    wrap();
+    // The local list, with its tally.
+    await waitFor(() => expect(screen.getByTestId('tier-tally')).toBeInTheDocument());
+
+    await userEvent.type(screen.getByPlaceholderText(/Semantic search insights/), 'swiftpay');
+
+    // The hits are shown, and the tally is gone with the list it described.
+    await waitFor(() => expect(api.searchInsights).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByTestId('tier-tally')).not.toBeInTheDocument());
   });
 });
