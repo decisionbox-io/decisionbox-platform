@@ -58,29 +58,21 @@ export function countTiers(insights: Pick<Insight, 'evidence_scoring'>[]): TierC
 export function TierTally({ insights }: { insights: Pick<Insight, 'evidence_scoring'>[] }) {
   const counts = countTiers(insights);
 
-  // Nothing graded at all — findings from before the scorer, or none at all.
-  // A row of zeroes would say less than nothing, so the tiers are dropped.
+  // Three independent groups, each shown when it has something to say.
   //
-  // But the UNGRADED count is then the whole story, and returning null here
-  // hid it precisely when it applied to every visible row: on the project
-  // list, which spans a project's whole history, filtering to `Critical
-  // (legacy)` can leave a full table of documents that predate the scorer and
-  // nothing above it. So the tiers go and the count stays.
-  const noneGraded = counts.tiers.every((t) => t.count === 0);
-  if (noneGraded && counts.ungraded === 0) return null;
-  if (noneGraded) {
-    return (
-      <Group gap={6} wrap="wrap" data-testid="tier-tally">
-        <Text size="xs" c="dimmed" data-testid="tier-tally-ungraded">
-          {counts.ungraded} not graded
-        </Text>
-      </Group>
-    );
-  }
+  // The tier badges drop out together when nothing is graded -- a row of
+  // zeroes says less than nothing -- but the other two are not theirs to take
+  // with them. A first attempt special-cased "nothing graded" into its own
+  // return and silently dropped the unverifiable badge with the tiers, so
+  // filtering away the last tiered row hid a count whose rows were all still
+  // on screen. Rendering each group on its own condition makes that shape
+  // impossible rather than handled.
+  const anyGraded = counts.tiers.some((t) => t.count > 0);
+  if (!anyGraded && counts.unverifiable === 0 && counts.ungraded === 0) return null;
 
   return (
     <Group gap={6} wrap="wrap" data-testid="tier-tally">
-      {counts.tiers.map(({ tier, count }) => {
+      {anyGraded && counts.tiers.map(({ tier, count }) => {
         const meta = priorityMeta(tier);
         return (
           <Tooltip key={tier} label={meta.gloss} withinPortal>

@@ -658,6 +658,22 @@ describe('TierTally', () => {
     wrap(<TierTally insights={[]} />);
     expect(screen.queryByTestId('tier-tally')).not.toBeInTheDocument();
   });
+
+  // The three groups are independent. Dropping the tier badges when nothing is
+  // graded must not take the unverifiable count with them: those rows are
+  // still on screen, and "nothing could check these" is the one thing a
+  // reader of an ungraded list most needs.
+  it('keeps the unverifiable count when no row has a tier', () => {
+    const unverifiable = insight();
+    unverifiable.evidence_scoring = { confidence_band: 'unverifiable' } as never;
+    wrap(<TierTally insights={[unverifiable, insight()]} />);
+
+    expect(screen.getByTestId('tier-tally-unverifiable')).toHaveTextContent('1 unverifiable');
+    expect(screen.getByTestId('tier-tally-ungraded')).toHaveTextContent('2 not graded');
+    for (const tier of ['critical', 'investigate', 'high', 'low']) {
+      expect(screen.queryByTestId(`tier-tally-${tier}`)).not.toBeInTheDocument();
+    }
+  });
 });
 
 // --- The orderings the lists sort by ---------------------------------------

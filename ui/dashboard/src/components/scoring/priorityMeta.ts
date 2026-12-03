@@ -60,7 +60,7 @@ const META: Record<string, PriorityMeta> = {
   },
   low: {
     label: 'Low',
-    gloss: 'Rates low on severity, or its confidence is not one the ranking trusts.',
+    gloss: 'Rates low on severity, or medium with confidence the ranking does not trust.',
     tone: 'grey',
   },
 };
