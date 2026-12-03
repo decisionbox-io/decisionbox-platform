@@ -66,8 +66,15 @@
   bottom: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
+  /* The page's ink as a surface, and the page's paper on it — a PAIR, which
+     a literal `white` only happens to be here. `--db-bg-white` is #ffffff in
+     this palette, so nothing moves in the dashboard; it matters where the
+     `--db-*` names are mapped onto a different palette for a subtree, which
+     is what the enterprise business view does to render this component in
+     dark mode. There `--db-text-primary` is near-WHITE, and the literal left
+     the tooltip white on white. */
   background: var(--db-text-primary);
-  color: white;
+  color: var(--db-bg-white);
   padding: 8px 12px;
   border-radius: 8px;
   font-size: 12px;
