@@ -11,14 +11,15 @@
 // a hex code here.
 
 import type { StatusTone } from '@/components/validation/statusMeta';
-import type { ConfidenceDock } from '@/lib/api';
+import type { ConfidenceBand, ConfidenceDock } from '@/lib/api';
 
-export type ConfidenceBand =
-  | 'high'
-  | 'medium'
-  | 'low'
-  | 'not_confirmed'
-  | 'unverifiable';
+// Re-exported, not re-declared. This module used to define its own copy of the
+// band union, identical to the API's by coincidence rather than by
+// construction -- so `Record<ConfidenceBand, …>` below bound to the local copy
+// and enforced nothing about what the API can actually send. Two definitions
+// of one thing, which is the same shape as the two sentences per band this
+// file already had.
+export type { ConfidenceBand };
 
 export interface ConfidenceMeta {
   label: string;
@@ -39,7 +40,11 @@ const BAND_SENTENCE: Record<string, string> = {
   high: 'The evidence behind this is strong.',
   medium: 'The evidence behind this is mixed.',
   low: 'The evidence behind this is weak.',
-  unverifiable: 'Nothing in the cited evidence could check this finding, so we cannot say either way.',
+  // Not "nothing in the cited evidence could check this": the verifier also
+  // returns `unverifiable` when its own output enumerates no claims at all
+  // (verifier/agent.go), which establishes nothing about the evidence. What
+  // the band supports is that validation reached no conclusion.
+  unverifiable: 'Validation could not reach a conclusion about this finding.',
   // `not_confirmed` is deliberately absent. Nothing has checked the finding,
   // and NoValidationCard already owns that case with its "Run validation"
   // action — a second sentence here would say the same thing without the one
@@ -57,7 +62,12 @@ const BAND_SENTENCE: Record<string, string> = {
 // `not_confirmed` has no BAND_SENTENCE on purpose (NoValidationCard owns that
 // case with the action a reader can take), so it keeps a gloss of its own --
 // a tooltip has no card to defer to.
-const NOT_CONFIRMED_GLOSS = 'Nothing has checked this finding yet.';
+// Not "nothing has checked this finding": the figure and quantifier checks
+// run independently of document validation, so with validation switched off a
+// finding can carry a refuted-figure deduction AND this band -- and the two
+// sentences would contradict each other on one card. What the band says is
+// that there is no document-level verdict.
+const NOT_CONFIRMED_GLOSS = 'No validation verdict has been recorded for this finding.';
 
 function glossFor(band: string): string {
   return BAND_SENTENCE[band] ?? NOT_CONFIRMED_GLOSS;

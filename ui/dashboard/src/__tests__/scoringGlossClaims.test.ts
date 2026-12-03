@@ -84,7 +84,14 @@ describe('a scoring gloss claims only what its band or tier can evidence', () =>
 
   it.each(CASES)('$where claims nothing about what validation established', ({ where, gloss }) => {
     if (MAY_MENTION_CHECKING.has(where)) {
-      expect(gloss).toMatch(/nothing/i);
+      // These two may speak about validation, because the ABSENCE of a
+      // conclusion is their whole meaning. What they may not do is say what
+      // the evidence could or could not support: `unverifiable` is also
+      // returned when the verifier's own output enumerates no claims, and
+      // `not_confirmed` coexists with figure checks that run independently of
+      // document validation.
+      expect(gloss).toMatch(/validation/i);
+      expect(gloss).not.toMatch(/evidence|cited|rows|could not check/i);
       return;
     }
     expect(gloss).not.toMatch(CHECK_CLAIMS);

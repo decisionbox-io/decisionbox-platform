@@ -8,7 +8,7 @@
  * shape all of them exist to avoid.
  */
 import {
-  driverSummary,
+  driverParts,
   figureWords,
   humaniseId,
   isLegacySeverityWord,
@@ -28,37 +28,40 @@ import {
 import { confidenceMeta, confidenceWords, dockWords } from '@/components/scoring/confidenceMeta';
 import type { SeverityDriver } from '@/lib/api';
 
-describe('driverSummary', () => {
-  const amount = { figure_id: 'rev', display: '$2.40M', value: 2400000, unit: 'currency', currency: '$', verdict: 'holds' };
-  const share = { figure_id: 'pct', display: '41.2%', value: 41.2, unit: 'percent', verdict: 'holds' };
-
+// driverParts is what SeverityBadge reads: the figure and the baseline marker
+// as separate facts. driverSummary used to compose them into one string and
+// was left with only test callers once the badge stopped using it -- a
+// parallel implementation whose assertions could stay green while the badge
+// rendered something else -- so it is gone.
+describe('driverParts', () => {
   it('leads with the amount when the document carries one', () => {
-    const d = { kind: 'share', quantified: true, figure: share, amount } as unknown as SeverityDriver;
-    expect(driverSummary(d)).toBe('$2.40M');
+    const d = { kind: 'amount', quantified: true,
+      amount: { display: '$2.40M', value: 2400000 } } as unknown as SeverityDriver;
+    expect(driverParts(d)).toEqual({ figure: '$2.40M', unquantified: false });
   });
 
-  // The share-banded case with no amount: the row shows the number that
-  // actually ranked the finding, which is the only number there is.
   it('falls back to the banding figure when there is no amount', () => {
-    const d = { kind: 'share', quantified: true, figure: share } as unknown as SeverityDriver;
-    expect(driverSummary(d)).toBe('41.2%');
+    const d = { kind: 'share', quantified: true,
+      figure: { display: '41.2%', value: 0.412 } } as unknown as SeverityDriver;
+    expect(driverParts(d)).toEqual({ figure: '41.2%', unquantified: false });
   });
 
-  // A driver with neither display is a document an older engine wrote, or one
-  // whose verdict carried no rendition. An empty string is correct here: the
-  // row renders nothing rather than the word "undefined".
-  it('returns empty when neither figure has a rendition', () => {
-    expect(driverSummary({ kind: 'share', quantified: true } as unknown as SeverityDriver)).toBe('');
-    expect(driverSummary(undefined)).toBe('');
+  it('returns no figure when neither has a rendition', () => {
+    expect(driverParts({ kind: 'share', quantified: true } as unknown as SeverityDriver))
+      .toEqual({ figure: '', unquantified: false });
+    expect(driverParts(undefined)).toEqual({ figure: '', unquantified: false });
   });
 
-  // The baseline cases are the pair that must not read alike: an amount that
-  // exists but could not rank the finding, and no figure at all.
-  it('marks a baseline driver not quantified, with its amount when it has one', () => {
-    const withAmount = { kind: 'baseline', quantified: false, amount } as unknown as SeverityDriver;
-    expect(driverSummary(withAmount)).toBe('$2.40M · not quantified');
+  // The marker and the amount are INDEPENDENT: a baseline-banded document can
+  // carry a checked amount that did not rank it, and a surface that drops the
+  // figure must still be able to show the marker.
+  it('marks a baseline driver unquantified, and keeps its amount separate', () => {
+    const withAmount = { kind: 'baseline', quantified: false,
+      amount: { display: '$2.40M', value: 2400000 } } as unknown as SeverityDriver;
+    expect(driverParts(withAmount)).toEqual({ figure: '$2.40M', unquantified: true });
+
     const bare = { kind: 'baseline', quantified: false } as unknown as SeverityDriver;
-    expect(driverSummary(bare)).toBe('not quantified');
+    expect(driverParts(bare)).toEqual({ figure: '', unquantified: true });
   });
 });
 
@@ -379,7 +382,11 @@ describe('confidenceWords', () => {
     expect(confidenceWords('high')).toBe('The evidence behind this is strong.');
     expect(confidenceWords('medium')).toBe('The evidence behind this is mixed.');
     expect(confidenceWords('low')).toBe('The evidence behind this is weak.');
-    expect(confidenceWords('unverifiable')).toMatch(/could check this finding/);
+    // Not "nothing in the cited evidence could check this": the verifier also
+    // returns `unverifiable` when its own output enumerates no claims, which
+    // establishes nothing about the evidence.
+    expect(confidenceWords('unverifiable')).toMatch(/could not reach a conclusion/);
+    expect(confidenceWords('unverifiable')).not.toMatch(/evidence|cited/i);
   });
 
   // Not even "checked against your warehouse rows", which is what the issue's

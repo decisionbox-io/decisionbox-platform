@@ -801,7 +801,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
   // sentence deliberately does not carry.
   it.each([
     ['low', 'The evidence behind this is weak.'],
-    ['unverifiable', 'Nothing in the cited evidence could check this finding'],
+    ['unverifiable', 'Validation could not reach a conclusion about this finding'],
   ])('the confidence card distinguishes the %s band', (band, sentence) => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({ confidence_band: band as ConfidenceBand })}
@@ -833,7 +833,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
       axis="confidence"
     />);
     expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Not confirmed');
-    expect(screen.getByTestId('confidence-words')).toHaveTextContent(/nothing has checked this/i);
+    expect(screen.getByTestId('confidence-words')).toHaveTextContent(/no validation verdict has been recorded/i);
   });
 });
 

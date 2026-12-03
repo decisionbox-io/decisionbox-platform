@@ -115,14 +115,6 @@ export function driverParts(driver: SeverityDriver | undefined): DriverParts {
   return { figure: driver.amount?.display ?? driver.figure?.display ?? '', unquantified: false };
 }
 
-// driverSummary is the one-line form, for a surface with room for both parts.
-// Composed from driverParts so the two cannot disagree.
-export function driverSummary(driver: SeverityDriver | undefined): string {
-  const { figure, unquantified } = driverParts(driver);
-  if (!unquantified) return figure;
-  return figure ? `${figure} · not quantified` : 'not quantified';
-}
-
 export function notQuantified(driver: SeverityDriver | undefined): boolean {
   return driver?.quantified === false;
 }

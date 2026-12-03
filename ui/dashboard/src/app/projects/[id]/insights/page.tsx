@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
-import { Loader } from '@mantine/core';
+import { Group, Loader, Text } from '@mantine/core';
 import { IconBulb } from '@tabler/icons-react';
 import Link from 'next/link';
 import Shell from '@/components/layout/AppShell';
@@ -293,10 +293,16 @@ export default function InsightsListPage() {
           Not rendered over semantic results: those come from the search API
           with no scoring block at all, so every row would be "not graded".
           The type says so too -- TierTally takes insights, not search hits. */}
+      {/* Labelled, because this sits directly under the SEVERITY chips and
+          shares their words. A project whose only High-severity finding is in
+          the Act now tier shows "0 High" while the High chip is selected and
+          the table has a row -- which reads as the tally contradicting the
+          filter rather than counting another axis. */}
       {!shownSemanticResults && filtered.length > 0 && (
-        <div style={{ marginBottom: 12 }}>
+        <Group gap={8} align="center" style={{ marginBottom: 12 }}>
+          <Text size="xs" c="dimmed" fw={500}>By priority</Text>
           <TierTally insights={filtered} />
-        </div>
+        </Group>
       )}
 
       {/* Semantic search results */}
