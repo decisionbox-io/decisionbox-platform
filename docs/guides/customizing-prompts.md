@@ -131,7 +131,7 @@ curl -X PUT http://localhost:8080/api/v1/projects/{id}/prompts \
   }'
 ```
 
-Severity is `magnitude × weight`, clamped at 1.00, so a weight of 3.0 lifts a *low*-magnitude finding (0.25 → 0.75) above a *medium*-magnitude one in an unweighted area (0.60). Opening a severity label states the weight in words; **Show the calculation** inside it names which category set it, or that an area override did — including an override that deliberately sets `1×`, which the summary leaves unsaid because an unweighted finding has nothing to report.
+Severity is `magnitude × weight`, clamped at 1.00, so a weight of 3.0 lifts a *low*-magnitude finding (0.25 → 0.75) above a *medium*-magnitude one in an unweighted area (0.60). Opening a severity label states the weight in words. **Show the calculation**, on the insight or recommendation page, names which category set it, or that an area override did — including an override that deliberately sets `1×`, which the summary leaves unsaid because an unweighted finding has nothing to report.
 
 Both are about the weight the run that scored the finding was **pinned** with, not the weight the project carries today. A stored score keeps its own, so a finding scored before a change still reports the older number.
 

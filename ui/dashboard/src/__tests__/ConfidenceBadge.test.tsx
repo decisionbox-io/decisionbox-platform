@@ -191,15 +191,23 @@ describe('the "How this was scored" breakdown', () => {
     await flushCalibration();
   });
 
-  it('keeps the reason and the engine version out of a hover entirely', async () => {
+  // A hover offers no calculation AT ALL (#621), not a calculation with the
+  // reason withheld. The control that used to open one cannot live in a hover
+  // card: the card is dismissed by pointer-out and repositions as its content
+  // grows, so expanding the derivation moved the card out from under the
+  // pointer and discarded the state.
+  it('offers no calculation at all on a hover -- no control, no arithmetic, no reason', async () => {
     wrap(<ScoringBreakdown scoring={scored({ confidence_reason: 'REASON-FROM-THE-ENGINE' })} axis="confidence" />);
-    await openCalculation();
+    expect(screen.queryByTestId('scoring-disclosure')).not.toBeInTheDocument();
     expect(screen.queryByText('REASON-FROM-THE-ENGINE')).not.toBeInTheDocument();
     expect(screen.queryByTestId('scoring-engine')).not.toBeInTheDocument();
-    // The arithmetic is there, which is what makes the two absences a choice
+    for (const id of ['scoring-base', 'scoring-final', 'scoring-cutoff']) {
+      expect(screen.queryByTestId(id)).not.toBeInTheDocument();
+    }
+    // The sentences ARE there, which is what makes the absences a choice
     // rather than a card that failed to render.
-    expect(screen.getByTestId('scoring-base')).toHaveTextContent('80%');
-    await flushCalibration();
+    expect(screen.getByTestId('confidence-heading')).toBeInTheDocument();
+    expect(screen.getByTestId('confidence-words')).toBeInTheDocument();
   });
 
   it('answers the axis question on the default card, with no engine quantity on it', async () => {
@@ -218,12 +226,12 @@ describe('the "How this was scored" breakdown', () => {
     for (const id of ['scoring-base', 'scoring-final', 'scoring-cutoff', 'scoring-engine']) {
       expect(screen.queryByTestId(id)).not.toBeInTheDocument();
     }
-    expect(screen.getByTestId('scoring-disclosure')).toHaveTextContent('Show the calculation');
-    await flushCalibration();
+    // And no way in: the arithmetic is the detail page's (#621).
+    expect(screen.queryByTestId('scoring-disclosure')).not.toBeInTheDocument();
   });
 
   it('shows base, every dock with its amount, the final and the cutoff crossed', async () => {
-    wrap(<ScoringBreakdown scoring={scored({})} />);
+    wrap(<ScoringBreakdown scoring={scored({})} axis="all" />);
     await openCalculation();
 
     expect(screen.getByTestId('scoring-base')).toHaveTextContent('80%');
@@ -243,7 +251,7 @@ describe('the "How this was scored" breakdown', () => {
 
   it('adds up: base minus every displayed dock equals the displayed final', async () => {
     const scoring = scored({});
-    wrap(<ScoringBreakdown scoring={scoring} />);
+    wrap(<ScoringBreakdown scoring={scoring} axis="all" />);
     await openCalculation();
 
     const pct = (id: string) => Number(screen.getByTestId(id).textContent!.replace('%', ''));
@@ -262,7 +270,7 @@ describe('the "How this was scored" breakdown', () => {
       wrap(<ScoringBreakdown scoring={scored({
         confidence_band: band as Scoring['confidence_band'],
         confidence_base: 0.25, confidence_score: 0.25, confidence_docks: undefined,
-      })} />);
+      })} axis="all" />);
       await openCalculation();
       // Present without waiting for the calibration: a terminal band's line
       // needs no cutoff from the API.
@@ -289,7 +297,7 @@ describe('the "How this was scored" breakdown', () => {
 
   it('omits only the cutoff line when the calibration cannot be fetched at all', async () => {
     (api.getScoringEngines as jest.Mock).mockRejectedValue(new Error('older API'));
-    wrap(<ScoringBreakdown scoring={scored({})} />);
+    wrap(<ScoringBreakdown scoring={scored({})} axis="all" />);
     await openCalculation();
 
     await waitFor(() => {
@@ -302,7 +310,7 @@ describe('the "How this was scored" breakdown', () => {
   it('shows no deductions for a document that took none', async () => {
     wrap(<ScoringBreakdown scoring={scored({
       confidence_band: 'high', confidence_base: 0.95, confidence_score: 0.95, confidence_docks: undefined,
-    })} />);
+    })} axis="all" />);
     await openCalculation();
     expect(screen.getByTestId('scoring-base')).toHaveTextContent('95%');
     expect(screen.getByTestId('scoring-final')).toHaveTextContent('95%');
@@ -313,9 +321,9 @@ describe('the "How this was scored" breakdown', () => {
   it('fetches the calibration once however many badges are on the page', async () => {
     wrap(
       <>
-        <ScoringBreakdown scoring={scored({})} />
-        <ScoringBreakdown scoring={scored({})} />
-        <ScoringBreakdown scoring={scored({})} />
+        <ScoringBreakdown scoring={scored({})} axis="all" />
+        <ScoringBreakdown scoring={scored({})} axis="all" />
+        <ScoringBreakdown scoring={scored({})} axis="all" />
       </>,
     );
     for (const control of screen.getAllByTestId('scoring-disclosure')) {
@@ -327,13 +335,15 @@ describe('the "How this was scored" breakdown', () => {
     expect(api.getScoringEngines).toHaveBeenCalledTimes(1);
   });
 
-  it('opens from the band itself', async () => {
+  // The badge path, which is the one #621 was opened about: its target has
+  // never been focusable, so anything reachable only from here is reachable
+  // only by pointer. Answering the axis is fine; hosting a control is not.
+  it('opens from the band itself, and offers no control a keyboard could not reach', async () => {
     wrap(<ConfidenceCell scoring={scored({})} confidence={0.65} />);
     await userEvent.hover(screen.getByTestId('confidence-band'));
     expect(await screen.findByTestId('confidence-heading')).toHaveTextContent('Confidence: Medium');
-    await openCalculation();
-    await waitFor(() => {
-      expect(screen.getByTestId('scoring-final')).toHaveTextContent('65%');
-    });
+    expect(screen.getByTestId('confidence-words')).toBeInTheDocument();
+    expect(screen.queryByTestId('scoring-disclosure')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('scoring-final')).not.toBeInTheDocument();
   });
 });

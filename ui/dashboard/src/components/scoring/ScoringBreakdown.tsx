@@ -13,13 +13,20 @@ import { engineFor, useScoringEngines } from './useScoringEngines';
 // on a detail page.
 //
 // TWO READERS, and they want different things (#527 R2.1). The hover is opened
-// by someone scanning a list who wants to know whether to care: an axis
-// heading, a sentence or two in their own words, and a way in if they want the
-// arithmetic. The detail page is opened by someone who has already decided to
-// look, so it carries all three axes and the full derivation under one
-// disclosure. Everything numeric is behind that disclosure in both, and the
-// hover's copy of it carries neither the engine's own reason sentences nor the
-// engine version: an executive reading a hover is not debugging a score.
+// by someone scanning a list who wants to know whether to care, so it is the
+// sentences and nothing else: an axis heading and a line or two in their own
+// words. The detail page is opened by someone who has already decided to look,
+// so it carries all three axes and the full derivation under one disclosure.
+//
+// The arithmetic is offered ONLY on the detail page (#621). It was briefly on
+// the hover too, behind a control, and a hover card cannot host one: it is
+// dismissed by pointer-out and repositions when its content grows, so
+// expanding the derivation moved the card out from under the pointer and threw
+// the state away. Three fixes each traded one failure for another, because the
+// container was the problem. The detail page's disclosure is an ordinary
+// focusable button and carries strictly more than a hover ever did -- all
+// three axes, each axis's engine-written reason, the engine version -- so
+// nothing was lost by taking the control off the hover.
 //
 // The copy lives in the three *Meta modules as pure functions over what the
 // document stores, so each sentence is unit-testable without a render and
@@ -166,10 +173,9 @@ function ConfidenceSummary({ scoring }: { scoring: Scoring }) {
 
 // --- The derivation, per axis, inside the disclosure ----------------------
 
-function SeverityDerivation({ scoring, engine, reason }: {
+function SeverityDerivation({ scoring, engine }: {
   scoring: Scoring;
   engine?: ScoringEngine;
-  reason: boolean;
 }) {
   const meta = severityMeta(scoring.severity_band);
   // `?? 0` on a document that HAS a severity band, which is the only shape
@@ -218,7 +224,7 @@ function SeverityDerivation({ scoring, engine, reason }: {
 
   return (
     <>
-      {reason && scoring.severity_reason && (
+      {scoring.severity_reason && (
         <Sentence testId="severity-reason">{scoring.severity_reason}</Sentence>
       )}
       <Row
@@ -280,10 +286,9 @@ function SeverityDerivation({ scoring, engine, reason }: {
   );
 }
 
-function ConfidenceDerivation({ scoring, engine, reason }: {
+function ConfidenceDerivation({ scoring, engine }: {
   scoring: Scoring;
   engine?: ScoringEngine;
-  reason: boolean;
 }) {
   const meta = confidenceMeta(scoring.confidence_band);
   const base = scoring.confidence_base ?? 0;
@@ -299,7 +304,7 @@ function ConfidenceDerivation({ scoring, engine, reason }: {
 
   return (
     <>
-      {reason && scoring.confidence_reason && (
+      {scoring.confidence_reason && (
         <Sentence testId="confidence-reason">{scoring.confidence_reason}</Sentence>
       )}
       <Row label="Validation verdict" value={formatScore(base)} testId="scoring-base" />
@@ -342,12 +347,10 @@ function PriorityDerivation({ scoring }: { scoring: Scoring }) {
 // state -- invisible to a reader, present to a screen reader, and not actually
 // absent. Nobody asked for the animation.
 //
-// The control is an ordinary focusable button, so it is reachable by keyboard
-// wherever this component is rendered inline -- which is both detail pages.
-// From a list BADGE it is not, because the badge opens a pointer-only
-// HoverCard whose target has never been focusable; that predates this card and
-// is decisionbox-io/decisionbox-platform#621. The detail pages carry strictly
-// more than a hover does, so nothing here is reachable only by pointer.
+// The control is an ordinary focusable button, and it is now only ever
+// rendered inline on a detail page (#621), so every reader can reach it. It is
+// deliberately NOT rendered in a list badge's hover card: that target has
+// never been focusable, and a hover card dismisses a control that expands.
 function Disclosure({ children }: { children: React.ReactNode }) {
   const [open, { toggle }] = useDisclosure(false);
   return (
@@ -360,18 +363,12 @@ function Disclosure({ children }: { children: React.ReactNode }) {
           </Text>
         </Group>
       </UnstyledButton>
-      {/* BOUNDED rather than unbounded, and that is what lets the card keep
-          its collision handling. An expanded derivation can be taller than
-          the space below a badge near the bottom of the viewport; a card that
-          grows without limit either overflows the screen or has to be stopped
-          from flipping, and stopping the flip puts the control itself
-          off-screen. Capped and scrollable, the card changes height by a
-          bounded amount, so a flip on initial placement is enough.
-          The container is still the wrong one for a control -- see
-          decisionbox-io/decisionbox-platform#621. */}
-      {open && (
-        <Stack gap={6} mt={6} style={{ maxHeight: '45vh', overflowY: 'auto' }}>{children}</Stack>
-      )}
+      {/* No height cap: this renders inside a page's Card, which can simply
+          grow. The 45vh cap it used to carry existed only to bound how much a
+          HOVER card moved when the derivation expanded, and the derivation is
+          no longer offered there (#621) -- a page that scrolls a panel inside
+          a panel for no reason is worse than one that gets taller. */}
+      {open && <Stack gap={6} mt={6}>{children}</Stack>}
     </>
   );
 }
@@ -421,35 +418,37 @@ export function ScoringBreakdown({
       )}
       {showConfidence && <ConfidenceSummary scoring={scoring} />}
 
-      <Disclosure>
-        {showSeverity && (
-          <>
-            {all && <Text size="xs" fw={600}>Severity</Text>}
-            <SeverityDerivation scoring={scoring} engine={engine} reason={all} />
-          </>
-        )}
-        {showSeverity && showConfidence && <Divider />}
-        {showConfidence && (
-          <>
-            {all && <Text size="xs" fw={600}>Confidence</Text>}
-            <ConfidenceDerivation scoring={scoring} engine={engine} reason={all} />
-          </>
-        )}
-        {showPriority && (showSeverity || showConfidence) && <Divider />}
-        {showPriority && (
-          <>
-            {all && <Text size="xs" fw={600}>Priority</Text>}
-            <PriorityDerivation scoring={scoring} />
-          </>
-        )}
-        {/* Build metadata, and only where someone might need it: the detail
-            page. A hover is read by someone deciding what to act on. */}
-        {all && (
+      {/* The arithmetic, on the detail page only (#621). A hover is read by
+          someone deciding what to act on, and everything below is either a
+          number or a note about one. Each guard below is unconditional on
+          `all` because this whole subtree already is. */}
+      {all && (
+        <Disclosure>
+          {showSeverity && (
+            <>
+              <Text size="xs" fw={600}>Severity</Text>
+              <SeverityDerivation scoring={scoring} engine={engine} />
+            </>
+          )}
+          {showSeverity && showConfidence && <Divider />}
+          {showConfidence && (
+            <>
+              <Text size="xs" fw={600}>Confidence</Text>
+              <ConfidenceDerivation scoring={scoring} engine={engine} />
+            </>
+          )}
+          {showPriority && (showSeverity || showConfidence) && <Divider />}
+          {showPriority && (
+            <>
+              <Text size="xs" fw={600}>Priority</Text>
+              <PriorityDerivation scoring={scoring} />
+            </>
+          )}
           <Text size="xs" c="dimmed" data-testid="scoring-engine">
             Scoring engine v{scoring.engine_version}
           </Text>
-        )}
-      </Disclosure>
+        </Disclosure>
+      )}
     </Stack>
   );
 }

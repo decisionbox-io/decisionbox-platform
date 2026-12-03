@@ -242,7 +242,7 @@ async function openCalculation() {
 
 describe('ScoringBreakdown, severity axis', () => {
   it('shows magnitude, the final and the cutoff crossed', async () => {
-    wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
     await openCalculation();
 
     expect(screen.getByTestId('severity-magnitude')).toHaveTextContent('1.00');
@@ -275,7 +275,7 @@ describe('ScoringBreakdown, severity axis', () => {
   });
 
   it('shows the checked figure behind the number, with its verdict', async () => {
-    wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
     await openCalculation();
 
     // The figure that banded it, and the amount, as two separate lines —
@@ -289,7 +289,7 @@ describe('ScoringBreakdown, severity axis', () => {
     // The case a reader would otherwise read as a bug: a finding with a real
     // ₺2.4M banded off a share. An absolute money cutoff is a property of a
     // business, so the engine ships none, and the breakdown has to say so.
-    wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
     await openCalculation();
 
     await waitFor(() => {
@@ -299,7 +299,7 @@ describe('ScoringBreakdown, severity axis', () => {
   });
 
   it('names the area baseline when nothing could be measured', async () => {
-    wrap(<ScoringBreakdown scoring={notQuantified()} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={notQuantified()} axis="all" />);
 
     // On the default card: no checked figure QUALIFIED, which is not the same
     // as nothing having been checked -- a verified count produces this very
@@ -316,7 +316,7 @@ describe('ScoringBreakdown, severity axis', () => {
     // A document scored by a newer agent than this API. Everything a reader
     // needs is on the document; only the cutoff line is not, so that line
     // goes and nothing else does.
-    wrap(<ScoringBreakdown scoring={shareBanded({ engine_version: 99 })} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={shareBanded({ engine_version: 99 })} axis="all" />);
     await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
@@ -326,7 +326,7 @@ describe('ScoringBreakdown, severity axis', () => {
 
   it('survives a calibration it cannot fetch', async () => {
     (api.getScoringEngines as jest.Mock).mockRejectedValue(new Error('offline'));
-    wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
     await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
@@ -340,7 +340,7 @@ describe('ScoringBreakdown, severity axis', () => {
   it('states a category weight as a business fact, and as arithmetic inside', async () => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({ area_weight: 2, weight_source: { kind: 'category', category: 'support-ticket-driven' } })}
-      axis="severity"
+      axis="all"
     />);
 
     // The fixture's magnitude is 1.00 and its score is clamped to 1.00, so the
@@ -363,7 +363,7 @@ describe('ScoringBreakdown, severity axis', () => {
   it('renders the clamp as the pre-clamp product and the cap', async () => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({ area_weight: 2, severity_score: 1, weight_source: { kind: 'category', category: 'compliance' } })}
-      axis="severity"
+      axis="all"
     />);
     await openCalculation();
 
@@ -380,7 +380,7 @@ describe('ScoringBreakdown, severity axis', () => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({ magnitude_score: 0.25, area_weight: 2, severity_score: 0.5,
         severity_band: 'medium', weight_source: { kind: 'category', category: 'compliance' } })}
-      axis="severity"
+      axis="all"
     />);
     await openCalculation();
 
@@ -408,7 +408,7 @@ describe('ScoringBreakdown, severity axis', () => {
 
 describe('ScoringBreakdown, priority axis', () => {
   it('answers the axis question, and keeps the matrix cell inside the calculation', async () => {
-    wrap(<ScoringBreakdown scoring={shareBanded()} axis="priority" />);
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
 
     expect(screen.getByTestId('priority-heading')).toHaveTextContent('Priority: Act now');
     expect(screen.getByTestId('priority-words'))
@@ -467,9 +467,14 @@ describe('ScoringBreakdown, priority axis', () => {
     expect(screen.getByTestId('scoring-engine')).toHaveTextContent('v1');
   });
 
-  // The one condition the two shapes differ on, asserted in BOTH directions:
-  // a test that only checked the detail page would pass with it inverted.
-  it('the detail card carries the engine reasons and the version; a hover carries neither', async () => {
+  // The condition the two shapes differ on, asserted in BOTH directions: a
+  // test that only checked the detail page would pass with it inverted.
+  //
+  // The arithmetic is the detail page's alone (#621). A hover card cannot host
+  // the control that opens it -- it is dismissed by pointer-out and
+  // repositions as the content grows -- so the hover is the sentences and
+  // nothing else.
+  it('the detail card carries the calculation, the engine reasons and the version; a hover carries none of them', async () => {
     const scoring = shareBanded({
       severity_reason: 'SEVERITY-REASON-FROM-THE-ENGINE',
       confidence_reason: 'CONFIDENCE-REASON-FROM-THE-ENGINE',
@@ -480,15 +485,19 @@ describe('ScoringBreakdown, priority axis', () => {
     expect(screen.getByTestId('severity-reason')).toHaveTextContent('SEVERITY-REASON-FROM-THE-ENGINE');
     expect(screen.getByTestId('confidence-reason')).toHaveTextContent('CONFIDENCE-REASON-FROM-THE-ENGINE');
     expect(screen.getByTestId('scoring-engine')).toBeInTheDocument();
+    expect(screen.getByTestId('severity-magnitude')).toBeInTheDocument();
     unmount();
 
     wrap(<ScoringBreakdown scoring={scoring} axis="severity" />);
-    await openCalculation();
+    // No control to open, and nothing it would have opened.
+    expect(screen.queryByTestId('scoring-disclosure')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('severity-magnitude')).not.toBeInTheDocument();
     expect(screen.queryByTestId('severity-reason')).not.toBeInTheDocument();
     expect(screen.queryByTestId('scoring-engine')).not.toBeInTheDocument();
-    // The arithmetic IS there, so the two absences are a choice rather than a
-    // card that failed to open.
-    expect(screen.getByTestId('severity-magnitude')).toBeInTheDocument();
+    // The SENTENCE is there, so the absences are a choice rather than a card
+    // that rendered nothing.
+    expect(screen.getByTestId('severity-heading')).toBeInTheDocument();
+    expect(screen.getByTestId('severity-words')).toBeInTheDocument();
   });
 
   it('skips the severity and priority sections on a confidence-only document', async () => {
@@ -511,7 +520,11 @@ describe('ScoringBreakdown, priority axis', () => {
 // --- The hover, which is how a list row reaches a breakdown ----------------
 
 describe('the badges open their own axis', () => {
-  it('opens the severity derivation from the severity badge', async () => {
+  // The badge path is the one #621 was opened about: the hover target has
+  // never been focusable, so a control reachable only from here is reachable
+  // only by pointer. The hover answers the axis; the numbers are the detail
+  // page's.
+  it('answers the severity axis from the badge, and offers no calculation there', async () => {
     const user = userEvent.setup();
     wrap(<SeverityCell scoring={shareBanded()} severity="high" />);
 
@@ -522,8 +535,9 @@ describe('the badges open their own axis', () => {
       expect(screen.getByTestId('severity-heading')).toHaveTextContent('Severity: High');
     });
     expect(screen.queryByText('How this was scored')).not.toBeInTheDocument();
-    await openCalculation();
-    expect(screen.getByTestId('severity-magnitude')).toBeInTheDocument();
+    expect(screen.getByTestId('severity-words')).toBeInTheDocument();
+    expect(screen.queryByTestId('scoring-disclosure')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('severity-magnitude')).not.toBeInTheDocument();
   });
 
   // The badge's hover is pointer-only and always has been (#621). What has to
@@ -558,7 +572,7 @@ describe('the badges open their own axis', () => {
     expect(screen.getByTestId('scoring-engine')).toBeInTheDocument();
   });
 
-  it('opens the priority answer from the priority badge', async () => {
+  it('answers the priority axis from the badge, and offers no calculation there', async () => {
     const user = userEvent.setup();
     wrap(<PriorityCell scoring={shareBanded()} />);
 
@@ -566,8 +580,9 @@ describe('the badges open their own axis', () => {
     await waitFor(() => {
       expect(screen.getByTestId('priority-heading')).toHaveTextContent('Priority: Act now');
     });
-    await openCalculation();
-    expect(screen.getByTestId('priority-cell')).toBeInTheDocument();
+    expect(screen.getByTestId('priority-words')).toBeInTheDocument();
+    expect(screen.queryByTestId('scoring-disclosure')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('priority-cell')).not.toBeInTheDocument();
   });
 });
 
@@ -698,7 +713,7 @@ describe('a baseline band with a real amount beside it', () => {
   });
 
   it('shows the amount in the breakdown and names no banding figure', async () => {
-    wrap(<ScoringBreakdown scoring={baselineWithAmount()} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={baselineWithAmount()} axis="all" />);
     await openCalculation();
 
     expect(screen.getByText(/area baseline — not quantified/i)).toBeInTheDocument();
@@ -761,7 +776,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
   ])('the confidence card distinguishes the %s band', (band, sentence) => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({ confidence_band: band as ConfidenceBand })}
-      axis="confidence"
+      axis="all"
     />);
     expect(screen.getByTestId('confidence-words')).toHaveTextContent(sentence);
   });
@@ -785,7 +800,7 @@ describe('the amount explanation matches the band it explains', () => {
   // was told its band came from the share — contradicting the "not quantified"
   // line directly above it.
   it('names the share only when the share banded it', async () => {
-    wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
     await openCalculation();
     await waitFor(() => {
       expect(screen.getByTestId('severity-no-amount-bands'))
@@ -800,7 +815,7 @@ describe('the amount explanation matches the band it explains', () => {
         quantified: false,
         amount: { figure_id: 'f3', display: '₺2.40M', value: 2400000, unit: 'currency', currency: '₺', verdict: 'holds' },
       },
-    })} axis="severity" />);
+    })} axis="all" />);
     await openCalculation();
 
     await waitFor(() => {
@@ -842,7 +857,7 @@ describe('a confidence-only calibration response', () => {
   });
 
   it('renders the severity derivation without its cutoff line', async () => {
-    wrap(<ScoringBreakdown scoring={shareBanded()} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={shareBanded()} axis="all" />);
     await openCalculation();
 
     await waitFor(() => expect(api.getScoringEngines).toHaveBeenCalled());
@@ -881,7 +896,7 @@ describe('a severity band the dashboard does not recognise', () => {
   // is omitted rather than guessed at. Naming a boundary the score was never
   // measured against is the failure here, not a missing line.
   it('renders the derivation without inventing a cutoff', async () => {
-    wrap(<ScoringBreakdown scoring={shareBanded({ severity_band: 'severe-ish' })} axis="severity" />);
+    wrap(<ScoringBreakdown scoring={shareBanded({ severity_band: 'severe-ish' })} axis="all" />);
     // The default card has no sentence for a band it does not know either: it
     // falls back to the band's own "scored by a newer version" gloss rather
     // than describing a meaning it cannot be sure of.
@@ -907,7 +922,7 @@ describe('a severity band the dashboard does not recognise', () => {
         priority_tier: 'low',
         priority_score: 0.0875,
       })}
-      axis="severity"
+      axis="all"
     />);
     await openCalculation();
 
