@@ -77,6 +77,10 @@ const FALLBACK: PriorityMeta = {
 // warehouse contradicted, and the tier's own wording had to cover both.
 // priorityWords below does that job properly -- keyed on both bands, for all
 // six cells rather than one tier -- so the specialisation went with it.
+// Every tier this module knows, derived from META. TIER_ORDER below is the
+// display order and is deliberately hand-written; this is the coverage list.
+export const PRIORITY_TIERS = Object.keys(META) as PriorityTier[];
+
 export function priorityMeta(tier: string | undefined): PriorityMeta {
   if (!tier) return FALLBACK;
   return META[tier] ?? FALLBACK;

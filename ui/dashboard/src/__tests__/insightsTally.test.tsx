@@ -60,6 +60,13 @@ jest.mock('@/lib/api', () => {
     { id: 'i2', name: 'Mobile checkout converts below desktop', severity: 'low' },
     { severity_band: 'low', priority_tier: 'low', priority_score: 0.4 },
   );
+  // Enough low-severity filler to make the list two pages (pageSize is 20), so
+  // a reader can be ON page two when a filter narrows it to one. Without that
+  // the pagination reset is untestable: the test passes either way.
+  const filler = Array.from({ length: 21 }, (_, i) => insight(
+    { id: `f${i}`, name: `Filler finding ${i}`, severity: 'low' },
+    { severity_band: 'low', priority_tier: 'low', priority_score: 0.1 },
+  ));
 
   return {
     ApiError: class extends Error { status = 0; },
@@ -71,7 +78,7 @@ jest.mock('@/lib/api', () => {
       listDiscoveries: jest.fn().mockResolvedValue([{
         id: 'd1', run_id: 'r1', project_id: 'p1', status: 'completed',
         created_at: '2026-11-26T00:00:00Z', discovery_date: '2026-11-26T00:00:00Z',
-        insights: [actNow, lowOne], recommendations: [],
+        insights: [actNow, lowOne, ...filler], recommendations: [],
       }]),
       getDiscoveryById: jest.fn().mockResolvedValue(null),
       listFeedback: jest.fn().mockResolvedValue([]),
@@ -89,9 +96,10 @@ describe('the project insights list tallies the rows it is showing', () => {
     wrap();
     await waitFor(() => expect(screen.getByText(/Swiftpay failures rose/)).toBeInTheDocument());
 
+    // One Act-now finding, and 22 in the low tier (one named, 21 filler).
     const tally = screen.getByTestId('tier-tally');
     expect(within(tally).getByTestId('tier-tally-critical')).toHaveTextContent('1');
-    expect(within(tally).getByTestId('tier-tally-low')).toHaveTextContent('1');
+    expect(within(tally).getByTestId('tier-tally-low')).toHaveTextContent('22');
 
     // Filter to High severity. Only the critical-tier finding survives, so a
     // tally describing the list has to drop the other to zero -- and the row
@@ -135,5 +143,29 @@ describe('the tally is withheld from semantic-search results', () => {
     // The hits are shown, and the tally is gone with the list it described.
     await waitFor(() => expect(api.searchInsights).toHaveBeenCalled());
     await waitFor(() => expect(screen.queryByTestId('tier-tally')).not.toBeInTheDocument());
+  });
+});
+
+// The severity chips reset to page 1, as the validation filter and the
+// restated toggle already did.
+//
+// This has to START on page two: narrowing from page one passes whether or not
+// the reset is there, which is how the gap survived. From page two, without
+// the reset `paged` is empty -- an empty table under a tally stating how many
+// findings are in it.
+describe('a severity filter returns the reader to page one', () => {
+  it('shows the matching row rather than an empty page', async () => {
+    wrap();
+    await waitFor(() => expect(screen.getByTestId('tier-tally')).toBeInTheDocument());
+
+    // Page two of the unfiltered list, via the numbered control.
+    await userEvent.click(screen.getByRole('button', { name: '2' }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Swiftpay failures rose/)).not.toBeInTheDocument();
+    });
+
+    // One High finding exists, so filtering leaves a single page.
+    await userEvent.click(screen.getByRole('button', { name: 'High' }));
+    expect(await screen.findByText(/Swiftpay failures rose/)).toBeInTheDocument();
   });
 });

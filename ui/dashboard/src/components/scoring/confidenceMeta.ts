@@ -105,6 +105,13 @@ const FALLBACK: ConfidenceMeta = {
   tone: 'grey',
 };
 
+// Every band this module knows, derived from META rather than written out
+// again. A guard that iterates a hand-kept copy of this list silently stops
+// covering a band the moment one is added -- and tests here are not
+// typechecked (tsconfig excludes __tests__ and jest strips types), so no
+// compile-time exhaustiveness check can catch that either.
+export const CONFIDENCE_BANDS = Object.keys(META) as ConfidenceBand[];
+
 export function confidenceMeta(band: string | undefined): ConfidenceMeta {
   if (!band) return FALLBACK;
   return META[band] ?? FALLBACK;

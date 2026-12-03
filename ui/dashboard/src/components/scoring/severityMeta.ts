@@ -68,6 +68,10 @@ const FALLBACK: SeverityMeta = {
   tone: 'grey',
 };
 
+// Every band this module knows, derived from META. See the note in
+// confidenceMeta: a hand-kept list in a guard stops covering new bands.
+export const SEVERITY_BANDS = Object.keys(META) as SeverityBand[];
+
 export function severityMeta(band: string | undefined): SeverityMeta {
   if (!band) return FALLBACK;
   return META[band] ?? FALLBACK;

@@ -1,18 +1,18 @@
 /**
  * @jest-environment node
  */
-import { confidenceMeta } from '@/components/scoring/confidenceMeta';
-import { severityMeta } from '@/components/scoring/severityMeta';
-import { priorityMeta, TIER_ORDER } from '@/components/scoring/priorityMeta';
+import { confidenceMeta, confidenceWords, CONFIDENCE_BANDS } from '@/components/scoring/confidenceMeta';
+import { severityMeta, SEVERITY_BANDS } from '@/components/scoring/severityMeta';
+import { priorityMeta, PRIORITY_TIERS } from '@/components/scoring/priorityMeta';
 
 // A GLOSS is read from a band or tier ALONE. It is the tooltip on a badge and
 // the fallback sentence on a scoring card, and neither has the document's
 // driver or verdict in hand -- so a gloss cannot say that anything was
 // checked, re-checked, confirmed or measured, and cannot assert a size.
 //
-// This is a guard on the class, not on four sentences. The same defect has now
-// been written three times in three modules, each time beside a carefully
-// audited sentence function that does NOT make the claim:
+// This is a guard on the class, not on four sentences. The same defect was
+// written three times, in three modules, each beside a carefully audited
+// sentence function that does NOT make the claim:
 //
 //   - priorityMeta: "Severe, and the warehouse rows back it up" sat ten lines
 //     above priorityWords, whose own comment says it "names what the matrix
@@ -27,12 +27,25 @@ import { priorityMeta, TIER_ORDER } from '@/components/scoring/priorityMeta';
 //     baseline-banded finding has no checked figure behind it.
 //
 // Each was fixed on its own and the other two were left, because nothing held
-// them to one rule. This does. A new band or tier cannot be added with copy of
-// that shape without failing here.
+// them to one rule. This does.
 //
 // Sentence FUNCTIONS are deliberately not covered: severityWords has the
 // driver and may say "re-checked against your warehouse rows" for a share or
 // amount driver, because there it is true.
+
+// Coverage is derived from the META objects the code itself reads, via the
+// band lists each module exports -- NOT from a list kept here.
+//
+// It cannot be a compile-time exhaustiveness check: this repo does not
+// typecheck its tests. `tsconfig.json` excludes `**/__tests__/**` and
+// `**/*.test.ts*`, and jest transpiles with SWC, which strips types without
+// checking them. A `Record<ConfidenceBand, true>` here looks like it forces
+// every band to be listed and enforces nothing -- verified by adding a fourth
+// severity band to the union, which produced no error at all.
+//
+// The two bands that MAY speak about checking: saying nothing checked the
+// finding is their entire meaning. Neither may claim anything was.
+const MAY_MENTION_CHECKING = new Set(['confidence:not_confirmed', 'confidence:unverifiable']);
 
 // Claims about what validation or measurement established.
 const CHECK_CLAIMS = /\b(checked|re-checked|rechecked|confirmed|verified|validated|warehouse|rows back|backs it up|proven|held up)\b/i;
@@ -42,52 +55,54 @@ const CHECK_CLAIMS = /\b(checked|re-checked|rechecked|confirmed|verified|validat
 // reaches High without its impact having been measured at all.
 const SIZE_CLAIMS = /\b(severe|material|small|large|huge|minor|significant)\b/i;
 
-function glosses(): { where: string; gloss: string }[] {
-  const out: { where: string; gloss: string }[] = [];
-  for (const band of ['high', 'medium', 'low', 'not_confirmed', 'unverifiable']) {
-    out.push({ where: `confidence:${band}`, gloss: confidenceMeta(band).gloss });
-  }
-  for (const band of ['high', 'medium', 'low']) {
-    out.push({ where: `severity:${band}`, gloss: severityMeta(band).gloss });
-  }
-  for (const tier of TIER_ORDER) {
-    out.push({ where: `priority:${tier}`, gloss: priorityMeta(tier).gloss });
-  }
-  return out;
-}
+const CASES: { where: string; gloss: string }[] = [
+  ...CONFIDENCE_BANDS.map((b) => ({ where: `confidence:${b}`, gloss: confidenceMeta(b).gloss })),
+  ...SEVERITY_BANDS.map((b) => ({ where: `severity:${b}`, gloss: severityMeta(b).gloss })),
+  ...PRIORITY_TIERS.map((t) => ({ where: `priority:${t}`, gloss: priorityMeta(t).gloss })),
+];
+
+// The lists are the modules' own, so this is a tripwire rather than a spec: it
+// fails if a module stops exporting its bands, which would silently empty the
+// cases above and make every check below pass over nothing.
+describe('the guard covers every band and tier the code knows', () => {
+  it('has a case for each, and the lists are not empty', () => {
+    expect(CONFIDENCE_BANDS.length).toBeGreaterThan(0);
+    expect(SEVERITY_BANDS.length).toBeGreaterThan(0);
+    expect(PRIORITY_TIERS.length).toBeGreaterThan(0);
+    expect(CASES).toHaveLength(
+      CONFIDENCE_BANDS.length + SEVERITY_BANDS.length + PRIORITY_TIERS.length,
+    );
+  });
+});
 
 describe('a scoring gloss claims only what its band or tier can evidence', () => {
-  it('covers every band and tier, so a new one cannot slip past', () => {
-    // 5 confidence + 3 severity + 4 priority.
-    expect(glosses()).toHaveLength(12);
-    for (const { where, gloss } of glosses()) {
-      expect(`${where}: ${gloss}`).toMatch(/\S/);
-    }
+  it.each(CASES)('$where has a gloss at all', ({ gloss }) => {
+    // Asserted on the gloss itself. A first version matched against
+    // `${where}: ${gloss}`, which is non-empty whatever the gloss is.
+    expect(gloss).toMatch(/\S/);
   });
 
-  it.each(glosses())('$where claims nothing about what validation established', ({ where, gloss }) => {
-    // `not_confirmed` and `unverifiable` are the two bands that MAY speak
-    // about checking, because saying nothing checked the finding is their
-    // entire meaning -- and neither claims anything was.
-    if (where === 'confidence:not_confirmed' || where === 'confidence:unverifiable') {
+  it.each(CASES)('$where claims nothing about what validation established', ({ where, gloss }) => {
+    if (MAY_MENTION_CHECKING.has(where)) {
       expect(gloss).toMatch(/nothing/i);
       return;
     }
     expect(gloss).not.toMatch(CHECK_CLAIMS);
   });
 
-  it.each(glosses())('$where asserts no size nothing measured', ({ where, gloss }) => {
+  it.each(CASES)('$where asserts no size nothing measured', ({ gloss }) => {
     expect(gloss).not.toMatch(SIZE_CLAIMS);
   });
 });
 
 // The confidence gloss and the confidence card sentence are ONE string, so
-// they cannot drift apart again. They were two, and only the card's was
+// they cannot drift apart again. They were two, and only the card's was ever
 // audited.
 describe('a confidence band has one sentence, not two', () => {
-  it.each(['high', 'medium', 'low', 'unverifiable'])('%s reads the same on the badge as on the card', (band) => {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { confidenceWords } = require('@/components/scoring/confidenceMeta');
-    expect(confidenceMeta(band).gloss).toBe(confidenceWords(band));
-  });
+  it.each(['high', 'medium', 'low', 'unverifiable'] as const)(
+    '%s reads the same on the badge as on the card',
+    (band) => {
+      expect(confidenceMeta(band).gloss).toBe(confidenceWords(band));
+    },
+  );
 });

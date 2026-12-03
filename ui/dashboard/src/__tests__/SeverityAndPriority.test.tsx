@@ -960,4 +960,37 @@ describe('a severity band the dashboard does not recognise', () => {
     // PRESENCE has to wait for the element, not for the call.
     expect(await screen.findByTestId('severity-cutoff')).toHaveTextContent('below 33%');
   });
+});// The figure and the "not quantified" marker are independent facts, and a
+// dense list suppresses only the first. Every existing test either used a
+// share driver or left showDriver on, so all of them passed when
+// `showDriver={false}` hid the marker too -- which is how a baseline-banded
+// finding came to look identical to one derived from re-checked figures.
+describe('a dense list drops the figure and keeps the baseline marker', () => {
+  it('shows "not quantified" and hides the amount', () => {
+    const scoring = shareBanded({
+      severity_driver: {
+        kind: 'baseline', quantified: false,
+        amount: { display: '$2.40M', value: 2400000 },
+      },
+    });
+    wrap(<SeverityCell scoring={scoring} severity="high" showDriver={false} />);
+
+    const driver = screen.getByTestId('severity-driver');
+    expect(driver).toHaveTextContent('not quantified');
+    // The amount is the part the dense list is removing; the marker is not.
+    expect(driver).not.toHaveTextContent('$2.40M');
+  });
+
+  it('shows both where there is room', () => {
+    const scoring = shareBanded({
+      severity_driver: {
+        kind: 'baseline', quantified: false,
+        amount: { display: '$2.40M', value: 2400000 },
+      },
+    });
+    wrap(<SeverityCell scoring={scoring} severity="high" />);
+    expect(screen.getByTestId('severity-driver')).toHaveTextContent('$2.40M · not quantified');
+  });
 });
+
+
