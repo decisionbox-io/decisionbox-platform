@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The project insights list carries the priority tally, and neither list shows the severity driver.** The tally — how many findings are in each priority tier, plus how many nothing could check — was on a discovery run's page only. It now sits above the project list too, counted over the **filtered** rows rather than the project: that list is mostly filters, and a count that ignored them would sit directly above rows it contradicted. A run's copy still counts its run unfiltered, because a run is a fixed set. It is not rendered over semantic-search results, which come back with no scoring block at all.
+
+  Separately, the run's insight table no longer prints the severity **driver** figure beside the band. The project list never did, so the same findings carried a number on one screen and not the other — and the figure is an input to severity rather than severity itself. It stays on the insight detail page, which has the room and is where the derivation lives.
+
 - **A score explains itself in a sentence, with the arithmetic one click away.** Opening a priority, severity or confidence label used to show an engine trace: `Magnitude 1.00`, `× 2 weight (compliance)`, `Validation verdict 70%`, `at or above 0.66 → High`, `Scoring engine v1`. Every one of those is true and none of them answers the question the reader had, which is whether to act on this finding.
 
   Each card now opens with the axis and its value — `Severity: High`, so a reader comparing two `High`s does not have to remember which column they came from — and then says what happened in their words: *"Driven by 34.00%, re-checked against your warehouse rows"*, *"Scored with compliance findings counted 2×, which raised its severity"*, *"The evidence behind this is mixed"*. The priority sentence is keyed on the two bands the matrix reads rather than on the tier, because one tier covers several cells.

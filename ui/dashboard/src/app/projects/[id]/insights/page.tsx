@@ -19,6 +19,7 @@ import {
 import { statusMeta } from '@/components/validation/statusMeta';
 import { ConfidenceCell } from '@/components/scoring/ConfidenceCell';
 import { SeverityCell } from '@/components/scoring/SeverityCell';
+import { TierTally } from '@/components/scoring/TierTally';
 import { PriorityCell } from '@/components/scoring/PriorityCell';
 import { priorityTierOrder } from '@/components/scoring/priorityMeta';
 import { severityBandOrder } from '@/components/scoring/severityMeta';
@@ -277,6 +278,22 @@ export default function InsightsListPage() {
         <SortDropdown value={sortBy} onChange={setSortBy}
           options={['Priority', 'Severity', 'Confidence', 'Validation', 'Date']} />
       </div>
+
+      {/* What this list holds, by what to do about it.
+          Counted over the FILTERED rows and after the restatement split --
+          `filtered` is the array the table below renders -- so it describes
+          the list actually on screen and moves with the chips. The run page's
+          copy of this counts that run unfiltered, because a run is a fixed
+          set; this list is mostly filters, and a tally that ignored them
+          would contradict the rows under it.
+          Not rendered over semantic results: those come from the search API
+          with no scoring block at all, so every row would be "not graded".
+          The type says so too -- TierTally takes insights, not search hits. */}
+      {!shownSemanticResults && filtered.length > 0 && (
+        <div style={{ marginBottom: 12 }}>
+          <TierTally insights={filtered} />
+        </div>
+      )}
 
       {/* Semantic search results */}
       {shownSemanticResults && shownSemanticResults.length > 0 && (
