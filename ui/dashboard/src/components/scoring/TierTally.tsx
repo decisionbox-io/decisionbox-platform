@@ -58,9 +58,25 @@ export function countTiers(insights: Pick<Insight, 'evidence_scoring'>[]): TierC
 export function TierTally({ insights }: { insights: Pick<Insight, 'evidence_scoring'>[] }) {
   const counts = countTiers(insights);
 
-  // Nothing graded at all — a run from before the scorer, or one that
-  // produced no insights. A row of zeroes would say less than nothing.
-  if (counts.tiers.every((t) => t.count === 0)) return null;
+  // Nothing graded at all — findings from before the scorer, or none at all.
+  // A row of zeroes would say less than nothing, so the tiers are dropped.
+  //
+  // But the UNGRADED count is then the whole story, and returning null here
+  // hid it precisely when it applied to every visible row: on the project
+  // list, which spans a project's whole history, filtering to `Critical
+  // (legacy)` can leave a full table of documents that predate the scorer and
+  // nothing above it. So the tiers go and the count stays.
+  const noneGraded = counts.tiers.every((t) => t.count === 0);
+  if (noneGraded && counts.ungraded === 0) return null;
+  if (noneGraded) {
+    return (
+      <Group gap={6} wrap="wrap" data-testid="tier-tally">
+        <Text size="xs" c="dimmed" data-testid="tier-tally-ungraded">
+          {counts.ungraded} not graded
+        </Text>
+      </Group>
+    );
+  }
 
   return (
     <Group gap={6} wrap="wrap" data-testid="tier-tally">

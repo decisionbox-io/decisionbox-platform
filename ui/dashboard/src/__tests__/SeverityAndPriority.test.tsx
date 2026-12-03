@@ -642,10 +642,20 @@ describe('TierTally', () => {
     expect(screen.getByTestId('tier-tally-low')).toHaveTextContent('0 Low');
   });
 
-  it('renders nothing when no insight is graded', () => {
-    // A run from before the scorer, or one that produced no insights. A row of
-    // zeroes would say less than nothing.
+  it('drops the tier badges when nothing is graded, and keeps the count', () => {
+    // A row of zeroes would say less than nothing, so the tiers go. The
+    // ungraded count is then the WHOLE story and has to stay: on the project
+    // list, which spans a project's history, a filter can leave a full table
+    // of documents that predate the scorer.
     wrap(<TierTally insights={[insight(), insight()]} />);
+    expect(screen.getByTestId('tier-tally-ungraded')).toHaveTextContent('2 not graded');
+    for (const tier of ['critical', 'investigate', 'high', 'low']) {
+      expect(screen.queryByTestId(`tier-tally-${tier}`)).not.toBeInTheDocument();
+    }
+  });
+
+  it('renders nothing at all when there is nothing to count', () => {
+    wrap(<TierTally insights={[]} />);
     expect(screen.queryByTestId('tier-tally')).not.toBeInTheDocument();
   });
 });

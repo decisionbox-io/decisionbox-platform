@@ -154,8 +154,10 @@ Two lists carry that tally, over different sets:
 
 | Surface | Counted over |
 |---|---|
-| A discovery run | every insight in the run, **unfiltered** — a run is a fixed set of findings, so the tally describes the run and does not move when a filter chip is clicked |
-| A project's insight list | the **filtered** rows, after the restatement split — that list is mostly filters, and a count that ignored them would sit directly above rows it contradicted |
+| A discovery run | every insight in the run, **ignoring the priority filter** — a run is a fixed set of findings, so the tally describes the run rather than moving when a tier chip is clicked |
+| A project's insight list | the **filtered** rows — that list is mostly filters, and a count that ignored them would sit directly above rows it contradicted |
+
+Both follow the **restatement toggle**: a restated finding is one subject reported twice, so counting the hidden copy would double it. Revealing restatements raises both tallies.
 
 Neither is shown over semantic-search results: those come from the search API, whose items carry no scoring block, so every row would report as ungraded.
 

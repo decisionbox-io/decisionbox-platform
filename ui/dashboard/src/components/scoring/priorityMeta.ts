@@ -22,10 +22,22 @@ export interface PriorityMeta {
   tone: StatusTone;
 }
 
+// Each gloss names the two bands the MATRIX used, and certifies nothing --
+// the same discipline priorityWords follows below, for the same reason. These
+// previously said "the warehouse rows back it up" and "Material and checked",
+// which the tier cannot evidence: the trusted column is High AND Medium
+// confidence, and Medium is where an undocked `partial` lands -- including a
+// `partial` returned because the verdict was malformed and no row was read at
+// all. A severity band is a rating rather than a measurement too, so "Severe"
+// and "Small" claimed a size nothing measured.
+//
+// They are read in two places: as the fallback sentence on a priority card
+// when priorityWords has none, and as the tooltip on every TierTally badge --
+// which now sits on the project insight list as well as a run's.
 const META: Record<string, PriorityMeta> = {
   critical: {
     label: 'Act now',
-    gloss: 'Severe, and the warehouse rows back it up.',
+    gloss: 'Rates high on severity, with confidence the ranking counts as trusted.',
     tone: 'red',
   },
   // Above the `high` tier, deliberately. A severe finding the evidence does
@@ -38,17 +50,17 @@ const META: Record<string, PriorityMeta> = {
     // finding the warehouse CONTRADICTED, and calling refuted evidence
     // missing evidence is the opposite mistake. The confidence band says
     // which, and investigateGloss below uses it where one is in hand.
-    gloss: 'Severe if true, and the evidence does not back it.',
+    gloss: 'Rates high on severity, but its confidence is not one the ranking trusts.',
     tone: 'amber',
   },
   high: {
     label: 'High',
-    gloss: 'Material and checked, but not severe.',
+    gloss: 'Rates medium on severity, with confidence the ranking counts as trusted.',
     tone: 'blue',
   },
   low: {
     label: 'Low',
-    gloss: 'Small, or too weakly evidenced to act on.',
+    gloss: 'Rates low on severity, or its confidence is not one the ranking trusts.',
     tone: 'grey',
   },
 };

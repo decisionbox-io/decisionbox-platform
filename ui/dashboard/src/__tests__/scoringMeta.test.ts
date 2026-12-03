@@ -208,9 +208,26 @@ describe('priorityWords', () => {
     expect(priorityWords(undefined, 'high')).toBe('');
   });
 
-  it('keeps the tier gloss about the tier alone', () => {
-    expect(priorityMeta('critical').gloss).toMatch(/warehouse rows back it up/);
-    expect(priorityMeta('investigate').gloss).toMatch(/does not back it/);
+  // These used to pin the claims themselves -- "the warehouse rows back it
+  // up", "the evidence does not back it" -- so the copy was wrong AND held in
+  // place by a test. A gloss is read as a tier badge's tooltip and as a
+  // priority card's fallback sentence, and the tier cannot evidence either
+  // claim: the trusted column is High AND Medium confidence, and Medium is
+  // where an undocked `partial` lands, including one returned because the
+  // verdict was malformed and no row was read at all.
+  it('names the bands the matrix used, and certifies nothing', () => {
+    for (const tier of ['critical', 'investigate', 'high', 'low']) {
+      const gloss = priorityMeta(tier).gloss;
+      expect(gloss).toMatch(/rates (high|medium|low) on severity/i);
+      // No claim about what validation established, and no claim about a size
+      // nothing measured.
+      expect(gloss).not.toMatch(/warehouse|rows back|checked|confirmed|evidence does not back/i);
+      expect(gloss).not.toMatch(/^Severe\b|^Small\b|\bMaterial\b/);
+    }
+    // And the two halves of the matrix still read differently, so the gloss
+    // says which column the tier came from.
+    expect(priorityMeta('critical').gloss).toMatch(/counts as trusted/);
+    expect(priorityMeta('investigate').gloss).toMatch(/not one the ranking trusts/);
   });
 });
 
