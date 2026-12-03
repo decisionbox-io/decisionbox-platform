@@ -35,23 +35,51 @@ export interface ConfidenceMeta {
   tone: StatusTone;
 }
 
+const BAND_SENTENCE: Record<string, string> = {
+  high: 'The evidence behind this is strong.',
+  medium: 'The evidence behind this is mixed.',
+  low: 'The evidence behind this is weak.',
+  unverifiable: 'Nothing in the cited evidence could check this finding, so we cannot say either way.',
+  // `not_confirmed` is deliberately absent. Nothing has checked the finding,
+  // and NoValidationCard already owns that case with its "Run validation"
+  // action — a second sentence here would say the same thing without the one
+  // thing a reader can do about it.
+};
+
+// A band's gloss IS its sentence. They were two independent strings saying the
+// same thing, and only one of them was ever audited: BAND_SENTENCE carries the
+// note above about three rounds establishing that a band cannot claim rows
+// were checked, while the glosses beside it still read "Checked against
+// warehouse rows and held up" and "Checked, with something against it" -- which
+// a malformed `partial`, scored into Medium with no row read at all, does not
+// support. One string per band, so there is no second surface to drift.
+//
+// `not_confirmed` has no BAND_SENTENCE on purpose (NoValidationCard owns that
+// case with the action a reader can take), so it keeps a gloss of its own --
+// a tooltip has no card to defer to.
+const NOT_CONFIRMED_GLOSS = 'Nothing has checked this finding yet.';
+
+function glossFor(band: string): string {
+  return BAND_SENTENCE[band] ?? NOT_CONFIRMED_GLOSS;
+}
+
 const META: Record<string, ConfidenceMeta> = {
   high: {
     label: 'High confidence',
     short: 'High',
-    gloss: 'Checked against warehouse rows and held up.',
+    gloss: glossFor('high'),
     tone: 'green',
   },
   medium: {
     label: 'Medium confidence',
     short: 'Medium',
-    gloss: 'Checked, with something against it.',
+    gloss: glossFor('medium'),
     tone: 'amber',
   },
   low: {
     label: 'Low confidence',
     short: 'Low',
-    gloss: 'Checked, and the evidence is weak or contradicts it.',
+    gloss: glossFor('low'),
     tone: 'red',
   },
   // Terminal, and deliberately not "low": nothing was checked, which is a
@@ -59,13 +87,13 @@ const META: Record<string, ConfidenceMeta> = {
   not_confirmed: {
     label: 'Not confirmed',
     short: 'Not confirmed',
-    gloss: 'Not checked against warehouse rows.',
+    gloss: NOT_CONFIRMED_GLOSS,
     tone: 'grey',
   },
   unverifiable: {
     label: 'Unverifiable',
     short: 'Unverifiable',
-    gloss: 'Nothing in the cited evidence could check this.',
+    gloss: glossFor('unverifiable'),
     tone: 'grey',
   },
 };
@@ -124,17 +152,6 @@ export function formatDock(amount: number): string {
 // The document already says what happened, in its stored verdict and in each
 // deduction's own label, and the calculation shows both. The band's job here
 // is to say how much weight to put on it.
-const BAND_SENTENCE: Record<string, string> = {
-  high: 'The evidence behind this is strong.',
-  medium: 'The evidence behind this is mixed.',
-  low: 'The evidence behind this is weak.',
-  unverifiable: 'Nothing in the cited evidence could check this finding, so we cannot say either way.',
-  // `not_confirmed` is deliberately absent. Nothing has checked the finding,
-  // and NoValidationCard already owns that case with its "Run validation"
-  // action — a second sentence here would say the same thing without the one
-  // thing a reader can do about it.
-};
-
 /** The sentence for a band, or '' where the band has no new copy. */
 export function confidenceWords(band: string | undefined): string {
   if (!band) return '';

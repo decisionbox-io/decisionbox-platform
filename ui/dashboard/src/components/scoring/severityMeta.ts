@@ -31,23 +31,32 @@ export interface SeverityMeta {
   tone: StatusTone;
 }
 
+// A gloss is read from the BAND alone -- it is a badge's tooltip, with no
+// driver in hand -- so it may not say where the magnitude came from. These
+// said "the checked figures behind this" and "on the figures the platform
+// re-checked", which is false for every baseline-banded finding: an
+// unquantified finding on an area baseline reaches High without a figure
+// having been checked at all, and severityWords below is careful to branch on
+// exactly that. "Material" and "Small" also asserted a size nothing measured.
+//
+// What a band CAN say is what produced it, which is true either way.
 const META: Record<string, SeverityMeta> = {
   high: {
     label: 'High severity',
     short: 'High',
-    gloss: 'The checked figures behind this put it near the top of what a run finds.',
+    gloss: 'Magnitude and business-risk weight put this in the top band.',
     tone: 'red',
   },
   medium: {
     label: 'Medium severity',
     short: 'Medium',
-    gloss: 'Material, on the figures the platform re-checked.',
+    gloss: 'Magnitude and business-risk weight put this in the middle band.',
     tone: 'amber',
   },
   low: {
     label: 'Low severity',
     short: 'Low',
-    gloss: 'Small, on the figures the platform re-checked.',
+    gloss: 'Magnitude and business-risk weight put this in the bottom band.',
     tone: 'green',
   },
 };
@@ -64,36 +73,45 @@ export function severityMeta(band: string | undefined): SeverityMeta {
   return META[band] ?? FALLBACK;
 }
 
-// driverSummary is the one-line driver a list row shows beside the band: the
-// number, and nothing else.
+// driverParts splits the driver into the two INDEPENDENT facts a surface may
+// want separately: the figure that ranked the finding, and whether it was
+// ranked on a baseline instead.
 //
-// The amount comes first when there is one, because it is the figure a reader
-// cares about — and with amount bands unconfigured it is usually NOT the
-// figure that banded the magnitude, which is what the breakdown explains. A
-// row has no space for that distinction; the hover does.
-export function driverSummary(driver: SeverityDriver | undefined): string {
-  if (!driver) return '';
+// They used to be one string, and that conflation was a bug waiting to be
+// written: a dense list dropping the figure necessarily dropped the "not
+// quantified" marker with it, so a band taken from an area baseline looked
+// exactly like one derived from re-checked figures. The first fix patched the
+// caller -- `showDriver ? driver : 'not quantified'` -- which left the next
+// caller free to make the same mistake. Returning the parts makes it
+// unavailable: a surface asks for the figure, the marker, or both, and cannot
+// silently lose one by suppressing the other.
+export interface DriverParts {
+  /** The figure or amount that ranked this finding; '' where none did. */
+  figure: string;
+  /** True where the band came from the area's baseline rather than a figure. */
+  unquantified: boolean;
+}
+
+export function driverParts(driver: SeverityDriver | undefined): DriverParts {
+  if (!driver) return { figure: '', unquantified: false };
   if (driver.kind === 'baseline') {
     // An amount can exist here: a checked amount in the home currency on a
     // document with no percentage figure and no amount thresholds configured.
     // The amount is real and worth showing, but it did NOT rank the finding,
-    // and a bare "₺2.40M" in this slot would read as though it had. Saying
-    // both is the only short form that is true.
-    return driver.amount?.display
-      ? `${driver.amount.display} · not quantified`
-      : 'not quantified';
+    // so it travels with the marker rather than instead of it.
+    return { figure: driver.amount?.display ?? '', unquantified: true };
   }
-  if (driver.amount?.display) return driver.amount.display;
-  if (driver.figure?.display) return driver.figure.display;
-  return '';
+  return { figure: driver.amount?.display ?? driver.figure?.display ?? '', unquantified: false };
 }
 
-// notQuantified says whether the band came from the area baseline rather than
-// from a figure.
-//
-// Rendered as a marker, never as a low band: "we could not measure this" is
-// not evidence that the thing is small, and a reader shown a Medium label with
-// no number beside it is entitled to know which of the two it is.
+// driverSummary is the one-line form, for a surface with room for both parts.
+// Composed from driverParts so the two cannot disagree.
+export function driverSummary(driver: SeverityDriver | undefined): string {
+  const { figure, unquantified } = driverParts(driver);
+  if (!unquantified) return figure;
+  return figure ? `${figure} · not quantified` : 'not quantified';
+}
+
 export function notQuantified(driver: SeverityDriver | undefined): boolean {
   return driver?.quantified === false;
 }

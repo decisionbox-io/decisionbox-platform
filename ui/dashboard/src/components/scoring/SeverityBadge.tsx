@@ -3,7 +3,7 @@
 import { Badge, HoverCard, Text } from '@mantine/core';
 import { toneToMantineColor } from '@/components/validation/statusMeta';
 import type { Scoring } from '@/lib/api';
-import { driverSummary, notQuantified, severityMeta } from './severityMeta';
+import { driverParts, severityMeta } from './severityMeta';
 import { noShrink } from './badgeStyle';
 import { ScoringBreakdown } from './ScoringBreakdown';
 
@@ -40,8 +40,7 @@ export function SeverityBadge({
   inherited?: boolean;
 }) {
   const meta = severityMeta(scoring.severity_band);
-  const driver = driverSummary(scoring.severity_driver);
-  const unquantified = notQuantified(scoring.severity_driver);
+  const { figure, unquantified } = driverParts(scoring.severity_driver);
 
   return (
     <HoverCard width="auto" shadow="md" withinPortal position="bottom-start" openDelay={120}>
@@ -64,24 +63,20 @@ export function SeverityBadge({
           >
             {labelForm === 'short' ? meta.short : meta.label}
           </Badge>
-          {/* The FIGURE is what a dense list drops; the "not quantified"
-              MARKER is not a figure and survives `showDriver={false}`.
-              Without it a band assigned from an area baseline looks identical
-              to one derived from re-checked figures, and "we could not
-              measure this" is not evidence that the thing is small -- a
-              reader shown a band with no number is entitled to know which of
-              the two they have. Marker-only drops any amount from the text:
-              `driverSummary` renders an unquantified driver that carries one
-              as "₺2.40M · not quantified", and the amount is exactly the part
-              a dense list is removing. */}
-          {(showDriver || unquantified) && driver !== '' && (
+          {/* Two independent parts, asked for independently. `showDriver`
+              governs the FIGURE, which is what a dense list drops; the
+              marker is not a figure and is shown wherever it applies,
+              because a band taken from an area baseline must not look like
+              one derived from re-checked figures. */}
+          {(showDriver ? figure !== '' || unquantified : unquantified) && (
             <Text
               size="xs"
               c={unquantified ? 'dimmed' : undefined}
               fs={unquantified ? 'italic' : undefined}
               data-testid="severity-driver"
             >
-              {showDriver ? driver : 'not quantified'}
+              {[showDriver ? figure : '', unquantified ? 'not quantified' : '']
+                .filter(Boolean).join(' · ')}
             </Text>
           )}
         </span>
