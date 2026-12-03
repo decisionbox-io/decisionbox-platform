@@ -75,8 +75,15 @@ export function SeverityBadge({
               fs={unquantified ? 'italic' : undefined}
               data-testid="severity-driver"
             >
-              {[showDriver ? figure : '', unquantified ? 'not quantified' : '']
-                .filter(Boolean).join(' · ')}
+              {[
+                showDriver ? figure : '',
+                // On a RECOMMENDATION the band is the most severe cited
+                // insight's, so "not quantified" describes how THAT insight
+                // was scored -- beside a recommendation that may show a
+                // numeric expected impact of its own, it reads as a statement
+                // about this row's figures.
+                unquantified ? (inherited ? 'inherited baseline' : 'not quantified') : '',
+              ].filter(Boolean).join(' · ')}
             </Text>
           )}
         </span>

@@ -24,6 +24,18 @@ export interface TierCounts {
   tiers: { tier: string; count: number }[];
   unverifiable: number;
   ungraded: number;
+  /**
+   * Rows whose stored tier this build does not recognise -- a document scored
+   * by a NEWER engine. Counted apart from `ungraded`, which means no tier at
+   * all: these were graded, by something this dashboard cannot name.
+   *
+   * Every row lands in exactly one of `tiers`, `unrecognised` or `ungraded`,
+   * and countTiers is tested on that invariant. Without this bucket such a row
+   * was in none of them -- not ungraded, because it has a tier; not displayed,
+   * because its tier is absent from TIER_ORDER -- so the tally counted fewer
+   * rows than the table showed.
+   */
+  unrecognised: number;
 }
 
 // countTiers counts by tier, and counts separately the documents that have no
@@ -34,9 +46,11 @@ export interface TierCounts {
 // document was never triaged by would overstate what is known about it. They
 // are reported as ungraded instead, which is what they are.
 export function countTiers(insights: Pick<Insight, 'evidence_scoring' | 'validation'>[]): TierCounts {
+  const known = new Set<string>(TIER_ORDER);
   const byTier = new Map<string, number>();
   let unverifiable = 0;
   let ungraded = 0;
+  let unrecognised = 0;
 
   for (const insight of insights) {
     const scoring = insight.evidence_scoring;
@@ -56,6 +70,10 @@ export function countTiers(insights: Pick<Insight, 'evidence_scoring' | 'validat
       ungraded++;
       continue;
     }
+    if (!known.has(tier)) {
+      unrecognised++;
+      continue;
+    }
     byTier.set(tier, (byTier.get(tier) ?? 0) + 1);
   }
 
@@ -63,6 +81,7 @@ export function countTiers(insights: Pick<Insight, 'evidence_scoring' | 'validat
     tiers: TIER_ORDER.map((tier) => ({ tier, count: byTier.get(tier) ?? 0 })),
     unverifiable,
     ungraded,
+    unrecognised,
   };
 }
 
@@ -79,7 +98,8 @@ export function TierTally({ insights }: { insights: Pick<Insight, 'evidence_scor
   // on screen. Rendering each group on its own condition makes that shape
   // impossible rather than handled.
   const anyGraded = counts.tiers.some((t) => t.count > 0);
-  if (!anyGraded && counts.unverifiable === 0 && counts.ungraded === 0) return null;
+  if (!anyGraded && counts.unverifiable === 0 && counts.ungraded === 0
+    && counts.unrecognised === 0) return null;
 
   return (
     <Group gap={6} wrap="wrap" data-testid="tier-tally">
@@ -106,6 +126,13 @@ export function TierTally({ insights }: { insights: Pick<Insight, 'evidence_scor
         <Tooltip label={confidenceMeta('unverifiable').gloss} withinPortal>
           <Badge size="sm" variant="light" color="gray" data-testid="tier-tally-unverifiable">
             {counts.unverifiable} unverifiable
+          </Badge>
+        </Tooltip>
+      )}
+      {counts.unrecognised > 0 && (
+        <Tooltip label={priorityMeta('').gloss} withinPortal>
+          <Badge size="sm" variant="light" color="gray" data-testid="tier-tally-unrecognised">
+            {counts.unrecognised} unknown priority
           </Badge>
         </Tooltip>
       )}

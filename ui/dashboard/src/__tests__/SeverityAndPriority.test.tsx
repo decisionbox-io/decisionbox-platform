@@ -642,6 +642,26 @@ describe('TierTally', () => {
     expect(screen.getByTestId('tier-tally-low')).toHaveTextContent('0 Low');
   });
 
+  // THE invariant: every row lands in exactly one bucket.
+  //
+  // A row with a tier this build does not know -- a document scored by a newer
+  // engine -- used to land in none. Not `ungraded`, because it has a tier; not
+  // displayed, because its tier is absent from TIER_ORDER. The tally counted
+  // fewer rows than the table showed, and no test noticed because each bucket
+  // was only ever checked on its own.
+  it.each([
+    ['nothing scored', [insight(), insight()]],
+    ['a tier from a newer engine', [insight('critical', 'high'), insight('cataclysmic'), insight()]],
+    ['a mix of every shape', [
+      insight('critical', 'high'), insight('low', 'medium'), insight('from-the-future'),
+      insight(), insight(undefined, 'unverifiable'),
+    ]],
+  ])('accounts for every row: %s', (_name, rows) => {
+    const c = countTiers(rows);
+    const tallied = c.tiers.reduce((n, t) => n + t.count, 0) + c.unrecognised + c.ungraded;
+    expect(tallied).toBe(rows.length);
+  });
+
   it('drops the tier badges when nothing is graded, and keeps the count', () => {
     // A row of zeroes would say less than nothing, so the tiers go. The
     // ungraded count is then the WHOLE story and has to stay: on the project
