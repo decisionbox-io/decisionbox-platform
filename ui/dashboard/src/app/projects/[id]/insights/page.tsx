@@ -24,7 +24,7 @@ import { priorityTierOrder } from '@/components/scoring/priorityMeta';
 import { severityBandOrder } from '@/components/scoring/severityMeta';
 import { RiskFlagChips } from '@/components/scoring/RiskFlagChips';
 import { useReadSet } from '@/lib/readState';
-import { api, Feedback, Insight, Project, SearchResultItem } from '@/lib/api';
+import { api, Insight, Project, SearchResultItem, TargetFeedback } from '@/lib/api';
 import { collapseByKey, restatedToggleLabel, splitRestated } from '@/lib/restated';
 
 // The severity filter chips, as label/value pairs.
@@ -67,7 +67,7 @@ export default function InsightsListPage() {
   const { id } = useParams<{ id: string }>();
   const [project, setProject] = useState<Project | null>(null);
   const [allInsights, setAllInsights] = useState<InsightWithContext[]>([]);
-  const [feedbackMap, setFeedbackMap] = useState<Record<string, Feedback>>({});
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, TargetFeedback>>({});
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [severityFilter, setSeverityFilter] = useState('All');

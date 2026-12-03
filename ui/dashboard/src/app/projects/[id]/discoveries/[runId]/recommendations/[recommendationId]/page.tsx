@@ -19,7 +19,7 @@ import { SeverityCell } from '@/components/scoring/SeverityCell';
 import { PriorityCell } from '@/components/scoring/PriorityCell';
 import { ScoringBreakdown } from '@/components/scoring/ScoringBreakdown';
 import { markRead } from '@/lib/readState';
-import { api, DiscoveryResult, Feedback, Insight, Project, Recommendation, SearchResultItem } from '@/lib/api';
+import { api, DiscoveryResult, Insight, Project, Recommendation, SearchResultItem, TargetFeedback } from '@/lib/api';
 
 // The tint for a cited insight's badge in the sidebar. `critical` is kept for
 // insights written before severity was derived.
@@ -41,7 +41,7 @@ export default function RecommendationDetailPage() {
   const [recommendation, setRecommendation] = useState<Recommendation | null>(null);
   const [discovery, setDiscovery] = useState<DiscoveryResult | null>(null);
   const [project, setProject] = useState<Project | null>(null);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [feedback, setFeedback] = useState<TargetFeedback | null>(null);
   const [loading, setLoading] = useState(true);
   const [similarRecs, setSimilarRecs] = useState<SearchResultItem[]>([]);
 

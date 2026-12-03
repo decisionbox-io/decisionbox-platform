@@ -517,18 +517,34 @@ Indexes: `run_id` unique and a `created_at` TTL named `ttl_discovery_recommendat
 
 ## Feedback
 
-User feedback on insights, recommendations, or exploration steps.
+One reader's rating of an insight, recommendation, or exploration step. Stored
+in the `feedback` collection, one row per
+`(discovery_id, target_type, target_id, user_id)` — a unique index enforces it,
+so one reader's rating can never replace another's.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `id` | string | Feedback ID |
 | `project_id` | string | Project ID |
 | `discovery_id` | string | Discovery run ID |
+| `user_id` | string | The author: the caller's principal subject, or the no-auth subject when authentication is off |
 | `target_type` | string | `insight`, `recommendation`, `exploration_step` |
 | `target_id` | string | ID of the rated item |
 | `rating` | string | `like` or `dislike` |
 | `comment` | string | Optional comment (typically with dislikes) |
-| `created_at` | timestamp | When feedback was submitted |
+| `created_at` | timestamp | When the rating was last submitted |
+
+The API never returns these rows. It reports a rated finding as the caller's
+own rating plus the totals, which is what a reader may see:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `discovery_id` | string | Discovery run ID |
+| `target_type` | string | `insight`, `recommendation`, `exploration_step` |
+| `target_id` | string | ID of the rated item |
+| `mine` | object \| null | The caller's own Feedback, or `null` when they have not rated this finding |
+| `likes` | int | How many readers marked it useful |
+| `dislikes` | int | How many readers marked it not useful |
 
 ## Project
 

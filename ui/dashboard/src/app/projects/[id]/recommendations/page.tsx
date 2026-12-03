@@ -21,7 +21,7 @@ import { priorityTierOrder } from '@/components/scoring/priorityMeta';
 
 import { collapseByKey, restatedToggleLabel, splitRestated } from '@/lib/restated';
 import RestatedBadge from '@/components/common/RestatedBadge';
-import { api, Feedback, Insight, Project, Recommendation, SearchResultItem } from '@/lib/api';
+import { api, Insight, Project, Recommendation, SearchResultItem, TargetFeedback } from '@/lib/api';
 
 interface RecWithContext extends Recommendation {
   discoveryId: string;
@@ -33,7 +33,7 @@ export default function RecommendationsListPage() {
   const { id } = useParams<{ id: string }>();
   const [project, setProject] = useState<Project | null>(null);
   const [allRecs, setAllRecs] = useState<RecWithContext[]>([]);
-  const [feedbackMap, setFeedbackMap] = useState<Record<string, Feedback>>({});
+  const [feedbackMap, setFeedbackMap] = useState<Record<string, TargetFeedback>>({});
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [sortBy, setSortBy] = useState('Priority');

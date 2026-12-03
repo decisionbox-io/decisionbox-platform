@@ -58,9 +58,12 @@ const (
 	LayerSourceSummary = "source_summary"
 	// LayerPackGen — domain pack (Playbook) generation.
 	LayerPackGen = "pack_gen"
-	// LayerFileIngestion — file ingestion's classifier and modeller. One
-	// layer, two jobs: they have separate token budgets but share a model.
+	// LayerFileIngestion — file ingestion: reading uploaded spreadsheets and
+	// writing the script that builds the warehouse from them.
 	LayerFileIngestion = "file_ingestion"
+	// LayerIngestionReview — file ingestion's second look: reviewing a built
+	// warehouse against the files before it goes live.
+	LayerIngestionReview = "ingestion_review"
 	// LayerExecSummary — executive summary generation.
 	LayerExecSummary = "exec_summary"
 	// LayerReportStyle — interpreting a report's requested style.
@@ -209,7 +212,13 @@ var layers = []Descriptor{
 	{
 		Key:         LayerFileIngestion,
 		Label:       "File ingestion",
-		Description: "Classifying uploaded files and modelling them into tables.",
+		Description: "Reading uploaded spreadsheets and writing the script that builds the warehouse from them.",
+		Group:       GroupSmall,
+	},
+	{
+		Key:         LayerIngestionReview,
+		Label:       "File ingestion review",
+		Description: "Reviewing a warehouse built from uploaded files before it goes live.",
 		Group:       GroupSmall,
 	},
 	{

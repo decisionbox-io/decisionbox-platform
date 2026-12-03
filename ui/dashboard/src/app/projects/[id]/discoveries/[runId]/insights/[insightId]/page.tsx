@@ -24,7 +24,7 @@ import { RiskFlagChips } from '@/components/scoring/RiskFlagChips';
 import { DatasourceBadge } from '@/components/common/UIComponents';
 import { markRead } from '@/lib/readState';
 import QuestionsDrawer from '@/components/common/QuestionsDrawer';
-import { api, DiscoveryResult, DiscoveryQuestion, Feedback, Insight, Project, SearchResultItem, ExplorationStep, AnalysisLogStep, ValidationLogEntry } from '@/lib/api';
+import { api, DiscoveryResult, DiscoveryQuestion, Insight, Project, SearchResultItem, ExplorationStep, AnalysisLogStep, ValidationLogEntry, TargetFeedback } from '@/lib/api';
 
 // The header icon's tint. `critical` is kept for documents written before
 // severity was derived; the three bands below are what a current run writes.
@@ -51,7 +51,7 @@ export default function InsightDetailPage() {
   const [insight, setInsight] = useState<Insight | null>(null);
   const [discovery, setDiscovery] = useState<DiscoveryResult | null>(null);
   const [project, setProject] = useState<Project | null>(null);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [feedback, setFeedback] = useState<TargetFeedback | null>(null);
   const [loading, setLoading] = useState(true);
   const [similarInsights, setSimilarInsights] = useState<SearchResultItem[]>([]);
   // Pending clarifying questions the agent raised about this specific insight.

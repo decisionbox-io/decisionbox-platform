@@ -65,7 +65,12 @@ The project profile serialized as JSON. Contains domain-specific fields defined 
 
 ### {{PREVIOUS_CONTEXT}}
 
-**Source:** Last 5 discoveries + all feedback for the project
+**Source:** Last 5 discoveries + all feedback for the project. Feedback is
+stored per reader, so each finding's ratings are folded into one line: the
+aggregate verdict decides which section it appears in, and the split is
+rendered with it so a lone objection does not read like a unanimous one. A
+finding its readers disagree about appears in exactly one section — an even
+split reads as MONITOR, since AVOID suppresses a line of enquiry.
 
 Built by the agent's `buildPreviousContext()` function. Contains:
 
@@ -86,10 +91,10 @@ These insights were already discovered. Do NOT repeat them unless the data has s
 - **Level 11 Difficulty Cliff** [churn, high] — 642 affected (2026-03-12)
 
 ### User Feedback — Disliked Insights (AVOID)
-- **Low engagement pattern** — user comment: "not relevant to our game"
+- **Low engagement pattern** — marked not useful by 3 of 4 readers — reader comments: "not relevant to our game"
 
 ### User Feedback — Liked Insights (MONITOR)
-- **Day 0-to-Day 1 Drop: 67% Never Return**
+- **Day 0-to-Day 1 Drop: 67% Never Return** — marked useful by 8 of 9 readers
 
 ### Previously Given Recommendations
 Don't repeat these unless the situation has changed.
