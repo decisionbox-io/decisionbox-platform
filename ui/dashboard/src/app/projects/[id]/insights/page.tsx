@@ -294,13 +294,17 @@ export default function InsightsListPage() {
           with no scoring block at all, so every row would be "not graded".
           The type says so too -- TierTally takes insights, not search hits. */}
       {/* Labelled, because this sits directly under the SEVERITY chips and
-          shares their words. A project whose only High-severity finding is in
+          shares their words: a project whose only High-severity finding is in
           the Act now tier shows "0 High" while the High chip is selected and
-          the table has a row -- which reads as the tally contradicting the
-          filter rather than counting another axis. */}
+          the table has a row, which reads as the tally contradicting the
+          filter rather than counting another axis.
+          "By priority" was the first label and covered only part of the row --
+          the tally also carries an unverifiable count and the two not-graded
+          notes, which are about COVERAGE rather than priority. The label names
+          what the whole row is instead: a breakdown of the rows on screen. */}
       {!shownSemanticResults && filtered.length > 0 && (
         <Group gap={8} align="center" style={{ marginBottom: 12 }}>
-          <Text size="xs" c="dimmed" fw={500}>By priority</Text>
+          <Text size="xs" c="dimmed" fw={500}>Of the findings shown:</Text>
           <TierTally insights={filtered} />
         </Group>
       )}

@@ -853,7 +853,7 @@ describe('the priority sentence follows what the evidence actually did', () => {
       axis="confidence"
     />);
     expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Not confirmed');
-    expect(screen.getByTestId('confidence-words')).toHaveTextContent(/no validation verdict has been recorded/i);
+    expect(screen.getByTestId('confidence-words')).toHaveTextContent(/does not count this finding as checked/i);
   });
 });
 

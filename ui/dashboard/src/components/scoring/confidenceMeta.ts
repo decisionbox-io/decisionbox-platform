@@ -62,12 +62,22 @@ const BAND_SENTENCE: Record<string, string> = {
 // `not_confirmed` has no BAND_SENTENCE on purpose (NoValidationCard owns that
 // case with the action a reader can take), so it keeps a gloss of its own --
 // a tooltip has no card to defer to.
-// Not "nothing has checked this finding": the figure and quantifier checks
-// run independently of document validation, so with validation switched off a
-// finding can carry a refuted-figure deduction AND this band -- and the two
-// sentences would contradict each other on one card. What the band says is
-// that there is no document-level verdict.
-const NOT_CONFIRMED_GLOSS = 'No validation verdict has been recorded for this finding.';
+// A statement about what the RANKING did, not about the world -- the same
+// discipline priorityWords follows, and for the same reason: every stronger
+// wording has turned out to be false for one of the cases that reach here.
+//
+// `bandFor` returns this band for `validation_disabled`, `skipped_budget_cap`,
+// an empty status, a legacy one, or anything unrecognised. So:
+//   - "nothing has checked this finding" is wrong, because the figure and
+//     quantifier checks run independently of document validation: with
+//     validation off, one card can carry this band AND a refuted-figure
+//     deduction.
+//   - "no validation verdict has been recorded" is wrong for a legacy or
+//     unrecognised status, where one WAS recorded and this build cannot read
+//     it.
+// What is true of all of them is that the ranking did not count the finding
+// as checked.
+const NOT_CONFIRMED_GLOSS = 'The ranking does not count this finding as checked.';
 
 function glossFor(band: string): string {
   return BAND_SENTENCE[band] ?? NOT_CONFIRMED_GLOSS;
