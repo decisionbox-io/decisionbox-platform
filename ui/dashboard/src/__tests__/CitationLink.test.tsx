@@ -110,8 +110,16 @@ describe('CitationLink', () => {
       join(__dirname, '..', 'components', 'citations', 'CitationLink.module.css'),
       'utf8',
     );
-    const tooltip = css.slice(css.indexOf('.citeTooltip {'), css.indexOf('}', css.indexOf('.citeTooltip {')));
-    expect(tooltip).toMatch(/background:\s*var\(--db-/);
-    expect(tooltip).toMatch(/\bcolor:\s*var\(--db-/);
+    //
+    // The hovered and focused badge is the same shape: a number drawn on the
+    // link colour, which in such a subtree is a lighter blue than the one
+    // white was chosen against.
+    for (const selector of ['.citeTooltip {', '.citeBadge:hover,']) {
+      const start = css.indexOf(selector);
+      expect([selector, start > -1]).toEqual([selector, true]);
+      const block = css.slice(start, css.indexOf('}', start));
+      expect([selector, /background:\s*var\(--db-/.test(block)]).toEqual([selector, true]);
+      expect([selector, /\bcolor:\s*var\(--db-/.test(block)]).toEqual([selector, true]);
+    }
   });
 });

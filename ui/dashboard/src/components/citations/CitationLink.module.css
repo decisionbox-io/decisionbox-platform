@@ -52,7 +52,11 @@
 .citeBadge:hover,
 .citeBadge:focus-visible {
   background: var(--db-blue-text);
-  color: white;
+  /* Paired, for the reason below: #ffffff here, and the subtree's own
+     surface where the link colour is a lighter blue than this palette's.
+     White on that blue is 2.4:1 for a 10px numeral — which a keyboard
+     reader gets on every citation they tab to. */
+  color: var(--db-bg-white);
 }
 
 .citeBadge:focus-visible {
