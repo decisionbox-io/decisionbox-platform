@@ -582,8 +582,14 @@ function InsightRow({ insight, projectId, runId, idx, isRead, feedback, onFeedba
         <PriorityCell scoring={insight.evidence_scoring} />
       </td>
       <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
+        {/* `showDriver={false}` to match the project insights list. A driver
+            figure beside the band in a dense table put a number on one of the
+            two lists and not the other, for the same findings -- and the
+            figure is a severity INPUT, not the severity, so a reader comparing
+            the lists had to work out which. It stays on the insight detail
+            page, which has room and is where someone goes for the derivation. */}
         <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} labelForm="short"
-          analysisArea={insight.analysis_area} />
+          showDriver={false} analysisArea={insight.analysis_area} />
       </td>
       <td style={{ padding: '10px 12px', verticalAlign: 'top' }}>
         <AreaBadge area={insight.analysis_area} />

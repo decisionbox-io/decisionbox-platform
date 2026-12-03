@@ -49,6 +49,11 @@ function scoredInsight() {
   evidence_scoring: {
     confidence_band: 'high', confidence_score: 0.95,
     severity_band: 'high', severity_score: 1, magnitude_score: 1,
+    // A REAL driver, for the same reason the affected count below is non-zero:
+    // `driverSummary` returns '' for an absent driver, so a fixture without
+    // one renders no figure whether or not the list asks for it, and the
+    // driver assertion would pass against a list that still showed it.
+    severity_driver: { kind: 'share', figure: { display: '34.00%', value: 0.34 } },
     priority_tier: 'critical', priority_score: 3.2,
     risk_flags: ['payment-risk', 'revenue-leak'],
     engine_version: 1,
@@ -95,6 +100,34 @@ describe('both insight lists show the row its own business-risk flags', () => {
     // beside the analysis-area id and two spellings read as two kinds of thing.
     expect(screen.getByTestId('risk-flag-payment-risk')).toHaveTextContent('payment-risk');
     expect(screen.getByTestId('risk-flag-revenue-leak')).toHaveTextContent('revenue-leak');
+  });
+});
+
+// The severity DRIVER figure -- the measured input the band came from, e.g.
+// "34.00%" -- belongs to neither list.
+//
+// It was on the run page and not the project list, for the same findings: one
+// list carried a number the other did not, and the number is an input to
+// severity rather than severity itself, so a reader moving between them had to
+// work out which of the two was telling them more. It is still on the insight
+// detail page, which has room and is where the derivation lives.
+//
+// Asserted in both directions on both pages, because the parity test that was
+// meant to catch exactly this class did not: it checked the columns that had
+// been ADDED to one list and not the other, and this was a column neither
+// list should have.
+describe('neither insight list shows the severity driver figure', () => {
+  it.each([
+    ['the project insights list', () => <InsightsPage />],
+    ['the discovery run page', () => <RunPage />],
+  ])('%s', async (_name, Page) => {
+    wrap(<Page />);
+    await waitFor(() => expect(screen.getByText(/Swiftpay failures rose/)).toBeInTheDocument());
+
+    expect(screen.queryByTestId('severity-driver')).not.toBeInTheDocument();
+    // The band itself IS there, so the absence is a choice rather than a cell
+    // that failed to render.
+    expect(screen.getByTestId('severity-band')).toBeInTheDocument();
   });
 });
 
