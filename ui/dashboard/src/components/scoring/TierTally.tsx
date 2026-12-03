@@ -3,6 +3,7 @@
 import { Badge, Group, Text, Tooltip } from '@mantine/core';
 import { toneToMantineColor } from '@/components/validation/statusMeta';
 import type { Insight } from '@/lib/api';
+import { resolveValidationStatus } from '@/components/validation/InsightValidationBadge';
 import { priorityMeta, TIER_ORDER } from './priorityMeta';
 import { confidenceMeta } from './confidenceMeta';
 
@@ -32,14 +33,24 @@ export interface TierCounts {
 // statement about this run, and mapping an old severity word onto a tier the
 // document was never triaged by would overstate what is known about it. They
 // are reported as ungraded instead, which is what they are.
-export function countTiers(insights: Pick<Insight, 'evidence_scoring'>[]): TierCounts {
+export function countTiers(insights: Pick<Insight, 'evidence_scoring' | 'validation'>[]): TierCounts {
   const byTier = new Map<string, number>();
   let unverifiable = 0;
   let ungraded = 0;
 
   for (const insight of insights) {
     const scoring = insight.evidence_scoring;
-    if (scoring?.confidence_band === 'unverifiable') unverifiable++;
+    // The scored band where there is one, and the stored VERDICT where there
+    // is not. A document from before the scorer carries
+    // `validation.combined: 'unverifiable'` and no scoring block at all, so
+    // reading the band alone reported zero unverifiable on a list filtered to
+    // exactly those rows -- and the project list spans a project's whole
+    // history, which is where such documents live. It stays ungraded for
+    // priority: a verdict is not a tier.
+    const isUnverifiable = scoring?.confidence_band
+      ? scoring.confidence_band === 'unverifiable'
+      : resolveValidationStatus(insight.validation) === 'unverifiable';
+    if (isUnverifiable) unverifiable++;
     const tier = scoring?.priority_tier;
     if (!tier) {
       ungraded++;

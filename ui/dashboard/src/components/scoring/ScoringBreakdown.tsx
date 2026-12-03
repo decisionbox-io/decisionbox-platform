@@ -156,14 +156,28 @@ function SeveritySummary({ scoring, analysisArea, inherited }: {
   );
 }
 
-function ConfidenceSummary({ scoring }: { scoring: Scoring }) {
+function ConfidenceSummary({ scoring, onDetailPage }: {
+  scoring: Scoring;
+  /** True for the detail card, where NoValidationCard is also on the page. */
+  onDetailPage: boolean;
+}) {
   const meta = confidenceMeta(scoring.confidence_band);
   const words = confidenceWords(scoring.confidence_band);
   const docks = dockWords(scoring.confidence_docks);
   return (
     <>
       <AxisHeading axis="Confidence" value={meta.short} testId="confidence-heading" />
-      {words !== '' && <Sentence testId="confidence-words">{words}</Sentence>}
+      {/* `confidenceWords` has no sentence for `not_confirmed` on purpose:
+          NoValidationCard explains that case ON THE DETAIL PAGE, with the one
+          action a reader can take about it, and a second wording beside it
+          would say the same thing without the action.
+          A HOVER has no such card, and without a fallback it rendered a
+          heading that repeated the badge and nothing else. So the gloss fills
+          in there and only there -- the deliberate silence is kept where the
+          thing it defers to actually is. */}
+      {(words || !onDetailPage) && (
+        <Sentence testId="confidence-words">{words || meta.gloss}</Sentence>
+      )}
       {docks.map((d, i) => (
         <Sentence key={i} testId={`confidence-dock-words-${i}`}>{d}</Sentence>
       ))}
@@ -455,7 +469,7 @@ export function ScoringBreakdown({
       {showSeverity && (
         <SeveritySummary scoring={scoring} analysisArea={analysisArea} inherited={inherited} />
       )}
-      {showConfidence && <ConfidenceSummary scoring={scoring} />}
+      {showConfidence && <ConfidenceSummary scoring={scoring} onDetailPage={all} />}
 
       {/* The arithmetic, on the detail page only (#621). A hover is read by
           someone deciding what to act on, and everything below is either a

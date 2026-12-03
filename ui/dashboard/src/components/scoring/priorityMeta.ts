@@ -34,7 +34,14 @@ export interface PriorityMeta {
 // They are read in two places: as the fallback sentence on a priority card
 // when priorityWords has none, and as the tooltip on every TierTally badge --
 // which now sits on the project insight list as well as a run's.
-const META: Record<string, PriorityMeta> = {
+// Typed as a Record over the API's own union, NOT `Record<string, …>`. That
+// is what makes `Object.keys(META)` below genuinely exhaustive: a band added
+// to the union in lib/api.ts fails tsc HERE until it is given an entry, and
+// source files are typechecked even though test files are not (tsconfig
+// excludes __tests__, and jest strips types). The cast on the exported list
+// was unchecked before, so a band could reach the UI as "Unknown" with every
+// guard still green.
+const META: Record<PriorityTier, PriorityMeta> = {
   critical: {
     label: 'Act now',
     gloss: 'Rates high on severity, with confidence the ranking counts as trusted.',
@@ -83,7 +90,7 @@ export const PRIORITY_TIERS = Object.keys(META) as PriorityTier[];
 
 export function priorityMeta(tier: string | undefined): PriorityMeta {
   if (!tier) return FALLBACK;
-  return META[tier] ?? FALLBACK;
+  return META[tier as PriorityTier] ?? FALLBACK;
 }
 
 // tierOrder ranks the tiers for a client-side sort, highest first.

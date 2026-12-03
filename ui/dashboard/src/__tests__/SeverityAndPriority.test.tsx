@@ -810,16 +810,30 @@ describe('the priority sentence follows what the evidence actually did', () => {
     expect(screen.getByTestId('confidence-words')).toHaveTextContent(sentence);
   });
 
-  // `not_confirmed` gets no sentence at all: NoValidationCard owns that case
-  // with its "Run validation" action, and a second wording here would say the
-  // same thing without the one thing a reader can do about it.
-  it('says nothing new for a document validation never reached', () => {
+  // `not_confirmed` gets no sentence of its own on the DETAIL card:
+  // NoValidationCard owns that case there, with its "Run validation" action,
+  // and a second wording beside it would say the same thing without the one
+  // thing a reader can do about it.
+  //
+  // The two shapes were conflated here: this asserted silence while rendering
+  // the HOVER, which has no such card, so the hover showed a heading that
+  // repeated the badge and nothing else.
+  it('says nothing new on the detail card, where NoValidationCard is', () => {
+    wrap(<ScoringBreakdown
+      scoring={shareBanded({ confidence_band: 'not_confirmed' })}
+      axis="all"
+    />);
+    expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Not confirmed');
+    expect(screen.queryByTestId('confidence-words')).not.toBeInTheDocument();
+  });
+
+  it('still says something on a hover, which has no card to defer to', () => {
     wrap(<ScoringBreakdown
       scoring={shareBanded({ confidence_band: 'not_confirmed' })}
       axis="confidence"
     />);
     expect(screen.getByTestId('confidence-heading')).toHaveTextContent('Confidence: Not confirmed');
-    expect(screen.queryByTestId('confidence-words')).not.toBeInTheDocument();
+    expect(screen.getByTestId('confidence-words')).toHaveTextContent(/nothing has checked this/i);
   });
 });
 

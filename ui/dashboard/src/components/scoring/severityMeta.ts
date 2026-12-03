@@ -40,7 +40,14 @@ export interface SeverityMeta {
 // exactly that. "Material" and "Small" also asserted a size nothing measured.
 //
 // What a band CAN say is what produced it, which is true either way.
-const META: Record<string, SeverityMeta> = {
+// Typed as a Record over the API's own union, NOT `Record<string, …>`. That
+// is what makes `Object.keys(META)` below genuinely exhaustive: a band added
+// to the union in lib/api.ts fails tsc HERE until it is given an entry, and
+// source files are typechecked even though test files are not (tsconfig
+// excludes __tests__, and jest strips types). The cast on the exported list
+// was unchecked before, so a band could reach the UI as "Unknown" with every
+// guard still green.
+const META: Record<SeverityBand, SeverityMeta> = {
   high: {
     label: 'High severity',
     short: 'High',
@@ -74,7 +81,7 @@ export const SEVERITY_BANDS = Object.keys(META) as SeverityBand[];
 
 export function severityMeta(band: string | undefined): SeverityMeta {
   if (!band) return FALLBACK;
-  return META[band] ?? FALLBACK;
+  return META[band as SeverityBand] ?? FALLBACK;
 }
 
 // driverParts splits the driver into the two INDEPENDENT facts a surface may

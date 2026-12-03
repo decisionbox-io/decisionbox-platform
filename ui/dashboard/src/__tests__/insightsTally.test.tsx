@@ -63,6 +63,22 @@ jest.mock('@/lib/api', () => {
   // Enough low-severity filler to make the list two pages (pageSize is 20), so
   // a reader can be ON page two when a filter narrows it to one. Without that
   // the pagination reset is untestable: the test passes either way.
+  // A restatement of `lowOne`: hidden by default, revealed by the toggle. With
+  // no such row every tally test passed whether the count was taken before or
+  // after the split.
+  const restated = insight(
+    { id: 'i3', name: 'Mobile checkout converts below desktop (restated)',
+      severity: 'low', duplicate_of: 'i2' },
+    { severity_band: 'low', priority_tier: 'low', priority_score: 0.4 },
+  );
+  // A document from before the scorer: an unverifiable VERDICT and no scoring
+  // block, which the tally must still count as unverifiable.
+  const legacyUnverifiable = {
+    id: 'i4', name: 'Legacy finding nothing could check', description: 'd',
+    analysis_area: 'payment-failure-analysis', severity: 'low', confidence: 0,
+    discovered_at: '2026-11-26T00:00:00Z',
+    validation: { combined: 'unverifiable' },
+  };
   const filler = Array.from({ length: 21 }, (_, i) => insight(
     { id: `f${i}`, name: `Filler finding ${i}`, severity: 'low' },
     { severity_band: 'low', priority_tier: 'low', priority_score: 0.1 },
@@ -78,7 +94,7 @@ jest.mock('@/lib/api', () => {
       listDiscoveries: jest.fn().mockResolvedValue([{
         id: 'd1', run_id: 'r1', project_id: 'p1', status: 'completed',
         created_at: '2026-11-26T00:00:00Z', discovery_date: '2026-11-26T00:00:00Z',
-        insights: [actNow, lowOne, ...filler], recommendations: [],
+        insights: [actNow, lowOne, restated, legacyUnverifiable, ...filler], recommendations: [],
       }]),
       getDiscoveryById: jest.fn().mockResolvedValue(null),
       listFeedback: jest.fn().mockResolvedValue([]),
@@ -167,5 +183,39 @@ describe('a severity filter returns the reader to page one', () => {
     // One High finding exists, so filtering leaves a single page.
     await userEvent.click(screen.getByRole('button', { name: 'High' }));
     expect(await screen.findByText(/Swiftpay failures rose/)).toBeInTheDocument();
+  });
+});
+
+// The tally counts the rows the table shows, which means AFTER the restatement
+// split: a restatement is one subject reported twice, and counting the hidden
+// copy would double it.
+describe('the tally follows the restatement toggle', () => {
+  it('excludes a hidden restatement and includes it once revealed', async () => {
+    wrap();
+    await waitFor(() => expect(screen.getByTestId('tier-tally')).toBeInTheDocument());
+
+    const before = screen.getByTestId('tier-tally-low').textContent;
+    await userEvent.click(screen.getByRole('button', { name: /restat/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tier-tally-low').textContent).not.toBe(before);
+    });
+    // One more, not two: exactly the restatement that was hidden.
+    const n = (t: string | null) => Number((t ?? '').replace(/\D+/g, ''));
+    expect(n(screen.getByTestId('tier-tally-low').textContent)).toBe(n(before) + 1);
+  });
+});
+
+// A document from before the scorer has a stored verdict and no scoring block.
+// Reading the confidence band alone reported zero unverifiable on a list made
+// entirely of such rows.
+describe('the tally counts an unverifiable verdict with no scoring block', () => {
+  it('reports it as unverifiable, and still ungraded for priority', async () => {
+    wrap();
+    await waitFor(() => expect(screen.getByTestId('tier-tally')).toBeInTheDocument());
+
+    expect(screen.getByTestId('tier-tally-unverifiable')).toHaveTextContent('1 unverifiable');
+    // A verdict is not a tier: it stays out of the graded counts.
+    expect(screen.getByTestId('tier-tally-ungraded')).toHaveTextContent('1 not graded');
   });
 });

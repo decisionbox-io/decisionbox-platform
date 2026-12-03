@@ -63,7 +63,14 @@ function glossFor(band: string): string {
   return BAND_SENTENCE[band] ?? NOT_CONFIRMED_GLOSS;
 }
 
-const META: Record<string, ConfidenceMeta> = {
+// Typed as a Record over the API's own union, NOT `Record<string, …>`. That
+// is what makes `Object.keys(META)` below genuinely exhaustive: a band added
+// to the union in lib/api.ts fails tsc HERE until it is given an entry, and
+// source files are typechecked even though test files are not (tsconfig
+// excludes __tests__, and jest strips types). The cast on the exported list
+// was unchecked before, so a band could reach the UI as "Unknown" with every
+// guard still green.
+const META: Record<ConfidenceBand, ConfidenceMeta> = {
   high: {
     label: 'High confidence',
     short: 'High',
@@ -114,7 +121,7 @@ export const CONFIDENCE_BANDS = Object.keys(META) as ConfidenceBand[];
 
 export function confidenceMeta(band: string | undefined): ConfidenceMeta {
   if (!band) return FALLBACK;
-  return META[band] ?? FALLBACK;
+  return META[band as ConfidenceBand] ?? FALLBACK;
 }
 
 // formatScore renders a score as a whole percentage, which is how every other
