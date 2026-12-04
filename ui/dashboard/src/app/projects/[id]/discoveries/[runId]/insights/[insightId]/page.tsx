@@ -215,8 +215,12 @@ export default function InsightDetailPage() {
           <Title order={2}>{insight.name}</Title>
         </Group>
         <Group gap="xs">
+          {/* No driver figure: it is already in the hover, and under the
+              badge it read as a second score rather than as the measurement
+              the band came from. The "not quantified" marker is not a figure
+              and still shows. */}
           <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity}
-            analysisArea={insight.analysis_area} />
+            showDriver={false} analysisArea={insight.analysis_area} />
           <PriorityCell scoring={insight.evidence_scoring} />
           <Badge variant="outline">{insight.analysis_area}</Badge>
           {insightDatasources.map((ds) => (
@@ -280,7 +284,7 @@ export default function InsightDetailPage() {
                   its stored word marked legacy instead — nothing is
                   recalculated. */}
               <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} size="md"
-                analysisArea={insight.analysis_area} />
+                showDriver={false} analysisArea={insight.analysis_area} />
             </div>
             <div>
               <Text size="xs" c="dimmed">Confidence</Text>
