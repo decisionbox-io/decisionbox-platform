@@ -1015,6 +1015,29 @@ describe('a dense list drops the figure and keeps the baseline marker', () => {
     expect(driver).not.toHaveTextContent('$2.40M');
   });
 
+  // The marker has its own gate, used on exactly one surface: the insight
+  // page's header, a row of badges where a second line under one of them makes
+  // that item taller than its neighbours -- and where the Assessment panel
+  // below states it anyway. The default stays ON, because everywhere else a
+  // band from an area baseline must not look like a measured one.
+  it('suppresses the marker only where a surface asks', () => {
+    const scoring = shareBanded({
+      severity_driver: {
+        kind: 'baseline', quantified: false,
+        amount: { display: '$2.40M', value: 2400000 },
+      },
+    });
+    const { unmount } = wrap(
+      <SeverityCell scoring={scoring} severity="high" showDriver={false} showBaselineMarker={false} />,
+    );
+    expect(screen.queryByTestId('severity-driver')).not.toBeInTheDocument();
+    unmount();
+
+    // Default: still there, which is what keeps the lists honest.
+    wrap(<SeverityCell scoring={scoring} severity="high" showDriver={false} />);
+    expect(screen.getByTestId('severity-driver')).toHaveTextContent('not quantified');
+  });
+
   it('shows both where there is room', () => {
     const scoring = shareBanded({
       severity_driver: {

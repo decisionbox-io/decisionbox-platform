@@ -215,12 +215,18 @@ export default function InsightDetailPage() {
           <Title order={2}>{insight.name}</Title>
         </Group>
         <Group gap="xs">
-          {/* No driver figure: it is already in the hover, and under the
+          {/* The badge alone here. The figure is in the hover, and under the
               badge it read as a second score rather than as the measurement
-              the band came from. The "not quantified" marker is not a figure
-              and still shows. */}
+              the band came from.
+              The baseline marker is off too, which is the ONE surface where
+              it is: this is a row of badges, and a second line under one of
+              them makes that item taller than its neighbours -- and the
+              Assessment panel below states it, so nothing is lost. Everywhere
+              else the marker survives `showDriver={false}`, because a band
+              from an area baseline must not look like a measured one. */}
           <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity}
-            showDriver={false} analysisArea={insight.analysis_area} />
+            showDriver={false} showBaselineMarker={false}
+            analysisArea={insight.analysis_area} />
           <PriorityCell scoring={insight.evidence_scoring} />
           <Badge variant="outline">{insight.analysis_area}</Badge>
           {insightDatasources.map((ds) => (

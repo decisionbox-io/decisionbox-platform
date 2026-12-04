@@ -21,6 +21,7 @@ export function SeverityCell({
   severity,
   size = 'sm',
   showDriver = true,
+  showBaselineMarker = true,
   labelForm = 'full',
   analysisArea,
   inherited,
@@ -29,6 +30,17 @@ export function SeverityCell({
   severity: string;
   size?: 'xs' | 'sm' | 'md';
   showDriver?: boolean;
+  /**
+   * The "not quantified" marker, separately from the figure.
+   *
+   * On by default: a band taken from an area baseline must not look like one
+   * derived from re-checked figures, which is why it survives
+   * `showDriver={false}` in a list. A surface that states it ELSEWHERE can
+   * turn it off -- the insight page's header badge sits in a row of badges,
+   * where a second line under one of them makes that item taller than its
+   * neighbours, and the Assessment panel below says it anyway.
+   */
+  showBaselineMarker?: boolean;
   /** Passed to the badge: `short` drops the axis word. */
   labelForm?: 'full' | 'short';
   /** Passed through to the breakdown's weight sentence. */
@@ -42,6 +54,7 @@ export function SeverityCell({
         scoring={scoring}
         size={size}
         showDriver={showDriver}
+        showBaselineMarker={showBaselineMarker}
         labelForm={labelForm}
         analysisArea={analysisArea}
         inherited={inherited}

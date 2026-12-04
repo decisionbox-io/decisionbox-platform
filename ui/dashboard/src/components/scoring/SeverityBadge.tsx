@@ -23,6 +23,7 @@ export function SeverityBadge({
   scoring,
   size = 'sm',
   showDriver = true,
+  showBaselineMarker = true,
   labelForm = 'full',
   analysisArea,
   inherited,
@@ -32,6 +33,8 @@ export function SeverityBadge({
   // Dense surfaces can drop the driver and keep it in the breakdown; every
   // surface that has room shows it, because the number is the point.
   showDriver?: boolean;
+  /** The baseline marker, separately from the figure. See SeverityCell. */
+  showBaselineMarker?: boolean;
   /** `short` drops the axis word for a surface that already names it. */
   labelForm?: 'full' | 'short';
   /** Passed to the breakdown, which names the area an override weighted. */
@@ -68,7 +71,10 @@ export function SeverityBadge({
               marker is not a figure and is shown wherever it applies,
               because a band taken from an area baseline must not look like
               one derived from re-checked figures. */}
-          {(showDriver ? figure !== '' || unquantified : unquantified) && (
+          {(() => {
+            const marker = unquantified && showBaselineMarker;
+            return showDriver ? figure !== '' || marker : marker;
+          })() && (
             <Text
               size="xs"
               c={unquantified ? 'dimmed' : undefined}
@@ -82,7 +88,9 @@ export function SeverityBadge({
                 // was scored -- beside a recommendation that may show a
                 // numeric expected impact of its own, it reads as a statement
                 // about this row's figures.
-                unquantified ? (inherited ? 'inherited baseline' : 'not quantified') : '',
+                unquantified && showBaselineMarker
+                  ? (inherited ? 'inherited baseline' : 'not quantified')
+                  : '',
               ].filter(Boolean).join(' · ')}
             </Text>
           )}
