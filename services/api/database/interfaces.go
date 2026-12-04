@@ -163,12 +163,12 @@ type InsightRepo interface {
 	Create(ctx context.Context, insight *commonmodels.StandaloneInsight) error
 	CreateMany(ctx context.Context, insights []*commonmodels.StandaloneInsight) error
 	GetByID(ctx context.Context, id string) (*commonmodels.StandaloneInsight, error)
-	ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneInsight, error)
+	ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneInsight, error)
 	ListByDiscovery(ctx context.Context, discoveryID string) ([]*commonmodels.StandaloneInsight, error)
 	CountByProject(ctx context.Context, projectID string) (int64, error)
 	// The Filtered forms state what the three above leave implicit: marked
 	// duplicates are excluded. Handlers that expose an opt-in call these.
-	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
+	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, sort string, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
 	ListByDiscoveryFiltered(ctx context.Context, discoveryID string, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
 	CountByProjectFiltered(ctx context.Context, projectID string, f ListFilter) (int64, error)
 	UpdateEmbedding(ctx context.Context, id string, embeddingText, embeddingModel string) error
@@ -181,12 +181,12 @@ type RecommendationRepo interface {
 	Create(ctx context.Context, rec *commonmodels.StandaloneRecommendation) error
 	CreateMany(ctx context.Context, recs []*commonmodels.StandaloneRecommendation) error
 	GetByID(ctx context.Context, id string) (*commonmodels.StandaloneRecommendation, error)
-	ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneRecommendation, error)
+	ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneRecommendation, error)
 	ListByDiscovery(ctx context.Context, discoveryID string) ([]*commonmodels.StandaloneRecommendation, error)
 	CountByProject(ctx context.Context, projectID string) (int64, error)
 	// The Filtered forms state what the three above leave implicit: marked
 	// duplicates are excluded. Handlers that expose an opt-in call these.
-	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
+	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, sort string, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
 	ListByDiscoveryFiltered(ctx context.Context, discoveryID string, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
 	CountByProjectFiltered(ctx context.Context, projectID string, f ListFilter) (int64, error)
 	UpdateEmbedding(ctx context.Context, id string, embeddingText, embeddingModel string) error

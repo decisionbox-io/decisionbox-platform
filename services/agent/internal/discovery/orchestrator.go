@@ -19,7 +19,9 @@ import (
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
+	gomodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	valmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models/validation"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/scoring"
 	_ "github.com/decisionbox-io/decisionbox/libs/go-common/sources" // registers knowledge-sources context provider via init()
 	"github.com/decisionbox-io/decisionbox/libs/go-common/vectorstore"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
@@ -332,6 +334,23 @@ type Orchestrator struct {
 	calibMu           sync.Mutex
 	calibratedWindows map[string]int
 
+	// scoringCfg is the confidence engine's calibration for this run,
+	// resolved once at construction.
+	//
+	// Once per run rather than per area, because two areas of one run must
+	// never score against different cutoffs -- a run whose first half was
+	// graded on one calibration and second half on another has no meaningful
+	// ranking across it at all. It is also what the stored engine_version on
+	// each document refers to.
+	scoringCfg scoring.Config
+
+	// areaRisk is each area's risk mapping and weight override, as pinned on
+	// the run document. Keyed by area id, and read by area id rather than
+	// handed to the scorer per area, so an insight whose stored area is not
+	// the loop's own is scored against its own configuration rather than a
+	// neighbour's.
+	areaRisk map[string]gomodels.RunAreaRisk
+
 	// reasoningEnabled is the resolved model-agnostic per-project "Enable
 	// reasoning" toggle for this run (from DiscoveryOptions.ReasoningEnabled).
 	// Drives effectiveReasoning() (R3 headroom) + SetReasoning.
@@ -500,11 +519,20 @@ type OrchestratorOptions struct {
 	Language       string
 	Profile        map[string]interface{}
 	ProjectPrompts *models.ProjectPrompts
-	Datasets       []string
-	FilterField    string
-	FilterValue    string
-	LLMProvider    string
-	LLMModel       string
+	// ScoringConfig is the severity weighting pinned on this run's document
+	// at its first attempt. Nil means nothing was pinned -- a run older than
+	// the field -- and leaves every area at the engine default, which is what
+	// a run that recorded no weights was scored under.
+	//
+	// Read from here rather than from ProjectPrompts on purpose: a resume
+	// must score with the weights its run STARTED with, and the project's are
+	// whatever they have since been changed to.
+	ScoringConfig *gomodels.RunScoringConfig
+	Datasets      []string
+	FilterField   string
+	FilterValue   string
+	LLMProvider   string
+	LLMModel      string
 	// LLMConfig is the project's LLM provider config (project.LLM.Config),
 	// carrying the max_input_tokens / max_output_tokens operator overrides used
 	// when budgeting output against the model window. Optional.
@@ -812,7 +840,34 @@ func NewOrchestrator(opts OrchestratorOptions) *Orchestrator {
 		warehouses:                   opts.Warehouses,
 		runStepIndex:                 opts.RunStepIndex,
 		runID:                        opts.RunID,
+		scoringCfg:                   runScoringConfig(opts.ScoringConfig),
+		areaRisk:                     runAreaRisk(opts.ScoringConfig),
 	}
+}
+
+// runScoringConfig is this build's calibration with the run's pinned category
+// weights folded into it.
+//
+// The weights are taken from the pin verbatim rather than re-resolved from the
+// project, because the pin IS the resolution: whichever attempt wrote it ran
+// scoring.ResolveSeverity over the project as it stood then, and re-doing that
+// here is precisely what a resume must not do.
+func runScoringConfig(pinned *gomodels.RunScoringConfig) scoring.Config {
+	cfg := scoring.DefaultConfig()
+	if pinned != nil && len(pinned.CategoryWeights) > 0 {
+		cfg.Severity.CategoryWeights = pinned.CategoryWeights
+	}
+	return cfg
+}
+
+// runAreaRisk is the per-area half of the same pin. Nil for a run that pinned
+// nothing, which leaves every lookup empty and every area at the default
+// weight with no flags.
+func runAreaRisk(pinned *gomodels.RunScoringConfig) map[string]gomodels.RunAreaRisk {
+	if pinned == nil {
+		return nil
+	}
+	return pinned.Areas
 }
 
 // DiscoveryOptions configures a discovery run.
@@ -1929,6 +1984,32 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		// it means the label survives whatever the model wrote.
 		attachSourceQuality(insights, stepByID)
 
+		// Derive every insight's grade from the evidence the run produced --
+		// the verdict its claims earned and the figures Go re-checked -- and
+		// throw away whatever confidence, severity and risk score the model
+		// wrote.
+		//
+		// Here, and not anywhere later, for two reasons that pull in opposite
+		// directions and meet at this line. After attachSourceQuality,
+		// because one of the deductions reads the caveat it attaches. And
+		// before checkpointAnalysisArea below, because a completed area is
+		// restored with `continue` at the top of this loop and never re-enters
+		// the body -- so a score computed after that write would be absent
+		// from every restored area, on every resumed run. The scored insights
+		// ride inside the checkpoint's own step, which needs no schema change.
+		//
+		// The currency plan is the run's own, built once before this loop:
+		// which of an insight's amounts the severity axis may compare depends
+		// on which datasource each was read from.
+		writer := o.figureWriter()
+		scoreInsights(insights, scoringContext{
+			cfg:        o.scoringCfg,
+			areaRisk:   o.areaRisk,
+			currencies: currencies,
+			stepByID:   stepByID,
+			writer:     &writer,
+		})
+
 		// Provenance of what ships: declared claims with their verdicts, then one
 		// line per insight naming the steps it cited.
 		//
@@ -2284,6 +2365,18 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		if recsRestored {
 			reidentifyRestoredRecommendations(recommendations, recValidationResults)
 		}
+
+		// And the recommendation side of the same derivation: confidence from
+		// each recommendation's OWN verdict, severity inherited from the
+		// insights it cites. After the remint because a restored
+		// recommendation's ids are only safe from this point, and after
+		// validation because the verdict is what it scores.
+		//
+		// allInsights rather than one area's slice: a recommendation can cite
+		// any insight of the run, and a citation this lookup misses is a
+		// recommendation that inherits a lower severity than the finding it
+		// addresses.
+		scoreRecommendations(recommendations, allInsights, o.scoringCfg)
 	}
 
 	// Phase 6: Update project context with discovered patterns
@@ -2697,7 +2790,6 @@ type recommenderInsight struct {
 	Severity      string                      `json:"severity"`
 	AffectedCount int                         `json:"affected_count"`
 	RiskScore     float64                     `json:"risk_score"`
-	Confidence    float64                     `json:"confidence"`
 	Metrics       map[string]interface{}      `json:"metrics,omitempty"`
 	Indicators    []string                    `json:"indicators,omitempty"`
 	TargetSegment string                      `json:"target_segment,omitempty"`
@@ -2726,7 +2818,6 @@ func (w figureWriter) insightsForRecommenderPrompt(insights []models.Insight) []
 			Severity:      in.Severity,
 			AffectedCount: in.AffectedCount,
 			RiskScore:     in.RiskScore,
-			Confidence:    in.Confidence,
 			Metrics:       in.Metrics,
 			Indicators:    in.Indicators,
 			TargetSegment: in.TargetSegment,
