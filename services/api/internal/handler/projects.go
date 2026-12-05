@@ -637,6 +637,15 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		if !h.rejectPackShapeMismatch(r.Context(), w, existing.Domain, incoming.Warehouse) {
 			return
 		}
+		// The datasource's own prompts are its playbook, edited through the
+		// prompts routes. A datasource edit that does not send them keeps them;
+		// one that changes them needs playbook.edit, as those routes do.
+		if incoming.Warehouse.Prompts == nil {
+			incoming.Warehouse.Prompts = existing.Warehouse.Prompts
+		} else if !reflect.DeepEqual(incoming.Warehouse.Prompts, existing.Warehouse.Prompts) && !mayChangePlaybook(r) {
+			writeError(w, http.StatusForbidden, "changing the playbook needs the playbook.edit permission")
+			return
+		}
 		existing.Warehouse = incoming.Warehouse
 	}
 	if incoming.LLM.Provider != "" {
@@ -649,11 +658,9 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		// The prompts are the project's playbook. Changing them here needs the
 		// same permission as the prompts route, or this would be a way round it;
 		// resending them unchanged needs nothing more than this route does.
-		if !reflect.DeepEqual(incoming.Prompts, existing.Prompts) {
-			if u, ok := auth.FromContext(r.Context()); ok && u != nil && !auth.Allows(u, auth.PermPlaybookEdit, "member") {
-				writeError(w, http.StatusForbidden, "changing the playbook needs the playbook.edit permission")
-				return
-			}
+		if !reflect.DeepEqual(incoming.Prompts, existing.Prompts) && !mayChangePlaybook(r) {
+			writeError(w, http.StatusForbidden, "changing the playbook needs the playbook.edit permission")
+			return
 		}
 		existing.Prompts = incoming.Prompts
 	}
@@ -1053,4 +1060,16 @@ func rejectAnchoringPromotion(w http.ResponseWriter, whs []models.WarehouseConfi
 		}
 	}
 	return true
+}
+
+// mayChangePlaybook reports whether the caller may change a project's playbook
+// (its prompts and analysis areas) — the decision the prompts route's
+// playbook.edit gate makes. A request without a principal is off the auth
+// chain (tests, internal mounts) and is not refused here.
+func mayChangePlaybook(r *http.Request) bool {
+	u, ok := auth.FromContext(r.Context())
+	if !ok || u == nil {
+		return true
+	}
+	return auth.Allows(u, auth.PermPlaybookEdit, "member")
 }

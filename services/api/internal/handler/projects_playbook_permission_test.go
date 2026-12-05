@@ -70,3 +70,58 @@ func TestProjectUpdate_ChangingPromptsNeedsPlaybookEdit(t *testing.T) {
 		}
 	})
 }
+
+// A single-warehouse project's datasource carries its own prompts. Saving the
+// datasource settings (which do not send them) keeps them; changing them
+// through this route needs playbook.edit.
+func TestProjectUpdate_DatasourcePromptsAreThePlaybook(t *testing.T) {
+	auth.RegisterPermissionResolver(passThroughResolver{})
+	t.Cleanup(func() { auth.RegisterPermissionResolver(nil) })
+
+	put := func(h *ProjectsHandler, id, body string, perms ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/projects/"+id, strings.NewReader(body))
+		req.SetPathValue("id", id)
+		req = req.WithContext(auth.WithUser(req.Context(), &auth.UserPrincipal{Sub: "u", Roles: []string{"member"}, Permissions: perms}))
+		w := httptest.NewRecorder()
+		h.Update(w, req)
+		return w
+	}
+	seed := func(t *testing.T) (*ProjectsHandler, *mockProjectRepo, *models.Project) {
+		h, repo := projectWeightsHandler(t)
+		p := seedWeightedProject(t, repo, nil)
+		p.Warehouse.Prompts = &models.ProjectPrompts{Exploration: "ds", Recommendations: "r", BaseContext: "b"}
+		repo.projects[p.ID] = p
+		return h, repo, p
+	}
+	settingsOnly := `{"warehouse":{"provider":"bigquery","datasets":["d2"]}}`
+	withPrompts := `{"warehouse":{"provider":"bigquery","datasets":["d1"],"prompts":{"exploration":"changed","recommendations":"r","base_context":"b"}}}`
+
+	t.Run("saving datasource settings keeps its prompts", func(t *testing.T) {
+		h, repo, p := seed(t)
+		if w := put(h, p.ID, settingsOnly, auth.PermProjectEdit); w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body = %s", w.Code, w.Body.String())
+		}
+		got := repo.projects[p.ID].Warehouse
+		if got.Prompts == nil || got.Prompts.Exploration != "ds" || got.Datasets[0] != "d2" {
+			t.Errorf("warehouse = %+v, want the new datasets and the old prompts", got)
+		}
+	})
+	t.Run("changing them without playbook.edit is refused", func(t *testing.T) {
+		h, repo, p := seed(t)
+		if w := put(h, p.ID, withPrompts, auth.PermProjectEdit); w.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403; body = %s", w.Code, w.Body.String())
+		}
+		if repo.projects[p.ID].Warehouse.Prompts.Exploration != "ds" {
+			t.Error("the datasource prompts changed despite the refusal")
+		}
+	})
+	t.Run("changing them with playbook.edit is allowed", func(t *testing.T) {
+		h, repo, p := seed(t)
+		if w := put(h, p.ID, withPrompts, auth.PermProjectEdit, auth.PermPlaybookEdit); w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body = %s", w.Code, w.Body.String())
+		}
+		if repo.projects[p.ID].Warehouse.Prompts.Exploration != "changed" {
+			t.Error("the datasource prompts did not change")
+		}
+	})
+}
