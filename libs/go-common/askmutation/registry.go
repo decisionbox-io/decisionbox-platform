@@ -73,6 +73,10 @@ type Tool struct {
 	Description string
 	// InputSchema is a JSON Schema object describing the tool's input.
 	InputSchema map[string]any
+	// Permission is the permission a caller must hold for the loop to offer
+	// this tool, on a turn that carries the caller's resolved permissions.
+	// Empty: any caller allowed to write may use it.
+	Permission string
 	// Run executes the tool.
 	Run Executor
 }

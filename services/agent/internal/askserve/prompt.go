@@ -114,8 +114,12 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 // the loop withholds the `answer` tool until at least one query/lookup/search
 // has run, so grounding is enforced structurally rather than by prose. The
 // prose here is guidance, not a hard gate.
-func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled, mutationsAvailable bool, seed *SeedContext) string {
+//
+// mutations is the set of write tools offered to this caller (nil when none):
+// only those are described, so a tool the caller may not use is never named.
+func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, mutations []MutationTool, seed *SeedContext) string {
 	var b strings.Builder
+	mutationsAvailable := len(mutationDefs(mutations)) > 0
 
 	shapes := routing.shapes()
 
@@ -171,7 +175,7 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 		b.WriteString("- render_chart: chart a prior query result (offered once a query has run). The chart data must be an exact projection of that query's preview.\n")
 	}
 	if mutationsAvailable {
-		for _, mt := range rt.MutationTools {
+		for _, mt := range mutations {
 			// mutationDefs drops reserved (built-in-shadowing) names from the offered
 			// tool set; skip them here too so the prompt only describes tools that are
 			// actually callable — otherwise a reserved name reads as a write tool while
