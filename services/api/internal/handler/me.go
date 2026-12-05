@@ -39,16 +39,20 @@ func Me(w http.ResponseWriter, r *http.Request) {
 	// surfaced here under an explicit field. On community (no resolver)
 	// HierarchyRoles() falls back to the genuine built-in roles — no change.
 	writeJSON(w, http.StatusOK, meResponse{
-		UserPrincipal:  user,
-		EffectiveRoles: user.HierarchyRoles(),
+		UserPrincipal:       user,
+		EffectiveRoles:      user.HierarchyRoles(),
+		PermissionsEnforced: auth.HasPermissionResolver(),
 	})
 }
 
 // meResponse augments the principal with its resolved effective role tiers for
 // the client. Embedding promotes every UserPrincipal field (with its own JSON
-// tags); the added field carries the tiers the principal's EffectiveRoles
-// (json:"-") holds internally.
+// tags); the added fields carry the tiers the principal's EffectiveRoles
+// (json:"-") holds internally, and whether `permissions` is what the API gates
+// on (a PermissionResolver is registered) or the role tier still decides — so
+// the dashboard reads the same authority the API enforces.
 type meResponse struct {
 	*auth.UserPrincipal
-	EffectiveRoles []string `json:"effective_roles,omitempty"`
+	EffectiveRoles      []string `json:"effective_roles,omitempty"`
+	PermissionsEnforced bool     `json:"permissions_enforced"`
 }

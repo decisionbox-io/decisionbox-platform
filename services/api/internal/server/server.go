@@ -181,6 +181,19 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	member := auth.RequireRole("member")
 	admin := auth.RequireRole("admin")
 
+	// Permission gates for the routes that belong to a permission. With a
+	// registered PermissionResolver the permission decides; without one, the
+	// tier named here does, which is the tier each route had before. Routes
+	// that belong to no permission keep the plain tier gates above.
+	canView := auth.RequirePermission(auth.PermProjectView, "viewer")
+	canAsk := auth.RequirePermission(auth.PermAskQuery, "viewer")
+	canGiveFeedback := auth.RequirePermission(auth.PermFeedbackGive, "viewer")
+	canCreateProject := auth.RequirePermission(auth.PermProjectCreate, "member")
+	canEditProject := auth.RequirePermission(auth.PermProjectEdit, "member")
+	canRunDiscovery := auth.RequirePermission(auth.PermDiscoveryRun, "member")
+	canDeleteProject := auth.RequirePermission(auth.PermProjectDelete, "admin")
+	canManageSettings := auth.RequirePermission(auth.PermSettingsManage, "admin")
+
 	withRole := func(mw func(http.Handler) http.Handler, fn http.HandlerFunc) http.HandlerFunc {
 		wrapped := mw(fn)
 		return wrapped.ServeHTTP
@@ -220,8 +233,8 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	// Providers — viewer
 	mux.HandleFunc("GET /api/v1/providers/llm", withRole(viewer, providers.ListLLMProviders))
 	mux.HandleFunc("POST /api/v1/providers/llm/{id}/models/live", withRole(viewer, providers.ListLiveLLMModels))
-	mux.HandleFunc("POST /api/v1/projects/{id}/providers/llm/models/live", withRole(viewer, providers.ListLiveLLMModelsForProject))
-	mux.HandleFunc("GET /api/v1/projects/{id}/llm/extended-models", withRole(viewer, providers.ListExtendedLLMModels))
+	mux.HandleFunc("POST /api/v1/projects/{id}/providers/llm/models/live", withRole(canView, providers.ListLiveLLMModelsForProject))
+	mux.HandleFunc("GET /api/v1/projects/{id}/llm/extended-models", withRole(canView, providers.ListExtendedLLMModels))
 	// The layer vocabulary as data (per-layer models, #407), so the dashboard
 	// holds no copy of the list and a layer added server-side shows up in the
 	// UI without a front-end release.
@@ -229,16 +242,16 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	mux.HandleFunc("GET /api/v1/providers/warehouse", withRole(viewer, providers.ListWarehouseProviders))
 	mux.HandleFunc("GET /api/v1/providers/embedding", withRole(viewer, providers.ListEmbeddingProviders))
 	mux.HandleFunc("POST /api/v1/providers/embedding/{id}/models/live", withRole(viewer, providers.ListLiveEmbeddingModels))
-	mux.HandleFunc("POST /api/v1/projects/{id}/providers/embedding/models/live", withRole(viewer, providers.ListLiveEmbeddingModelsForProject))
+	mux.HandleFunc("POST /api/v1/projects/{id}/providers/embedding/models/live", withRole(canView, providers.ListLiveEmbeddingModelsForProject))
 
 	// Domain packs — viewer for read, admin for write
 	mux.HandleFunc("GET /api/v1/domain-packs", withRole(viewer, domainPacks.List))
 	mux.HandleFunc("GET /api/v1/domain-packs/{slug}/export", withRole(viewer, domainPacks.Export))
 	mux.HandleFunc("GET /api/v1/domain-packs/{slug}", withRole(viewer, domainPacks.Get))
-	mux.HandleFunc("POST /api/v1/domain-packs/import", withRole(admin, domainPacks.Import))
-	mux.HandleFunc("POST /api/v1/domain-packs", withRole(admin, domainPacks.Create))
-	mux.HandleFunc("PUT /api/v1/domain-packs/{slug}", withRole(admin, domainPacks.Update))
-	mux.HandleFunc("DELETE /api/v1/domain-packs/{slug}", withRole(admin, domainPacks.Delete))
+	mux.HandleFunc("POST /api/v1/domain-packs/import", withRole(canManageSettings, domainPacks.Import))
+	mux.HandleFunc("POST /api/v1/domain-packs", withRole(canManageSettings, domainPacks.Create))
+	mux.HandleFunc("PUT /api/v1/domain-packs/{slug}", withRole(canManageSettings, domainPacks.Update))
+	mux.HandleFunc("DELETE /api/v1/domain-packs/{slug}", withRole(canManageSettings, domainPacks.Delete))
 
 	// Domains — viewer (backward-compatible endpoints for project creation flow)
 	mux.HandleFunc("GET /api/v1/domains", withRole(viewer, domains.ListDomains))
@@ -247,68 +260,68 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	mux.HandleFunc("GET /api/v1/domains/{domain}/categories/{category}/areas", withRole(viewer, domains.GetAnalysisAreas))
 
 	// Projects — viewer for read, member for write, admin for delete
-	mux.HandleFunc("POST /api/v1/projects", withRole(member, projects.Create))
-	mux.HandleFunc("GET /api/v1/projects", withRole(viewer, projects.List))
-	mux.HandleFunc("GET /api/v1/projects/{id}", withRole(viewer, projects.Get))
+	mux.HandleFunc("POST /api/v1/projects", withRole(canCreateProject, projects.Create))
+	mux.HandleFunc("GET /api/v1/projects", withRole(canView, projects.List))
+	mux.HandleFunc("GET /api/v1/projects/{id}", withRole(canView, projects.Get))
 	// The per-layer LLM configuration for the settings page, seeded from the
 	// legacy fields when the project has never been configured. Separate from
 	// GET /projects/{id} so a client that round-trips the project document
 	// into a PUT cannot silently configure it and skip the review the
 	// configuration gate exists to force.
-	mux.HandleFunc("GET /api/v1/projects/{id}/llm/config", withRole(viewer, projects.GetProjectLLMConfig))
-	mux.HandleFunc("PUT /api/v1/projects/{id}", withRole(member, projects.Update))
-	mux.HandleFunc("DELETE /api/v1/projects/{id}", withRole(admin, projects.Delete))
+	mux.HandleFunc("GET /api/v1/projects/{id}/llm/config", withRole(canView, projects.GetProjectLLMConfig))
+	mux.HandleFunc("PUT /api/v1/projects/{id}", withRole(canEditProject, projects.Update))
+	mux.HandleFunc("DELETE /api/v1/projects/{id}", withRole(canDeleteProject, projects.Delete))
 
 	// Schema-index lifecycle — viewer for status, member for retry/reindex
-	mux.HandleFunc("GET /api/v1/projects/{id}/schema-index/status", withRole(viewer, schemaIndex.GetStatus))
-	mux.HandleFunc("GET /api/v1/projects/{id}/schema-index/runs", withRole(viewer, schemaIndex.ListRuns))
-	mux.HandleFunc("GET /api/v1/projects/{id}/schema-index/logs", withRole(viewer, schemaIndex.ListLogs))
-	mux.HandleFunc("POST /api/v1/projects/{id}/schema-index/retry", withRole(member, schemaIndex.Retry))
-	mux.HandleFunc("POST /api/v1/projects/{id}/schema-index/cancel", withRole(member, schemaIndex.Cancel))
-	mux.HandleFunc("POST /api/v1/projects/{id}/schema-index/invalidate-cache", withRole(member, schemaIndex.InvalidateCache))
-	mux.HandleFunc("GET /api/v1/projects/{id}/schema-index/cache-info", withRole(viewer, schemaIndex.GetCacheInfo))
-	mux.HandleFunc("GET /api/v1/projects/{id}/schema-cache/tables", withRole(viewer, schemaIndex.ListCachedTables))
-	mux.HandleFunc("POST /api/v1/projects/{id}/reindex", withRole(member, schemaIndex.Reindex))
+	mux.HandleFunc("GET /api/v1/projects/{id}/schema-index/status", withRole(canView, schemaIndex.GetStatus))
+	mux.HandleFunc("GET /api/v1/projects/{id}/schema-index/runs", withRole(canView, schemaIndex.ListRuns))
+	mux.HandleFunc("GET /api/v1/projects/{id}/schema-index/logs", withRole(canView, schemaIndex.ListLogs))
+	mux.HandleFunc("POST /api/v1/projects/{id}/schema-index/retry", withRole(canEditProject, schemaIndex.Retry))
+	mux.HandleFunc("POST /api/v1/projects/{id}/schema-index/cancel", withRole(canEditProject, schemaIndex.Cancel))
+	mux.HandleFunc("POST /api/v1/projects/{id}/schema-index/invalidate-cache", withRole(canEditProject, schemaIndex.InvalidateCache))
+	mux.HandleFunc("GET /api/v1/projects/{id}/schema-index/cache-info", withRole(canView, schemaIndex.GetCacheInfo))
+	mux.HandleFunc("GET /api/v1/projects/{id}/schema-cache/tables", withRole(canView, schemaIndex.ListCachedTables))
+	mux.HandleFunc("POST /api/v1/projects/{id}/reindex", withRole(canEditProject, schemaIndex.Reindex))
 
 	// Schema editor — viewer for read (browse tables + audit trail), member for
 	// edit/delete (blurb rewrites, column/table removals). Manual edits are
 	// ephemeral (wiped by the next re-index) but recorded in the audit trail.
-	mux.HandleFunc("GET /api/v1/projects/{id}/schema-editor/tables", withRole(viewer, schemaEditor.ListTables))
-	mux.HandleFunc("PUT /api/v1/projects/{id}/schema-editor/tables", withRole(member, schemaEditor.UpdateTable))
-	mux.HandleFunc("DELETE /api/v1/projects/{id}/schema-editor/tables", withRole(member, schemaEditor.DeleteTable))
-	mux.HandleFunc("GET /api/v1/projects/{id}/schema-editor/edits", withRole(viewer, schemaEditor.ListEdits))
+	mux.HandleFunc("GET /api/v1/projects/{id}/schema-editor/tables", withRole(canView, schemaEditor.ListTables))
+	mux.HandleFunc("PUT /api/v1/projects/{id}/schema-editor/tables", withRole(canEditProject, schemaEditor.UpdateTable))
+	mux.HandleFunc("DELETE /api/v1/projects/{id}/schema-editor/tables", withRole(canEditProject, schemaEditor.DeleteTable))
+	mux.HandleFunc("GET /api/v1/projects/{id}/schema-editor/edits", withRole(canView, schemaEditor.ListEdits))
 
 	// Prompts — viewer for read, member for write
-	mux.HandleFunc("GET /api/v1/projects/{id}/prompts", withRole(viewer, handler.GetPrompts(projectRepo, domainPackRepo)))
-	mux.HandleFunc("PUT /api/v1/projects/{id}/prompts", withRole(member, handler.UpdatePrompts(projectRepo)))
+	mux.HandleFunc("GET /api/v1/projects/{id}/prompts", withRole(canView, handler.GetPrompts(projectRepo, domainPackRepo)))
+	mux.HandleFunc("PUT /api/v1/projects/{id}/prompts", withRole(canEditProject, handler.UpdatePrompts(projectRepo)))
 
 	// Discoveries — member for trigger, viewer for read
-	mux.HandleFunc("POST /api/v1/projects/{id}/discover", withRole(member, discoveries.TriggerDiscovery))
-	mux.HandleFunc("GET /api/v1/projects/{id}/discoveries", withRole(viewer, discoveries.List))
-	mux.HandleFunc("GET /api/v1/projects/{id}/discoveries/latest", withRole(viewer, discoveries.GetLatest))
-	mux.HandleFunc("GET /api/v1/projects/{id}/discoveries/{date}", withRole(viewer, discoveries.GetByDate))
-	mux.HandleFunc("GET /api/v1/projects/{id}/status", withRole(viewer, discoveries.GetStatus))
+	mux.HandleFunc("POST /api/v1/projects/{id}/discover", withRole(canRunDiscovery, discoveries.TriggerDiscovery))
+	mux.HandleFunc("GET /api/v1/projects/{id}/discoveries", withRole(canView, discoveries.List))
+	mux.HandleFunc("GET /api/v1/projects/{id}/discoveries/latest", withRole(canView, discoveries.GetLatest))
+	mux.HandleFunc("GET /api/v1/projects/{id}/discoveries/{date}", withRole(canView, discoveries.GetByDate))
+	mux.HandleFunc("GET /api/v1/projects/{id}/status", withRole(canView, discoveries.GetStatus))
 
 	// Single discovery by ID
-	mux.HandleFunc("GET /api/v1/discoveries/{id}", withRole(viewer, discoveries.GetDiscoveryByID))
+	mux.HandleFunc("GET /api/v1/discoveries/{id}", withRole(canView, discoveries.GetDiscoveryByID))
 
 	// Runs — viewer for read, admin for cancel
-	mux.HandleFunc("GET /api/v1/runs/{runId}", withRole(viewer, discoveries.GetRun))
-	mux.HandleFunc("GET /api/v1/runs/{runId}/debug-logs", withRole(viewer, discoveries.GetDebugLogs))
-	mux.HandleFunc("GET /api/v1/runs/{runId}/steps", withRole(viewer, discoveries.ListRunSteps))
-	mux.HandleFunc("GET /api/v1/discoveries/{id}/exploration-steps", withRole(viewer, discoveries.ListExplorationSteps))
-	mux.HandleFunc("GET /api/v1/discoveries/{id}/analysis-steps", withRole(viewer, discoveries.ListAnalysisSteps))
-	mux.HandleFunc("GET /api/v1/discoveries/{id}/validation-results", withRole(viewer, discoveries.ListValidationResults))
-	mux.HandleFunc("GET /api/v1/discoveries/{id}/recommendation-log", withRole(viewer, discoveries.GetRecommendationLog))
+	mux.HandleFunc("GET /api/v1/runs/{runId}", withRole(canView, discoveries.GetRun))
+	mux.HandleFunc("GET /api/v1/runs/{runId}/debug-logs", withRole(canView, discoveries.GetDebugLogs))
+	mux.HandleFunc("GET /api/v1/runs/{runId}/steps", withRole(canView, discoveries.ListRunSteps))
+	mux.HandleFunc("GET /api/v1/discoveries/{id}/exploration-steps", withRole(canView, discoveries.ListExplorationSteps))
+	mux.HandleFunc("GET /api/v1/discoveries/{id}/analysis-steps", withRole(canView, discoveries.ListAnalysisSteps))
+	mux.HandleFunc("GET /api/v1/discoveries/{id}/validation-results", withRole(canView, discoveries.ListValidationResults))
+	mux.HandleFunc("GET /api/v1/discoveries/{id}/recommendation-log", withRole(canView, discoveries.GetRecommendationLog))
 	// member, matching POST .../discover: resume starts work rather than
 	// destroying it. Cancel stays admin.
-	mux.HandleFunc("POST /api/v1/runs/{runId}/resume", withRole(member, discoveries.ResumeRun))
+	mux.HandleFunc("POST /api/v1/runs/{runId}/resume", withRole(canRunDiscovery, discoveries.ResumeRun))
 	// member as well, and for the sharper half of the same reason: pause
 	// PRESERVES work. It is the non-destructive stop — the run keeps its
 	// checkpoints and can be resumed — so gating it behind admin while cancel
 	// is also admin would leave a member with no way to stop a run except the
 	// one that throws it away.
-	mux.HandleFunc("POST /api/v1/runs/{runId}/pause", withRole(member, discoveries.PauseRun))
+	mux.HandleFunc("POST /api/v1/runs/{runId}/pause", withRole(canRunDiscovery, discoveries.PauseRun))
 	mux.HandleFunc("DELETE /api/v1/runs/{runId}", withRole(admin, discoveries.CancelRun))
 	// admin, matching cancel: discard throws away the checkpoints an operator
 	// could still have resumed from, and nothing undoes it.
@@ -316,10 +329,10 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 
 	// Manual validation — enqueue / cancel / list.
 	// member role for enqueue + cancel (write-side); viewer for list.
-	mux.HandleFunc("POST /api/v1/discoveries/{did}/insights/{iid}/validate", withRole(member, validationJobs.ValidateInsight))
-	mux.HandleFunc("POST /api/v1/discoveries/{did}/recommendations/{rid}/validate", withRole(member, validationJobs.ValidateRecommendation))
-	mux.HandleFunc("POST /api/v1/validation-jobs/{jid}/cancel", withRole(member, validationJobs.Cancel))
-	mux.HandleFunc("GET /api/v1/discoveries/{did}/validation-jobs", withRole(viewer, validationJobs.ListByDoc))
+	mux.HandleFunc("POST /api/v1/discoveries/{did}/insights/{iid}/validate", withRole(canRunDiscovery, validationJobs.ValidateInsight))
+	mux.HandleFunc("POST /api/v1/discoveries/{did}/recommendations/{rid}/validate", withRole(canRunDiscovery, validationJobs.ValidateRecommendation))
+	mux.HandleFunc("POST /api/v1/validation-jobs/{jid}/cancel", withRole(canRunDiscovery, validationJobs.Cancel))
+	mux.HandleFunc("GET /api/v1/discoveries/{did}/validation-jobs", withRole(canView, validationJobs.ListByDoc))
 
 	// Feedback — viewer throughout, except deleting someone ELSE's rating.
 	//
@@ -333,9 +346,9 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	// Withdraw is addressed by TARGET, not by row id, and deletes by a key
 	// that carries the author — so a viewer cannot reach anyone else's.
 	// DELETE /feedback/{id} stays admin: that is the one that CAN.
-	mux.HandleFunc("POST /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.Submit))
-	mux.HandleFunc("GET /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.List))
-	mux.HandleFunc("DELETE /api/v1/discoveries/{runId}/feedback", withRole(viewer, feedback.Withdraw))
+	mux.HandleFunc("POST /api/v1/discoveries/{runId}/feedback", withRole(canGiveFeedback, feedback.Submit))
+	mux.HandleFunc("GET /api/v1/discoveries/{runId}/feedback", withRole(canView, feedback.List))
+	mux.HandleFunc("DELETE /api/v1/discoveries/{runId}/feedback", withRole(canGiveFeedback, feedback.Withdraw))
 	// The un-aggregated read, admin-only: it names every reader and carries
 	// their free text, and it is how an admin learns the id of the row the
 	// delete below addresses.
@@ -343,15 +356,15 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	mux.HandleFunc("DELETE /api/v1/feedback/{id}", withRole(admin, feedback.Delete))
 
 	// Search — viewer
-	mux.HandleFunc("POST /api/v1/projects/{id}/search", withRole(viewer, search.Search))
-	mux.HandleFunc("POST /api/v1/search", withRole(viewer, search.CrossProjectSearch))
+	mux.HandleFunc("POST /api/v1/projects/{id}/search", withRole(canView, search.Search))
+	mux.HandleFunc("POST /api/v1/search", withRole(canView, search.CrossProjectSearch))
 	// /ask defers to a registered override (e.g. an agentic plugin) when
 	// one is set; otherwise the community RAG handler runs. The override
 	// slot is read at request time so plugins can register at any point
 	// during startup, including from init() before Run() builds the mux.
-	mux.HandleFunc("POST /api/v1/projects/{id}/ask", withRole(viewer, askWithOverride(search.Ask)))
-	mux.HandleFunc("GET /api/v1/projects/{id}/ask/sessions", withRole(viewer, search.ListAskSessions))
-	mux.HandleFunc("GET /api/v1/projects/{id}/ask/sessions/{sessionId}", withRole(viewer, search.GetAskSession))
+	mux.HandleFunc("POST /api/v1/projects/{id}/ask", withRole(canAsk, askWithOverride(search.Ask)))
+	mux.HandleFunc("GET /api/v1/projects/{id}/ask/sessions", withRole(canAsk, search.ListAskSessions))
+	mux.HandleFunc("GET /api/v1/projects/{id}/ask/sessions/{sessionId}", withRole(canAsk, search.GetAskSession))
 	// Viewer, not admin: the handler deletes by a key that carries the owner, so
 	// the tier gate only has to admit someone who could own a conversation. It
 	// used to be admin, which meant an admin could throw away anyone's
@@ -359,25 +372,25 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	// Rename, like delete: viewer at the route so a user who can only be a
 	// viewer can still manage their own conversation. The handler scopes on
 	// the (project, owner, id) key, so a viewer cannot touch anyone else's.
-	mux.HandleFunc("PATCH /api/v1/projects/{id}/ask/sessions/{sessionId}", withRole(viewer, search.RenameAskSession))
-	mux.HandleFunc("DELETE /api/v1/projects/{id}/ask/sessions/{sessionId}", withRole(viewer, search.DeleteAskSession))
-	mux.HandleFunc("GET /api/v1/projects/{id}/search/history", withRole(viewer, search.ListHistory))
+	mux.HandleFunc("PATCH /api/v1/projects/{id}/ask/sessions/{sessionId}", withRole(canAsk, search.RenameAskSession))
+	mux.HandleFunc("DELETE /api/v1/projects/{id}/ask/sessions/{sessionId}", withRole(canAsk, search.DeleteAskSession))
+	mux.HandleFunc("GET /api/v1/projects/{id}/search/history", withRole(canView, search.ListHistory))
 
 	// Insights & Recommendations — viewer
-	mux.HandleFunc("GET /api/v1/projects/{id}/insights", withRole(viewer, insights.List))
-	mux.HandleFunc("GET /api/v1/projects/{id}/insights/{insightId}", withRole(viewer, insights.Get))
-	mux.HandleFunc("GET /api/v1/projects/{id}/recommendations", withRole(viewer, recommendations.List))
-	mux.HandleFunc("GET /api/v1/projects/{id}/recommendations/{recId}", withRole(viewer, recommendations.Get))
+	mux.HandleFunc("GET /api/v1/projects/{id}/insights", withRole(canView, insights.List))
+	mux.HandleFunc("GET /api/v1/projects/{id}/insights/{insightId}", withRole(canView, insights.Get))
+	mux.HandleFunc("GET /api/v1/projects/{id}/recommendations", withRole(canView, recommendations.List))
+	mux.HandleFunc("GET /api/v1/projects/{id}/recommendations/{recId}", withRole(canView, recommendations.Get))
 
 	// Bookmark lists — viewer for read, member for write
 	mux.HandleFunc("POST /api/v1/projects/{id}/lists", withRole(member, lists.Create))
-	mux.HandleFunc("GET /api/v1/projects/{id}/lists", withRole(viewer, lists.List))
-	mux.HandleFunc("GET /api/v1/projects/{id}/lists/{listId}", withRole(viewer, lists.Get))
+	mux.HandleFunc("GET /api/v1/projects/{id}/lists", withRole(canView, lists.List))
+	mux.HandleFunc("GET /api/v1/projects/{id}/lists/{listId}", withRole(canView, lists.Get))
 	mux.HandleFunc("PATCH /api/v1/projects/{id}/lists/{listId}", withRole(member, lists.Update))
 	mux.HandleFunc("DELETE /api/v1/projects/{id}/lists/{listId}", withRole(member, lists.Delete))
 	mux.HandleFunc("POST /api/v1/projects/{id}/lists/{listId}/items", withRole(member, lists.AddBookmark))
 	mux.HandleFunc("DELETE /api/v1/projects/{id}/lists/{listId}/items/{bookmarkId}", withRole(member, lists.RemoveBookmark))
-	mux.HandleFunc("GET /api/v1/projects/{id}/bookmarks", withRole(viewer, lists.ListsContaining))
+	mux.HandleFunc("GET /api/v1/projects/{id}/bookmarks", withRole(canView, lists.ListsContaining))
 
 	// Read marks — viewer throughout, for the same reason as feedback above:
 	// a read mark is the reader's own place in a list, and the repository keys
@@ -385,24 +398,24 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	// only ever mark its OWN. Marking something read is also the same kind of
 	// act as rating it — both are the reader reacting to a finding — so
 	// gating one at member while the other sits at viewer would be arbitrary.
-	mux.HandleFunc("POST /api/v1/projects/{id}/reads", withRole(viewer, reads.MarkRead))
-	mux.HandleFunc("DELETE /api/v1/projects/{id}/reads", withRole(viewer, reads.MarkUnread))
-	mux.HandleFunc("GET /api/v1/projects/{id}/reads", withRole(viewer, reads.ListReadIDs))
+	mux.HandleFunc("POST /api/v1/projects/{id}/reads", withRole(canView, reads.MarkRead))
+	mux.HandleFunc("DELETE /api/v1/projects/{id}/reads", withRole(canView, reads.MarkUnread))
+	mux.HandleFunc("GET /api/v1/projects/{id}/reads", withRole(canView, reads.ListReadIDs))
 
 	// Pricing — viewer for read, admin for update
 	mux.HandleFunc("GET /api/v1/pricing", withRole(viewer, pricing.Get))
-	mux.HandleFunc("PUT /api/v1/pricing", withRole(admin, pricing.Update))
+	mux.HandleFunc("PUT /api/v1/pricing", withRole(canManageSettings, pricing.Update))
 
 	// Connection testing — admin
-	mux.HandleFunc("POST /api/v1/projects/{id}/test/warehouse", withRole(admin, testConn.TestWarehouse))
-	mux.HandleFunc("POST /api/v1/projects/{id}/test/llm", withRole(admin, testConn.TestLLM))
-	mux.HandleFunc("POST /api/v1/projects/{id}/test/embedding", withRole(admin, testConn.TestEmbedding))
-	mux.HandleFunc("POST /api/v1/projects/{id}/test/blurb-llm", withRole(admin, testConn.TestBlurbLLM))
+	mux.HandleFunc("POST /api/v1/projects/{id}/test/warehouse", withRole(canManageSettings, testConn.TestWarehouse))
+	mux.HandleFunc("POST /api/v1/projects/{id}/test/llm", withRole(canManageSettings, testConn.TestLLM))
+	mux.HandleFunc("POST /api/v1/projects/{id}/test/embedding", withRole(canManageSettings, testConn.TestEmbedding))
+	mux.HandleFunc("POST /api/v1/projects/{id}/test/blurb-llm", withRole(canManageSettings, testConn.TestBlurbLLM))
 
 	// Secrets — admin
 	if secretProvider != nil {
-		mux.HandleFunc("PUT /api/v1/projects/{id}/secrets/{key}", withRole(admin, secretsHandler.Set))
-		mux.HandleFunc("GET /api/v1/projects/{id}/secrets", withRole(admin, secretsHandler.List))
+		mux.HandleFunc("PUT /api/v1/projects/{id}/secrets/{key}", withRole(canManageSettings, secretsHandler.Set))
+		mux.HandleFunc("GET /api/v1/projects/{id}/secrets", withRole(canManageSettings, secretsHandler.List))
 	}
 
 	// Plugin route groups: mounted on the same auth chain as built-in
