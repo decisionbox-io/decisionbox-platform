@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/decisionbox-io/decisionbox/libs/go-common/auth"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/policy"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/secrets"
@@ -645,6 +646,15 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		existing.Profile = incoming.Profile
 	}
 	if incoming.Prompts != nil {
+		// The prompts are the project's playbook. Changing them here needs the
+		// same permission as the prompts route, or this would be a way round it;
+		// resending them unchanged needs nothing more than this route does.
+		if !reflect.DeepEqual(incoming.Prompts, existing.Prompts) {
+			if u, ok := auth.FromContext(r.Context()); ok && u != nil && !auth.Allows(u, auth.PermPlaybookEdit, "member") {
+				writeError(w, http.StatusForbidden, "changing the playbook needs the playbook.edit permission")
+				return
+			}
+		}
 		existing.Prompts = incoming.Prompts
 	}
 	// CategoryWeights is a map: nil means "field not present in this request"
