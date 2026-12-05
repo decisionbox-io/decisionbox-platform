@@ -31,6 +31,7 @@ func TestLayersCoverTheWholeProductAndNothingElse(t *testing.T) {
 		LayerIngestionReview:    GroupSmall,
 		LayerExecSummary:        GroupSmall,
 		LayerReportStyle:        GroupSmall,
+		LayerUserProfile:        GroupSmall,
 	}
 
 	seen := map[string]bool{}
