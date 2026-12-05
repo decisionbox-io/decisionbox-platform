@@ -198,22 +198,14 @@ func Run() {
 	// the wait, exit, so the orchestrator restarts the API and it tries again.
 	var qdrantProvider vectorstore.Provider
 	if cfg.Qdrant.URL != "" {
-		var closeQdrant func()
-		err := startup.Retry(ctx, startup.WaitTimeout(), func(attempt int, err error, next time.Duration) {
-			apilog.WithFields(apilog.Fields{"error": err.Error(), "attempt": attempt, "retry_in": next.String()}).
-				Warn("Qdrant not reachable yet — waiting for it")
-		}, func(ctx context.Context) error {
-			qp, closeFn, err := initQdrant(ctx, cfg)
-			if err != nil {
-				return err
-			}
-			qdrantProvider, closeQdrant = qp, closeFn
-			return nil
+		qp, closeQdrant, err := waitForQdrant(ctx, startup.WaitTimeout(), func(ctx context.Context) (vectorstore.Provider, func(), error) {
+			return initQdrant(ctx, cfg)
 		})
 		if err != nil {
 			apilog.WithError(err).Error("Qdrant still unreachable — exiting so the API is restarted (set STARTUP_DEPENDENCY_WAIT to wait longer)")
 			os.Exit(1)
 		}
+		qdrantProvider = qp
 		defer closeQdrant()
 		apilog.WithField("url", cfg.Qdrant.URL).Info("Connected to Qdrant")
 	} else {
@@ -232,10 +224,7 @@ func Run() {
 	// Retried briefly: the plugins it runs (Ask among them) build indexes and
 	// can fail on a database that is still settling, and a failure here is
 	// not retried later.
-	if err := startup.Retry(ctx, sourcesConfigureWait, func(attempt int, err error, next time.Duration) {
-		apilog.WithFields(apilog.Fields{"error": err.Error(), "attempt": attempt, "retry_in": next.String()}).
-			Warn("Knowledge sources provider configuration failed — retrying")
-	}, func(ctx context.Context) error {
+	if err := configureSources(ctx, sourcesConfigureWait, func(ctx context.Context) error {
 		return gosources.Configure(ctx, gosources.Dependencies{
 			Mongo:          mongoClient.Database(),
 			Vectorstore:    qdrantProvider,
@@ -430,11 +419,6 @@ func Run() {
 	shutdownBackgroundJobs(15 * time.Second)
 	apilog.Info("Server stopped")
 }
-
-// sourcesConfigureWait bounds the retries of the knowledge-sources
-// configuration at startup. Qdrant is already up by then, so what is left to
-// wait out is short.
-const sourcesConfigureWait = 30 * time.Second
 
 func initQdrant(ctx context.Context, cfg *config.Config) (vectorstore.Provider, func(), error) {
 	host := cfg.Qdrant.URL

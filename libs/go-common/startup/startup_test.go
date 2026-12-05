@@ -131,3 +131,24 @@ func TestWaitTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestSleepWaitsOrStopsWithTheContext(t *testing.T) {
+	if err := sleep(context.Background(), time.Millisecond); err != nil {
+		t.Fatalf("a short sleep should finish, got %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sleep(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled context should end the sleep at once, got %v", err)
+	}
+}
+
+func TestRetryReturnsWhenTheSleepIsCancelled(t *testing.T) {
+	origSleep := sleep
+	t.Cleanup(func() { sleep = origSleep })
+	sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	err := Retry(context.Background(), time.Minute, nil, func(context.Context) error { return errors.New("down") })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want the sleep's error, got %v", err)
+	}
+}

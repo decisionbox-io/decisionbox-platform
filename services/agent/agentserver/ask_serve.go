@@ -75,18 +75,8 @@ func runAskServe(cfg *config.Config) error {
 	// degrades that one tool, not the whole service. Wait for it first: a
 	// rolling upgrade restarts Qdrant alongside this service, and a store
 	// found missing here stays missing until the next restart.
-	var vectorStore vectorstore.Provider
-	vsCleanup := func() {}
-	vsErr := startup.Retry(ctx, startup.WaitTimeout(), func(attempt int, err error, next time.Duration) {
-		applog.WithError(err).WithFields(applog.Fields{"attempt": attempt, "retry_in": next.String()}).
-			Warn("ask-serve: Qdrant not reachable yet — waiting for it")
-	}, func(ctx context.Context) error {
-		vs, cleanup, err := initQdrant(ctx, cfg)
-		if err != nil {
-			return err
-		}
-		vectorStore, vsCleanup = vs, cleanup
-		return nil
+	vectorStore, vsCleanup, vsErr := askServeWaitForVectorStore(ctx, startup.WaitTimeout(), func(ctx context.Context) (vectorstore.Provider, func(), error) {
+		return initQdrant(ctx, cfg)
 	})
 	if vsErr != nil {
 		applog.WithError(vsErr).Warn("ask-serve: vector store unavailable — search_insights disabled")
@@ -100,10 +90,7 @@ func runAskServe(cfg *config.Config) error {
 	// tool is then not offered). Historically Configure was called only on the
 	// discovery path, so ask-serve saw only the no-op — this wires it here too.
 	// Retried briefly for the same reason: a failure here is not retried later.
-	if err := startup.Retry(ctx, 30*time.Second, func(attempt int, err error, next time.Duration) {
-		applog.WithError(err).WithFields(applog.Fields{"attempt": attempt, "retry_in": next.String()}).
-			Warn("ask-serve: knowledge sources provider configuration failed — retrying")
-	}, func(ctx context.Context) error {
+	if err := askServeConfigureSources(ctx, 30*time.Second, func(ctx context.Context) error {
 		return gosources.Configure(ctx, gosources.Dependencies{
 			Mongo:          mongoClient.Database(),
 			Vectorstore:    vectorStore,
