@@ -191,6 +191,7 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	canCreateProject := auth.RequirePermission(auth.PermProjectCreate, "member")
 	canEditProject := auth.RequirePermission(auth.PermProjectEdit, "member")
 	canRunDiscovery := auth.RequirePermission(auth.PermDiscoveryRun, "member")
+	canEditPlaybook := auth.RequirePermission(auth.PermPlaybookEdit, "member")
 	canDeleteProject := auth.RequirePermission(auth.PermProjectDelete, "admin")
 	canManageSettings := auth.RequirePermission(auth.PermSettingsManage, "admin")
 
@@ -293,7 +294,7 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 
 	// Prompts — viewer for read, member for write
 	mux.HandleFunc("GET /api/v1/projects/{id}/prompts", withRole(canView, handler.GetPrompts(projectRepo, domainPackRepo)))
-	mux.HandleFunc("PUT /api/v1/projects/{id}/prompts", withRole(canEditProject, handler.UpdatePrompts(projectRepo)))
+	mux.HandleFunc("PUT /api/v1/projects/{id}/prompts", withRole(canEditPlaybook, handler.UpdatePrompts(projectRepo)))
 
 	// Discoveries — member for trigger, viewer for read
 	mux.HandleFunc("POST /api/v1/projects/{id}/discover", withRole(canRunDiscovery, discoveries.TriggerDiscovery))

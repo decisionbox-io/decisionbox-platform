@@ -11,6 +11,7 @@ const (
 	PermProjectEdit    = "project.edit"
 	PermProjectDelete  = "project.delete"
 	PermDiscoveryRun   = "discovery.run"
+	PermPlaybookEdit   = "playbook.edit"
 	PermAskQuery       = "ask.query"
 	PermSettingsManage = "settings.manage"
 	PermFeedbackGive   = "feedback.give"

@@ -81,7 +81,7 @@ var permissionRoutes = []permissionRoute{
 	{"POST", "/api/v1/projects/p-1/reindex", "member", auth.PermProjectEdit},
 	{"PUT", "/api/v1/projects/p-1/schema-editor/tables", "member", auth.PermProjectEdit},
 	{"DELETE", "/api/v1/projects/p-1/schema-editor/tables", "member", auth.PermProjectEdit},
-	{"PUT", "/api/v1/projects/p-1/prompts", "member", auth.PermProjectEdit},
+	{"PUT", "/api/v1/projects/p-1/prompts", "member", auth.PermPlaybookEdit},
 
 	{"POST", "/api/v1/projects/p-1/discover", "member", auth.PermDiscoveryRun},
 	{"POST", "/api/v1/runs/r-1/resume", "member", auth.PermDiscoveryRun},
