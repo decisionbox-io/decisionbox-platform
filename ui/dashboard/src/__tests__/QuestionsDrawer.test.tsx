@@ -8,6 +8,10 @@ import QuestionsDrawer from '@/components/common/QuestionsDrawer';
 import { DiscoveryQuestion } from '@/lib/api';
 
 jest.mock('@mantine/notifications', () => ({ notifications: { show: jest.fn() } }));
+// A reader whose role may answer discovery questions (questions.answer).
+jest.mock('@/components/PermissionProvider', () => ({
+  usePermissions: () => ({ can: () => true }),
+}));
 jest.mock('@/lib/api', () => ({
   api: {
     answerQuestion: jest.fn().mockResolvedValue({}),
