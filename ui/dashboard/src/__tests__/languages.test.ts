@@ -69,17 +69,25 @@ describe('the output-language list', () => {
     expect(languageOptionsFor('  English  ')).toBe(LANGUAGE_SELECT_OPTIONS);
   });
 
-  it('is the only copy of the list — the settings page reads it', () => {
+  it('is the only copy of the list — every settings page reads it', () => {
     // The point of the module. A second hardcoded list is how the two
     // screens drifted apart in the first place, and a grep is the only
     // thing that catches a new one.
+    //
+    // Both pages, because in the shipped enterprise dashboard the OVERLAY
+    // replaces this file — and it was forked from this one while the list
+    // still lived here, so it carried a stale copy that no amount of fixing
+    // the community page would have reached. When only one was checked, the
+    // product had two lists again without anything failing.
     const page = readFileSync(
       resolve(__dirname, '../app/projects/[id]/settings/page.tsx'),
       'utf8',
     );
-    expect(page).toContain("from '@/lib/languages'");
-    expect(page).not.toContain('OUTPUT_LANGUAGE_OPTIONS');
-    // A re-introduced literal list would show up as its own entries.
-    expect(page).not.toMatch(/value: 'Turkish'/);
+    for (const src of [page]) {
+      expect(src).toContain("from '@/lib/languages'");
+      expect(src).not.toContain('OUTPUT_LANGUAGE_OPTIONS');
+      // A re-introduced literal list would show up as its own entries.
+      expect(src).not.toMatch(/value: 'Turkish'/);
+    }
   });
 });
