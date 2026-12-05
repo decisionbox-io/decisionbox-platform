@@ -7,9 +7,12 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	gomutation "github.com/decisionbox-io/decisionbox/libs/go-common/askmutation"
 	gosources "github.com/decisionbox-io/decisionbox/libs/go-common/sources"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/startup"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/vectorstore"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai/schema_retrieve"
@@ -69,8 +72,22 @@ func runAskServe(cfg *config.Config) error {
 
 	// One shared vector store (Qdrant) for the insight/recommendation index,
 	// reused across projects for the search_insights tool. A missing store
-	// degrades that one tool, not the whole service.
-	vectorStore, vsCleanup, vsErr := initQdrant(ctx, cfg)
+	// degrades that one tool, not the whole service. Wait for it first: a
+	// rolling upgrade restarts Qdrant alongside this service, and a store
+	// found missing here stays missing until the next restart.
+	var vectorStore vectorstore.Provider
+	vsCleanup := func() {}
+	vsErr := startup.Retry(ctx, startup.WaitTimeout(), func(attempt int, err error, next time.Duration) {
+		applog.WithError(err).WithFields(applog.Fields{"attempt": attempt, "retry_in": next.String()}).
+			Warn("ask-serve: Qdrant not reachable yet — waiting for it")
+	}, func(ctx context.Context) error {
+		vs, cleanup, err := initQdrant(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		vectorStore, vsCleanup = vs, cleanup
+		return nil
+	})
 	if vsErr != nil {
 		applog.WithError(vsErr).Warn("ask-serve: vector store unavailable — search_insights disabled")
 		vectorStore = nil
@@ -82,10 +99,16 @@ func runAskServe(cfg *config.Config) error {
 	// factory. No-op when only the community build is loaded (the search_knowledge
 	// tool is then not offered). Historically Configure was called only on the
 	// discovery path, so ask-serve saw only the no-op — this wires it here too.
-	if err := gosources.Configure(ctx, gosources.Dependencies{
-		Mongo:          mongoClient.Database(),
-		Vectorstore:    vectorStore,
-		SecretProvider: secretProvider,
+	// Retried briefly for the same reason: a failure here is not retried later.
+	if err := startup.Retry(ctx, 30*time.Second, func(attempt int, err error, next time.Duration) {
+		applog.WithError(err).WithFields(applog.Fields{"attempt": attempt, "retry_in": next.String()}).
+			Warn("ask-serve: knowledge sources provider configuration failed — retrying")
+	}, func(ctx context.Context) error {
+		return gosources.Configure(ctx, gosources.Dependencies{
+			Mongo:          mongoClient.Database(),
+			Vectorstore:    vectorStore,
+			SecretProvider: secretProvider,
+		})
 	}); err != nil {
 		applog.WithError(err).Warn("ask-serve: knowledge sources provider configuration failed — search_knowledge disabled")
 	}

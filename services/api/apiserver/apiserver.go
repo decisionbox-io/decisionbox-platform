@@ -19,6 +19,7 @@ import (
 	gomongo "github.com/decisionbox-io/decisionbox/libs/go-common/mongodb"
 	gosecrets "github.com/decisionbox-io/decisionbox/libs/go-common/secrets"
 	gosources "github.com/decisionbox-io/decisionbox/libs/go-common/sources"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/startup"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/telemetry"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/vectorstore"
 	goversion "github.com/decisionbox-io/decisionbox/libs/go-common/version"
@@ -190,17 +191,31 @@ func Run() {
 	// Auth provider (NoAuth by default, plugins can register via auth.RegisterProvider)
 	authProvider := auth.GetProvider()
 
-	// Qdrant (optional — nil if not configured)
+	// Qdrant (optional — nil if not configured). When it is configured, wait
+	// for it: a rolling upgrade restarts Qdrant alongside the API, and an API
+	// that gave up here would run without vector search, knowledge sources and
+	// Ask until someone restarted it. If Qdrant is still unreachable after
+	// the wait, exit, so the orchestrator restarts the API and it tries again.
 	var qdrantProvider vectorstore.Provider
 	if cfg.Qdrant.URL != "" {
-		qp, closeQdrant, err := initQdrant(ctx, cfg)
+		var closeQdrant func()
+		err := startup.Retry(ctx, startup.WaitTimeout(), func(attempt int, err error, next time.Duration) {
+			apilog.WithFields(apilog.Fields{"error": err.Error(), "attempt": attempt, "retry_in": next.String()}).
+				Warn("Qdrant not reachable yet — waiting for it")
+		}, func(ctx context.Context) error {
+			qp, closeFn, err := initQdrant(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			qdrantProvider, closeQdrant = qp, closeFn
+			return nil
+		})
 		if err != nil {
-			apilog.WithError(err).Warn("Qdrant initialization failed — vector search disabled")
-		} else {
-			qdrantProvider = qp
-			defer closeQdrant()
-			apilog.WithField("url", cfg.Qdrant.URL).Info("Connected to Qdrant")
+			apilog.WithError(err).Error("Qdrant still unreachable — exiting so the API is restarted (set STARTUP_DEPENDENCY_WAIT to wait longer)")
+			os.Exit(1)
 		}
+		defer closeQdrant()
+		apilog.WithField("url", cfg.Qdrant.URL).Info("Connected to Qdrant")
 	} else {
 		apilog.Info("Qdrant not configured — vector search disabled")
 	}
@@ -214,10 +229,18 @@ func Run() {
 
 	// Activate the knowledge sources provider if an enterprise plugin
 	// registered a factory. No-op when only the community build is loaded.
-	if err := gosources.Configure(ctx, gosources.Dependencies{
-		Mongo:          mongoClient.Database(),
-		Vectorstore:    qdrantProvider,
-		SecretProvider: secretProvider,
+	// Retried briefly: the plugins it runs (Ask among them) build indexes and
+	// can fail on a database that is still settling, and a failure here is
+	// not retried later.
+	if err := startup.Retry(ctx, sourcesConfigureWait, func(attempt int, err error, next time.Duration) {
+		apilog.WithFields(apilog.Fields{"error": err.Error(), "attempt": attempt, "retry_in": next.String()}).
+			Warn("Knowledge sources provider configuration failed — retrying")
+	}, func(ctx context.Context) error {
+		return gosources.Configure(ctx, gosources.Dependencies{
+			Mongo:          mongoClient.Database(),
+			Vectorstore:    qdrantProvider,
+			SecretProvider: secretProvider,
+		})
 	}); err != nil {
 		apilog.WithError(err).Warn("Knowledge sources provider configuration failed; /ask and discovery prompts will not include source context")
 	}
@@ -407,6 +430,11 @@ func Run() {
 	shutdownBackgroundJobs(15 * time.Second)
 	apilog.Info("Server stopped")
 }
+
+// sourcesConfigureWait bounds the retries of the knowledge-sources
+// configuration at startup. Qdrant is already up by then, so what is left to
+// wait out is short.
+const sourcesConfigureWait = 30 * time.Second
 
 func initQdrant(ctx context.Context, cfg *config.Config) (vectorstore.Provider, func(), error) {
 	host := cfg.Qdrant.URL
