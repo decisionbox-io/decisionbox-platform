@@ -144,3 +144,29 @@ func TestUserPrincipal_HasPermission(t *testing.T) {
 		t.Error("ungranted permission reported as held")
 	}
 }
+
+func TestAllows(t *testing.T) {
+	member := &UserPrincipal{Sub: "u", Roles: []string{"member"}, Permissions: []string{PermProjectView}}
+
+	RegisterPermissionResolver(nil)
+	if !Allows(member, PermProjectEdit, "member") {
+		t.Error("no resolver: member at a member fallback must be allowed")
+	}
+	if Allows(member, PermProjectEdit, "admin") {
+		t.Error("no resolver: member below an admin fallback must be refused")
+	}
+	if Allows(member, PermProjectEdit, "superuser") {
+		t.Error("no resolver: an unknown fallback role must be refused, not treated as the lowest tier")
+	}
+	if Allows(nil, PermProjectView, "viewer") {
+		t.Error("a nil principal must be refused")
+	}
+
+	withResolver(t)
+	if Allows(member, PermProjectEdit, "viewer") {
+		t.Error("resolver: a missing permission must be refused whatever the tier")
+	}
+	if !Allows(member, PermProjectView, "admin") {
+		t.Error("resolver: a held permission must be allowed whatever the tier")
+	}
+}

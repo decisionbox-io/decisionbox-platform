@@ -55,11 +55,29 @@ func RequirePermission(perm, fallbackRole string) func(http.Handler) http.Handle
 				WriteJSONError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
-			if !user.HasPermission(perm) {
+			if !Allows(user, perm, fallbackRole) {
 				WriteJSONError(w, http.StatusForbidden, "insufficient permissions")
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// Allows makes RequirePermission's decision for one principal: the permission
+// when a PermissionResolver is registered, else the fallbackRole tier. It is
+// for a handler that learns which permission applies only after reading the
+// request. A nil principal, or an unknown fallbackRole, is refused.
+func Allows(u *UserPrincipal, perm, fallbackRole string) bool {
+	if u == nil {
+		return false
+	}
+	if HasPermissionResolver() {
+		return u.HasPermission(perm)
+	}
+	level, ok := roleHierarchy[fallbackRole]
+	if !ok {
+		return false
+	}
+	return hasMinRole(u.HierarchyRoles(), level)
 }
