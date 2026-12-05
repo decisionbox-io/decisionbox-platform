@@ -21,6 +21,13 @@ jest.mock('@/lib/api', () => ({
 
 const mockedApi = api as jest.Mocked<typeof api>;
 
+// Whether the reader may rate findings — what the server's feedback.give
+// permission (or, without a resolver, the viewer tier) decides.
+const mockCan = jest.fn<boolean, [string, string?]>(() => true);
+jest.mock('@/components/PermissionProvider', () => ({
+  usePermissions: () => ({ can: mockCan }),
+}));
+
 function target(over: Partial<TargetFeedback> = {}): TargetFeedback {
   return {
     discovery_id: 'd1',
@@ -58,7 +65,32 @@ const EMOJI = '\u{1F642}';
 
 const upThumb = () => screen.getByRole('button', { name: /^Useful/ });
 
-beforeEach(() => jest.clearAllMocks());
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockCan.mockImplementation(() => true);
+});
+
+describe('FeedbackButtons without feedback.give', () => {
+  beforeEach(() => mockCan.mockImplementation(() => false));
+
+  it('asks for the feedback.give permission with the viewer fallback', () => {
+    mount(target({ likes: 1 }));
+    expect(mockCan).toHaveBeenCalledWith('feedback.give', 'viewer');
+  });
+
+  it('shows the tallies but no thumbs to press', () => {
+    mount(target({ likes: 3, dislikes: 1 }));
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('3 found this useful')).toBeInTheDocument();
+    expect(screen.getByLabelText('1 found this not useful')).toBeInTheDocument();
+  });
+
+  it('renders nothing for a finding nobody rated', () => {
+    mount(undefined);
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/found this/)).not.toBeInTheDocument();
+  });
+});
 
 describe('FeedbackButtons', () => {
   it('renders without looping when the prop is absent', () => {

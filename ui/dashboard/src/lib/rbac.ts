@@ -34,3 +34,19 @@ export function hasPermission(
 ): boolean {
   return !!permissions && permissions.includes(perm);
 }
+
+// canPerform answers "may this principal do X" the way the API decides it.
+// When the server enforces permissions (`permissions_enforced` on /me — a
+// permission resolver is registered), the resolved permission set is the
+// authority. Otherwise the API gates the action on a role tier, so the UI
+// checks the same tier: `fallbackRole` is that tier.
+export function canPerform(
+  enforced: boolean,
+  permissions: string[] | undefined,
+  effectiveRoles: string[] | undefined,
+  perm: string,
+  fallbackRole: string,
+): boolean {
+  if (enforced) return hasPermission(permissions, effectiveRoles, perm);
+  return hasMinRole(effectiveRoles ?? [], fallbackRole);
+}
