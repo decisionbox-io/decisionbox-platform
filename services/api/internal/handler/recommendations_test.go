@@ -14,6 +14,9 @@ import (
 
 type mockRecommendationRepo struct {
 	recs []*commonmodels.StandaloneRecommendation
+	// sortsSeen is every `sort` value ListByProject was called with, in order.
+	sortsSeen []string
+
 	// lastFilter is what the handler asked for.
 	lastFilter database.ListFilter
 }
@@ -32,13 +35,15 @@ func (m *mockRecommendationRepo) GetByID(_ context.Context, id string) (*commonm
 	}
 	return nil, context.DeadlineExceeded
 }
-func (m *mockRecommendationRepo) ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneRecommendation, error) {
-	return m.ListByProjectFiltered(ctx, projectID, limit, offset, database.ListFilter{})
+func (m *mockRecommendationRepo) ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneRecommendation, error) {
+	return m.ListByProjectFiltered(ctx, projectID, limit, offset, sort, database.ListFilter{})
 }
 
 // ListByProjectFiltered mirrors the repository: marked duplicates are dropped
-// unless the caller opted in.
-func (m *mockRecommendationRepo) ListByProjectFiltered(_ context.Context, projectID string, _, _ int, f database.ListFilter) ([]*commonmodels.StandaloneRecommendation, error) {
+// unless the caller opted in, and the sort each call was given is recorded so a
+// test can assert what the handler resolved rather than only what came back.
+func (m *mockRecommendationRepo) ListByProjectFiltered(_ context.Context, projectID string, _, _ int, sort string, f database.ListFilter) ([]*commonmodels.StandaloneRecommendation, error) {
+	m.sortsSeen = append(m.sortsSeen, sort)
 	m.lastFilter = f
 	var result []*commonmodels.StandaloneRecommendation
 	for _, rec := range m.recs {

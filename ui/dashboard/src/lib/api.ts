@@ -261,6 +261,19 @@ export interface DomainPack {
   source_url: string;
   is_published: boolean;
   categories: PackCategory[];
+  // The business-risk categories this pack's domain has, with what a finding
+  // in each is worth. Absent on a pack that declares none, which is every
+  // pack written before the configuration existed.
+  risk_taxonomy?: RiskCategory[];
+  // A fingerprint of the risk configuration above and of every area's
+  // `risk_categories` / `severity_weight` — nothing else. Served on read so a
+  // client editing those numbers can send back the version it was looking at,
+  // and have a write built on a copy that has since gone stale refused rather
+  // than land on top of the newer one.
+  //
+  // Absent against an API that does not serve it, which is different from an
+  // empty configuration: that still has a fingerprint.
+  risk_config_hash?: string;
   prompts: PackPrompts;
   analysis_areas: PackAnalysisAreas;
   profile_schema: PackProfileSchema;
@@ -309,6 +322,11 @@ export interface PackAnalysisArea {
   description: string;
   keywords: string[];
   priority: number;
+  // Which risk categories a finding in this area belongs to, and the weight
+  // for this area alone. See AnalysisAreaConfig, which is where they land
+  // once a project is created from the pack.
+  risk_categories?: string[];
+  severity_weight?: number;
   prompt: string;
 }
 
@@ -441,6 +459,7 @@ export interface Project {
   recommendation_verdicts?: string[];
   created_at: string;
   updated_at: string;
+  category_weights?: Record<string, number>;
 }
 
 // Project lifecycle constants. Mirrors the Go-side
@@ -687,6 +706,9 @@ export interface Insight {
   target_segment: string;
   source_steps?: number[];
   validation?: InsightValidation;
+  // The derived grade. Absent on a document written before the scorer
+  // existed, which is what marks `confidence` above as legacy.
+  evidence_scoring?: Scoring;
   discovered_at: string;
   // Set when Phase 9 judged this insight a restatement of another: the id it
   // restates, and the similarity that decided it. Absent on everything written
@@ -697,6 +719,160 @@ export interface Insight {
   // the standalone collection the API filters.
   duplicate_of?: string;
   similarity_score?: number;
+}
+
+// --- Derived scoring -------------------------------------------------------
+
+// Scoring is the derived grade an insight or recommendation carries. Its
+// ABSENCE (`evidence_scoring` undefined) is the legacy marker: a document
+// written before the scorer existed, whose `confidence` is still the analysis
+// model's own number.
+//
+// Every field a reader needs about a specific document is here, which is what
+// lets the breakdown render against an API older than the agent that scored
+// it: only the cutoff line comes from /api/v1/scoring/engines.
+export interface Scoring {
+  confidence_band?: ConfidenceBand;
+  confidence_base?: number;
+  confidence_score?: number;
+  // The engine's own words for why the score is what it is. Rendered verbatim
+  // — the dashboard does not re-phrase it.
+  confidence_reason?: string;
+  confidence_docks?: ConfidenceDock[];
+
+  // The severity axis. ABSENT on a document an earlier engine version scored
+  // on the confidence axis alone, which is why every field here is optional
+  // even on a document that carries a `scoring` block: a reader has to be able
+  // to tell "never graded" from "graded low", and `severity_band` being
+  // undefined is how.
+  magnitude_score?: number;
+  severity_band?: SeverityBand;
+  severity_score?: number;
+  severity_driver?: SeverityDriver;
+  // The engine's own sentence for the band, rendered verbatim for the reason
+  // confidence_reason is.
+  severity_reason?: string;
+  area_weight?: number;
+  weight_source?: { kind?: string; category?: string };
+
+  // The priority rollup over the two axes. Absent together with the severity
+  // half, because there is nothing to roll up without it.
+  priority_tier?: PriorityTier;
+  priority_score?: number;
+
+  risk_flags?: string[];
+  engine_version: number;
+}
+
+// SeverityDriver is what a reader is shown beside a severity band.
+//
+// Two figure slots, and both are load-bearing. `figure` is what banded the
+// magnitude; `amount` is the money at stake, which is present whether or not
+// it banded anything — amount bands are a per-business threshold and ship
+// unconfigured, so the usual case is a share-banded magnitude beside a
+// grounded amount. They name the same figure once amount bands are set.
+export interface SeverityDriver {
+  kind: SeverityDriverKind;
+  // False only for 'baseline': no figure this engine would use could be
+  // found, so the magnitude is the area baseline and the label reads "not
+  // quantified". It is NOT a low magnitude.
+  quantified: boolean;
+  figure?: SeverityFigure;
+  amount?: SeverityFigure;
+}
+
+export interface SeverityFigure {
+  figure_id?: string;
+  // The figure as the insight's own prose renders it, so the number beside the
+  // band is character-for-character the number in the sentence.
+  display?: string;
+  value?: number;
+  unit?: string;
+  currency?: string;
+  // What the platform concluded about this figure's own arithmetic. Always
+  // 'holds' on a figure the engine would use; rendered from the document
+  // rather than asserted here.
+  verdict?: string;
+}
+
+export type SeverityBand = 'high' | 'medium' | 'low';
+export type SeverityDriverKind = 'amount' | 'share' | 'baseline';
+export type PriorityTier = 'critical' | 'investigate' | 'high' | 'low';
+
+// ConfidenceDock is one deduction the base took. `amount` is the positive
+// magnitude charged: base minus the sum of the amounts always equals the final
+// score exactly, including when a cap or the floor trimmed one of them.
+export interface ConfidenceDock {
+  code: string;
+  label: string;
+  amount: number;
+}
+
+export type ConfidenceBand =
+  | 'high'
+  | 'medium'
+  | 'low'
+  | 'not_confirmed'
+  | 'unverifiable';
+
+// ScoringEngines is GET /api/v1/scoring/engines — the calibration per engine
+// version, so no cutoff is duplicated here as a TypeScript constant. A
+// document whose engine_version is absent from `engines` was scored by a newer
+// agent than this API; its breakdown renders without the cutoff line.
+export interface ScoringEngines {
+  current_version: number;
+  engines: ScoringEngine[];
+}
+
+export interface ScoringEngine {
+  version: number;
+  confidence: {
+    bases: Record<string, number>;
+    default: number;
+    cutoffs: { high: number; medium: number };
+    floor: number;
+    docks: {
+      code: string;
+      label: string;
+      max: number;
+      cap?: number;
+      shared_cap_with?: string;
+    }[];
+  };
+  // OPTIONAL, and not because the current API omits them.
+  //
+  // An API from before the severity axis shipped serves engine version 1 with
+  // a `confidence` object and nothing else -- and version 1 is the version
+  // this build's own documents carry, so a lookup by version MATCHES it and
+  // hands back an engine with no severity calibration at all. Typing these as
+  // required made that a crash on the detail page rather than a missing line.
+  severity?: {
+    // Ships EMPTY, and the empty array is the information: an absolute money
+    // cutoff is a property of a business rather than of the engine, so a
+    // grounded amount is shown as the money at stake while the band comes
+    // from the share.
+    amount_bands: { at: number; band: SeverityBand }[];
+    share_bands: { at: number; band: SeverityBand }[];
+    magnitudes: { high: number; medium: number; low: number };
+    baseline: number;
+    cutoffs: { high: number; medium: number };
+    default_weight: number;
+    // The range a configured severity weight must fall in, (0, max_weight],
+    // and the cross-cutting risk category ids every pack may map an area to.
+    // Served rather than duplicated here: the editor that enforces them and
+    // the validator that rejects a violation on save have to agree. Optional
+    // for the same reason the block around them is — an API older than this
+    // build serves a severity calibration without them.
+    max_weight?: number;
+    global_risk_categories?: string[];
+  };
+  priority?: {
+    tiers: { tier: PriorityTier; weight: number; priority: number }[];
+    trusted_confidence_bands: string[];
+    matrix: { severity: SeverityBand; confidence: 'trusted' | 'untrusted'; tier: PriorityTier }[];
+    severity_coeff: number;
+    confidence_coeff: number;
+  };
 }
 
 // Status values come from the seven-status taxonomy plus the legacy
@@ -790,7 +966,13 @@ export interface Recommendation {
   actions: string[];
   related_insight_ids?: string[];
   confidence: number;
+  // Inherited from the insights this recommendation cites — the highest of
+  // them. Absent on a legacy document and on one whose citations resolved to
+  // nothing scored.
+  severity?: string;
   validation?: InsightValidation;
+  evidence_scoring?: Scoring;
+
   // See Insight.duplicate_of.
   duplicate_of?: string;
   similarity_score?: number;
@@ -917,6 +1099,21 @@ export interface ProjectPrompts {
   recommendations: string;
   base_context: string;
   analysis_areas: Record<string, AnalysisAreaConfig>;
+  // The risk categories this project's pack declared, snapshotted at
+  // creation. Absent for a project whose pack declares none, which still
+  // leaves the engine's cross-cutting ids usable.
+  risk_taxonomy?: RiskCategory[];
+}
+
+// RiskCategory is one business-risk category: what it is called, and what a
+// finding in it is worth relative to one in an unweighted area.
+export interface RiskCategory {
+  id: string;
+  label: string;
+  description?: string;
+  // Absent means the engine default. A weight of 0 is not legal, which is why
+  // absent and zero can share a representation here.
+  weight?: number;
 }
 
 export interface AnalysisAreaConfig {
@@ -928,6 +1125,14 @@ export interface AnalysisAreaConfig {
   is_custom: boolean;
   priority: number;
   enabled: boolean;
+  // Which risk categories a finding in this area belongs to: they decide the
+  // area's severity weight (the largest of theirs) and the risk flags its
+  // insights carry.
+  risk_categories?: string[];
+  // The weight for this area alone, overriding its categories'. Undefined is
+  // "no override" — the field is cleared into undefined rather than 0, which
+  // is not a legal weight.
+  severity_weight?: number;
 }
 
 /**
@@ -1386,15 +1591,61 @@ export interface DebugLogEntry {
   error_message?: string;
 }
 
+export type FeedbackTargetType = 'insight' | 'recommendation' | 'exploration_step';
+
+/**
+ * Mirrors the server's bound on a feedback comment
+ * (`models.MaxFeedbackCommentLen`). The editor caps input at it so a reader
+ * cannot write a comment the API will refuse: the refusal would lose the
+ * rating too, and `FeedbackButtons` has nowhere to show it.
+ *
+ * Counted in CODE POINTS, as the server counts runes — see `clampToCodePoints`.
+ */
+export const MAX_FEEDBACK_COMMENT_LEN = 2000;
+
+/**
+ * Truncates to a number of Unicode code points.
+ *
+ * `String.length`, `slice` and an input's `maxLength` all count UTF-16 code
+ * units, so an emoji counts twice where the server counts it once: a comment
+ * of 1500 emoji is within the server's bound and would be cut to 1000 by a
+ * unit-based limit, and slicing at a unit boundary can split a surrogate pair
+ * and leave half a character behind. Spreading the string iterates code
+ * points, which is the unit both ends then agree on.
+ */
+export function clampToCodePoints(value: string, max: number): string {
+  const points = [...value];
+  return points.length <= max ? value : points.slice(0, max).join('');
+}
+
+/** One reader's rating of one finding. A rating belongs to its author. */
 export interface Feedback {
   id: string;
   project_id: string;
   discovery_id: string;
-  target_type: 'insight' | 'recommendation' | 'exploration_step';
+  user_id: string;
+  target_type: FeedbackTargetType;
   target_id: string;
   rating: 'like' | 'dislike';
   comment?: string;
   created_at: string;
+}
+
+/**
+ * What the API reports for one rated finding: the caller's own rating, and the
+ * totals across every reader.
+ *
+ * `mine` is `null` — not absent — when the caller has not rated the finding.
+ * That difference is what decides whether a thumb renders filled: a finding
+ * eight colleagues liked is not one *you* liked.
+ */
+export interface TargetFeedback {
+  discovery_id: string;
+  target_type: FeedbackTargetType;
+  target_id: string;
+  mine: Feedback | null;
+  likes: number;
+  dislikes: number;
 }
 
 // Discovery clarifying questions — the agent's post-run questions to the analyst.
@@ -1901,6 +2152,7 @@ export interface StandaloneInsight {
   target_segment: string;
   source_steps?: number[];
   validation?: InsightValidation;
+  evidence_scoring?: Scoring;
   embedding_text?: string;
   embedding_model?: string;
   duplicate_of?: string;
@@ -1925,7 +2177,9 @@ export interface StandaloneRecommendation {
   actions: string[];
   related_insight_ids?: string[];
   confidence: number;
+  severity?: string;
   validation?: InsightValidation;
+  evidence_scoring?: Scoring;
   embedding_text?: string;
   embedding_model?: string;
   duplicate_of?: string;
@@ -2084,6 +2338,11 @@ export const api = {
 
   // Deployment capability flags (drives which config surfaces the UI renders)
   getAppConfig: () => request<AppConfig>('/api/v1/config'),
+
+  // The confidence engine's calibration, per version. Fetched rather than
+  // duplicated here, so a document scored by an earlier engine version is
+  // explained with the cutoffs that actually scored it.
+  getScoringEngines: () => request<ScoringEngines>('/api/v1/scoring/engines'),
 
   // Authenticated principal — roles + resolved permissions (advanced RBAC).
   getMe: () => request<Me>('/api/v1/me'),
@@ -2370,13 +2629,18 @@ export const api = {
   getProjectStatus: (projectId: string) =>
     request<ProjectStatus>(`/api/v1/projects/${projectId}/status`),
 
-  // Feedback
+  // Feedback. Every call answers with the finding's TargetFeedback — the
+  // caller's own rating plus the totals — so a card can update both from the
+  // response of the click that changed them, with no refetch.
   submitFeedback: (discoveryId: string, data: { project_id?: string; target_type: string; target_id: string; rating: string; comment?: string }) =>
-    request<Feedback>(`/api/v1/discoveries/${discoveryId}/feedback`, { method: 'POST', body: JSON.stringify(data) }),
+    request<TargetFeedback>(`/api/v1/discoveries/${discoveryId}/feedback`, { method: 'POST', body: JSON.stringify(data) }),
   listFeedback: (discoveryId: string) =>
-    request<Feedback[]>(`/api/v1/discoveries/${discoveryId}/feedback`),
-  deleteFeedback: (feedbackId: string) =>
-    request<{ status: string }>(`/api/v1/feedback/${feedbackId}`, { method: 'DELETE' }),
+    request<TargetFeedback[]>(`/api/v1/discoveries/${discoveryId}/feedback`),
+  // Withdraw the caller's OWN rating, addressed by target rather than by row
+  // id: the server keys the delete on the caller, so this can only ever reach
+  // your own.
+  withdrawFeedback: (discoveryId: string, data: { target_type: string; target_id: string }) =>
+    request<TargetFeedback>(`/api/v1/discoveries/${discoveryId}/feedback`, { method: 'DELETE', body: JSON.stringify(data) }),
 
   // Discovery clarifying questions (enterprise-backed; empty on community builds
   // where the routes 404 — callers .catch(() => []) so the panel just hides).

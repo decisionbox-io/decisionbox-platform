@@ -12,11 +12,18 @@ import (
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
-// recommenderSentInsightFields are the models.Insight json names the
+// recommenderSentInsightFields are the models.Insight field names the
 // recommendation prompt carries — the fields the recommender reasons over.
+//
+// `severity` and `risk_score` are still sent, and they are better input than
+// they were: both are derived from the figures Go re-checked rather than
+// written by the model, so the recommender is shown a grounded ranking of
+// which findings matter instead of the analysis model's opinion of its own
+// work. They stay under the names an insight is persisted with, so a project
+// that customised its recommendation prompt around `severity` keeps working.
 var recommenderSentInsightFields = []string{
 	"id", "analysis_area", "name", "description", "severity",
-	"affected_count", "risk_score", "confidence", "metrics", "indicators",
+	"affected_count", "risk_score", "metrics", "indicators",
 	"target_segment", "evidence_quality", "figures",
 }
 
@@ -58,6 +65,8 @@ var recommenderDroppedInsightFields = map[string]string{
 	"evidence_figure_corrections": "what Go replaced, i.e. the wrong number beside the right one",
 	"evidence_figure_template":    "the prose with references unrendered; the rendered prose and `figures` say the same thing in fewer tokens",
 	"evidence_repair":             "carries the ORIGINAL refuted claim verbatim, so a sentence this pipeline deleted for being false would be back in the prompt",
+	"evidence_scoring":            "the derived grade; the two numbers a recommender acts on -- severity and risk_score -- are mirrored onto the insight's own fields and ARE sent, and the rest of the sub-document is the arithmetic behind them",
+	"confidence":                  "a function of the verdict the eligibility filter has already applied, so it is near-constant here and carries nothing the filter has not",
 }
 
 // fullyPopulatedInsight returns an insight with every field set, the dropped
@@ -98,7 +107,6 @@ func fullyPopulatedInsight(id string) models.Insight {
 		Severity:      "critical",
 		AffectedCount: 16695,
 		RiskScore:     0.67,
-		Confidence:    0.85,
 		Metrics:       map[string]interface{}{"churn_rate": 0.67},
 		Indicators:    []string{"Only 33% return after Day 1"},
 		TargetSegment: "Players who attempted fewer than 3 levels",
@@ -111,6 +119,13 @@ func fullyPopulatedInsight(id string) models.Insight {
 			Verifier: verdict("verifier", "VERIFIER"),
 			Refuter:  verdict("refuter", "REFUTER"),
 		},
+		Scoring: &models.Scoring{
+			ConfidenceBand:   models.ConfidenceBandHigh,
+			ConfidenceBase:   0.80,
+			ConfidenceScore:  0.80,
+			ConfidenceReason: "SCORING-REASON",
+			EngineVersion:    1,
+		},
 	}
 }
 
@@ -119,7 +134,7 @@ func fullyPopulatedInsight(id string) models.Insight {
 var transcriptMarkers = []string{
 	"VERIFIER-CLAIM", "VERIFIER-REASONING", "VERIFIER-SQL", "VERIFIER-ROWKEY", "VERIFIER-OVERALL",
 	"REFUTER-CLAIM", "REFUTER-REASONING", "REFUTER-SQL", "REFUTER-ROWKEY", "REFUTER-OVERALL",
-	"MARKDOWN-COPY", "SQLMETA-QUERY",
+	"MARKDOWN-COPY", "SQLMETA-QUERY", "SCORING-REASON",
 }
 
 // droppedJSONKeys are the dropped fields as they would appear in the rendered
@@ -140,6 +155,37 @@ func mustMarshalProjection(t *testing.T, insights []models.Insight) string {
 		t.Fatalf("marshalling the recommender projection: %v", err)
 	}
 	return string(b)
+}
+
+// insightFieldNames returns every name a models.Insight field is known by, in
+// declaration order.
+//
+// Not jsonFieldNames, because three of those fields are tagged json:"-" --
+// `severity`, `risk_score` and `confidence` are derived, and the tag is what
+// stops a model authoring them. They are still fields of an insight and still
+// reachable by a projection, which is exactly what this guard is about, so
+// each is reported under the name it is persisted and projected with. Skipping
+// them would mean a derived field could be added to the prompt, or dropped
+// from it, with nobody deciding.
+func insightFieldNames(t reflect.Type) []string {
+	out := make([]string, 0, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "-" {
+			// The json tag withholds it from the model's own wire; the bson
+			// tag is the name it is stored and projected under.
+			name, _, _ = strings.Cut(f.Tag.Get("bson"), ",")
+		}
+		if name == "-" || name == "" {
+			name = f.Name
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 // jsonFieldNames returns the json names a struct marshals, in declaration
@@ -176,7 +222,7 @@ func TestRecommenderInsightProjectionIsExhaustive(t *testing.T) {
 		sent[n] = true
 	}
 
-	modelFields := jsonFieldNames(reflect.TypeOf(models.Insight{}))
+	modelFields := insightFieldNames(reflect.TypeOf(models.Insight{}))
 	seen := make(map[string]bool, len(modelFields))
 	for _, name := range modelFields {
 		seen[name] = true
@@ -195,7 +241,7 @@ func TestRecommenderInsightProjectionIsExhaustive(t *testing.T) {
 	// the prompt, and the recommender would read a key the model never emits.
 	for _, name := range jsonFieldNames(reflect.TypeOf(recommenderInsight{})) {
 		if !seen[name] {
-			t.Errorf("recommenderInsight emits %q, which is not a json field of models.Insight — check the tag", name)
+			t.Errorf("recommenderInsight emits %q, which is not a field of models.Insight — check the tag", name)
 		}
 		if !sent[name] {
 			t.Errorf("recommenderInsight emits %q, which is missing from recommenderSentInsightFields", name)
@@ -203,7 +249,7 @@ func TestRecommenderInsightProjectionIsExhaustive(t *testing.T) {
 	}
 	for _, name := range recommenderSentInsightFields {
 		if !seen[name] {
-			t.Errorf("recommenderSentInsightFields names %q, which models.Insight does not emit", name)
+			t.Errorf("recommenderSentInsightFields names %q, which models.Insight does not have", name)
 		}
 	}
 
@@ -211,7 +257,7 @@ func TestRecommenderInsightProjectionIsExhaustive(t *testing.T) {
 	// otherwise leave a stale excuse behind and let the new name through.
 	for name := range recommenderDroppedInsightFields {
 		if !seen[name] {
-			t.Errorf("recommenderDroppedInsightFields names %q, which models.Insight no longer emits — drop the entry", name)
+			t.Errorf("recommenderDroppedInsightFields names %q, which models.Insight no longer has — drop the entry", name)
 		}
 	}
 }
@@ -226,7 +272,7 @@ func TestInsightsForRecommenderPrompt_KeyOrderFollowsTheModel(t *testing.T) {
 	for _, n := range projected {
 		sent[n] = true
 	}
-	for _, n := range jsonFieldNames(reflect.TypeOf(models.Insight{})) {
+	for _, n := range insightFieldNames(reflect.TypeOf(models.Insight{})) {
 		if sent[n] {
 			modelOrder = append(modelOrder, n)
 		}
@@ -277,7 +323,7 @@ func TestInsightsForRecommenderPrompt_KeepsZeroValuedScalars(t *testing.T) {
 	got := mustMarshalProjection(t, []models.Insight{{ID: "i-1"}})
 	for _, key := range []string{
 		`"id":`, `"analysis_area":`, `"name":`, `"description":`, `"severity":`,
-		`"affected_count":`, `"risk_score":`, `"confidence":`,
+		`"affected_count":`, `"risk_score":`,
 	} {
 		if !strings.Contains(got, key) {
 			t.Errorf("zero-valued %s was omitted; it must be present:\n%s", key, got)
@@ -380,6 +426,51 @@ func TestInsightsForRecommenderPrompt_DoesNotMutateInput(t *testing.T) {
 		}
 		if got := insights[i].Metrics["churn_rate"]; got != 0.67 {
 			t.Errorf("insights[%d].Metrics was written through the shared map: churn_rate = %v", i, got)
+		}
+	}
+}
+
+// TestTheProjectionCarriesNoModelAuthoredConfidence pins both halves of the
+// decision, from both directions.
+//
+// The model must not be able to author the number — models.Insight emits no
+// `confidence` json key at all — and the prompt must not carry the derived one,
+// because the recommender's input is already filtered by the verdict that
+// number is a function of.
+func TestTheProjectionCarriesNoModelAuthoredConfidence(t *testing.T) {
+	for _, name := range jsonFieldNames(reflect.TypeOf(models.Insight{})) {
+		if name == "confidence" {
+			t.Error("models.Insight emits a `confidence` json key again; the model must not be able to author the derived number")
+		}
+	}
+	for _, name := range jsonFieldNames(reflect.TypeOf(models.Recommendation{})) {
+		if name == "confidence" {
+			t.Error("models.Recommendation emits a `confidence` json key again")
+		}
+	}
+	// And the field is still persisted — it is a live Qdrant payload key and
+	// the sort key on two dashboard pages, so losing the bson tag would be a
+	// different and worse failure than the one above.
+	for _, tc := range []struct {
+		name string
+		rt   reflect.Type
+	}{
+		{"Insight", reflect.TypeOf(models.Insight{})},
+		{"Recommendation", reflect.TypeOf(models.Recommendation{})},
+	} {
+		f, ok := tc.rt.FieldByName("Confidence")
+		if !ok {
+			t.Fatalf("%s has no Confidence field; the derived score has nowhere to go", tc.name)
+		}
+		if got := strings.Split(f.Tag.Get("bson"), ",")[0]; got != "confidence" {
+			t.Errorf("%s.Confidence bson key = %q, want %q", tc.name, got, "confidence")
+		}
+	}
+
+	payload := mustMarshalProjection(t, []models.Insight{fullyPopulatedInsight("i-1")})
+	for _, key := range []string{`"confidence":`, `"evidence_scoring":`, `"confidence_band":`} {
+		if strings.Contains(payload, key) {
+			t.Errorf("the recommender payload carries %s:\n%s", key, payload)
 		}
 	}
 }

@@ -28,6 +28,7 @@ func TestLayersCoverTheWholeProductAndNothingElse(t *testing.T) {
 		LayerSourceSummary:      GroupSmall,
 		LayerPackGen:            GroupSmall,
 		LayerFileIngestion:      GroupSmall,
+		LayerIngestionReview:    GroupSmall,
 		LayerExecSummary:        GroupSmall,
 		LayerReportStyle:        GroupSmall,
 		LayerUserProfile:        GroupSmall,

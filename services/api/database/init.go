@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 // The API creates them on startup (idempotent — safe to run every time).
 //
 // Collection names must match between API and Agent:
+//
 //   projects             — project config (API writes, Agent reads)
 //   discoveries          — discovery results (Agent writes, API reads)
 //   project_context      — learning context (Agent reads/writes)
@@ -22,6 +24,18 @@ import (
 var schema = []struct {
 	Name    string
 	Indexes []mongo.IndexModel
+
+	// DropIndexKeys names index KEY PATTERNS that an earlier release created
+	// and this one must remove before creating its own. InitDatabase only
+	// ever CREATES indexes, so without this there is no way to retire one —
+	// and a stale UNIQUE index does not just sit there, it keeps rejecting
+	// writes the new key is supposed to allow.
+	//
+	// Matched on the key pattern rather than the name: an index created
+	// without SetName carries Mongo's auto-generated name, and matching the
+	// key also catches a hand-created equivalent. Dropping an index loses no
+	// data — it was a constraint, not a store.
+	DropIndexKeys []bson.D
 }{
 	{
 		Name: "projects",
@@ -214,32 +228,77 @@ var schema = []struct {
 		Indexes: []mongo.IndexModel{},
 	},
 	{
-		Name: "feedback",
-		Indexes: []mongo.IndexModel{
-			{Keys: bson.D{{Key: "discovery_id", Value: 1}}},
-			{
-				Keys:    bson.D{{Key: "discovery_id", Value: 1}, {Key: "target_type", Value: 1}, {Key: "target_id", Value: 1}},
-				Options: options.Index().SetUnique(true),
-			},
-		},
+		// Feedback — one row per (run, target, READER). The unique index is
+		// what makes a second reader's rating its own row instead of an
+		// overwrite of the first's, and what makes the per-reader upsert
+		// race-safe.
+		//
+		// The earlier index omitted user_id and was unique, so it rejected
+		// the second reader outright. Dropping it is not conditional on
+		// anything: InitDatabase created it on every startup, so EVERY
+		// deployment that has ever run has it, whether or not a single
+		// rating was ever cast — and while it is there the new key is
+		// unreachable.
+		//
+		// The plain discovery_id index stays: it serves both the per-run
+		// aggregation and the cascade that deletes a project's feedback.
+		Name:          "feedback",
+		Indexes:       feedbackIndexes(),
+		DropIndexKeys: []bson.D{legacyFeedbackTargetKey},
 	},
 	{
 		Name: "insights",
 		Indexes: []mongo.IndexModel{
-			{Keys: bson.D{{Key: "project_id", Value: 1}, {Key: "created_at", Value: -1}}},
+			// `_id` is part of this one because the creation-order list sort
+			// ends with it: without a unique final key that order is not
+			// total, and under limit/offset paging a tie means a document can
+			// come back twice or not at all. A two-key index can no longer
+			// serve a three-key sort, so leaving it short would turn every
+			// `?sort=created_at` page into a blocking in-memory sort over the
+			// project's whole history. Deployments that already created the
+			// two-key form keep it, unused.
+			{Keys: bson.D{
+				{Key: "project_id", Value: 1},
+				{Key: "created_at", Value: -1},
+				{Key: "_id", Value: 1},
+			}},
 			{Keys: bson.D{{Key: "project_id", Value: 1}, {Key: "analysis_area", Value: 1}}},
 			{Keys: bson.D{{Key: "project_id", Value: 1}, {Key: "severity", Value: 1}}},
 			{Keys: bson.D{{Key: "discovery_id", Value: 1}}},
 			{Keys: bson.D{{Key: "embedding_model", Value: 1}}},
+			// The default list order. All three keys, in these directions,
+			// because that is the sort the read path issues -- an index on the
+			// score alone would leave Mongo sorting a project's whole history
+			// in memory to break the ties, and a run's documents routinely tie
+			// on both the score and `created_at` (the agent stamps one
+			// timestamp per batch). See database.ListSort.
+			{Keys: bson.D{
+				{Key: "project_id", Value: 1},
+				{Key: "scoring.priority_score", Value: -1},
+				{Key: "created_at", Value: -1},
+				{Key: "_id", Value: 1},
+			}},
 		},
 	},
 	{
 		Name: "recommendations",
 		Indexes: []mongo.IndexModel{
-			{Keys: bson.D{{Key: "project_id", Value: 1}, {Key: "created_at", Value: -1}}},
+			// The same, for the same reason. See the insights entry above.
+			{Keys: bson.D{
+				{Key: "project_id", Value: 1},
+				{Key: "created_at", Value: -1},
+				{Key: "_id", Value: 1},
+			}},
 			{Keys: bson.D{{Key: "project_id", Value: 1}, {Key: "recommendation_category", Value: 1}}},
 			{Keys: bson.D{{Key: "discovery_id", Value: 1}}},
 			{Keys: bson.D{{Key: "embedding_model", Value: 1}}},
+			// The same, for the recommendations list.
+			{Keys: bson.D{
+				{Key: "project_id", Value: 1},
+				{Key: "scoring.priority_score", Value: -1},
+				{Key: "created_at", Value: -1},
+				{Key: "_id", Value: 1},
+			}},
 		},
 	},
 	{
@@ -473,13 +532,51 @@ var schema = []struct {
 	},
 }
 
-// InitDatabase creates all collections and indexes on startup.
+// feedbackIndexes is the feedback collection's index set, named so the
+// migration test can assert against the real thing rather than a copy of it
+// that can drift.
+func feedbackIndexes() []mongo.IndexModel {
+	return []mongo.IndexModel{
+		// Serves both the per-run aggregation and the cascade that removes a
+		// project's feedback.
+		{Keys: bson.D{{Key: "discovery_id", Value: 1}}},
+		// One row per (run, target, READER). This is what makes a second
+		// reader's rating its own row instead of an overwrite of the first's,
+		// and what makes the per-reader upsert race-safe.
+		{
+			Keys: bson.D{
+				{Key: "discovery_id", Value: 1},
+				{Key: "target_type", Value: 1},
+				{Key: "target_id", Value: 1},
+				{Key: "user_id", Value: 1},
+			},
+			Options: options.Index().SetUnique(true).SetName("uq_feedback_target_user"),
+		},
+	}
+}
+
+// legacyFeedbackTargetKey is the key of the unique index that enforced ONE
+// rating per finding for the whole project. It omits the author, so left in
+// place it rejects the second reader with a duplicate-key error even once the
+// four-field index exists — the new key would be unreachable on every
+// deployment that already has data. Dropped by InitDatabase.
+var legacyFeedbackTargetKey = bson.D{
+	{Key: "discovery_id", Value: 1},
+	{Key: "target_type", Value: 1},
+	{Key: "target_id", Value: 1},
+}
+
+// InitDatabase creates all collections and indexes on startup, and runs the
+// data migrations that have to land before the indexes they belong with.
 // Idempotent — safe to call on every startup.
 func InitDatabase(ctx context.Context, db *DB) error {
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	for _, col := range schema {
+		if err := dropLegacyIndexes(initCtx, db.Collection(col.Name), col.DropIndexKeys); err != nil {
+			return fmt.Errorf("init %s indexes: %w", col.Name, err)
+		}
 		if len(col.Indexes) > 0 {
 			if _, err := db.Collection(col.Name).Indexes().CreateMany(initCtx, col.Indexes); err != nil {
 				return fmt.Errorf("init %s indexes: %w", col.Name, err)
@@ -492,4 +589,107 @@ func InitDatabase(ctx context.Context, db *DB) error {
 	}
 
 	return nil
+}
+
+// dropLegacyIndexes removes every index on col whose key pattern is one of
+// keys. Name-independent on purpose — see schema.DropIndexKeys.
+//
+// A missing index and a collection that does not exist yet are both the normal
+// state of a fresh deployment and are not errors. Anything else is returned:
+// silently leaving a stale unique index in place is how a new key becomes
+// unreachable.
+func dropLegacyIndexes(ctx context.Context, col *mongo.Collection, keys []bson.D) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	specs, err := col.Indexes().ListSpecifications(ctx)
+	if err != nil {
+		if isNamespaceNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("list indexes on %s: %w", col.Name(), err)
+	}
+	for _, spec := range specs {
+		for _, key := range keys {
+			if !indexKeyEquals(spec.KeysDocument, key) {
+				continue
+			}
+			if _, err := col.Indexes().DropOne(ctx, spec.Name); err != nil {
+				if isIndexNotFound(err) {
+					continue
+				}
+				return fmt.Errorf("drop legacy index %s on %s: %w", spec.Name, col.Name(), err)
+			}
+			apilog.WithFields(apilog.Fields{
+				"collection": col.Name(),
+				"index":      spec.Name,
+			}).Info("Dropped legacy index superseded by this release")
+		}
+	}
+	return nil
+}
+
+// indexKeyEquals compares an index's stored key document with a wanted key
+// pattern: same fields, same order, same directions.
+func indexKeyEquals(stored bson.Raw, want bson.D) bool {
+	elems, err := stored.Elements()
+	if err != nil || len(elems) != len(want) {
+		return false
+	}
+	for i, elem := range elems {
+		if elem.Key() != want[i].Key {
+			return false
+		}
+		got, ok := elem.Value().AsInt64OK()
+		if !ok {
+			return false
+		}
+		wantDir, ok := indexDirection(want[i].Value)
+		if !ok || got != wantDir {
+			return false
+		}
+	}
+	return true
+}
+
+// indexDirection normalises an index key's direction to int64.
+//
+// bson.D holds `any`, so a key written `{Key: "x", Value: 1}` is an int while
+// the same direction written by another hand can be an int32, int64 or float64.
+// A type switch rather than a single assertion because the cost of getting
+// this wrong is the worst failure this change has: a direction that does not
+// compare equal means a legacy UNIQUE index is silently left in place, and the
+// new key becomes unreachable.
+func indexDirection(v any) (int64, bool) {
+	switch d := v.(type) {
+	case int:
+		return int64(d), true
+	case int32:
+		return int64(d), true
+	case int64:
+		return d, true
+	case float64:
+		return int64(d), true
+	default:
+		return 0, false
+	}
+}
+
+// Mongo error codes that mean "there was nothing to drop", which on a fresh
+// deployment is the expected answer rather than a failure.
+const (
+	mongoErrIndexNotFound     = 27
+	mongoErrNamespaceNotFound = 26
+)
+
+func isIndexNotFound(err error) bool { return hasMongoCode(err, mongoErrIndexNotFound) }
+
+func isNamespaceNotFound(err error) bool { return hasMongoCode(err, mongoErrNamespaceNotFound) }
+
+func hasMongoCode(err error, code int32) bool {
+	var ce mongo.CommandError
+	if errors.As(err, &ce) {
+		return ce.Code == code
+	}
+	return false
 }
