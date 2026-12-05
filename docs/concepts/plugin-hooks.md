@@ -194,7 +194,7 @@ func init() {
 
 Behavior:
 
-- Each group is mounted at `{prefix}/` on the authenticated mux, so every route under the prefix flows through the API server's global auth + RBAC chain. The handler is responsible for its own role checks (use `auth.RequireRole(...)` on the handlers it composes).
+- Each group is mounted at `{prefix}/` on the authenticated mux, so every route under the prefix flows through the API server's global auth + RBAC chain. The handler is responsible for its own access checks: `auth.RequireRole(...)` for a role tier, or `auth.RequirePermission(perm, fallbackRole)` for a route that belongs to a permission — it checks the permission when a `PermissionResolver` is registered and the fallback tier when none is.
 - The handler receives the full request URL including the prefix — plugins typically construct a sub-mux at the same prefix or strip explicitly.
 - Prefixes must start with `/` and must not end with one (the mux appends the trailing slash). The empty string, a `nil` handler, and a duplicate prefix all panic at registration time so a typo fails noisily during boot rather than silently shadowing a built-in route.
 - Groups are mounted after built-in routes; Go's longest-match rule keeps built-in routes preferred for the exact prefixes they own.
