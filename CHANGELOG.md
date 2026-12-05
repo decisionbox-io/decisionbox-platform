@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-05
+
 ### Added
 
 - **`scoring.Reweigh`** re-derives the weight-dependent half of an already scored insight under a different configuration — its weight, severity score and band, flags and priority — from what the stored document carries, and leaves its magnitude and its confidence axis alone. Under the configuration a document was scored with it returns the document unchanged; under any other it returns what scoring under that one produces. `Score` applies its weight through the same functions, so the two cannot disagree.
@@ -21,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`warehouse.FindCapability`.** One walk of a middleware's `Unwrap` chain, for capabilities that run nothing. It ends at a cycle and never compares wrappers by value.
 
 - **A tenant filter on a non-SQL datasource is refused at project create and edit.** The executor checks a filter by reading its predicate in the query text, which it cannot do in another language, so such a datasource refused every query. It is now refused when saved, with the reason.
+
+- **An `ingestion_review` LLM layer.** File ingestion reviews a warehouse built from uploaded files before it goes live, and that review gets its own layer, falling back to the default model like every other layer. The `file_ingestion` layer's description now says what it does: reading uploaded spreadsheets and writing the script that builds the warehouse from them.
 
 ### Changed
 
@@ -121,6 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A capped result lost its truncation caveat behind a middleware that re-exposes `QueryRunner`.** The row-cap check now looks through the wrapper, as the row-offset check already did.
 - **Schema discovery sent a generic SQL sample query to a provider behind middleware**, costing one repair call per table, because it found the provider's own sample builder only by a direct type assertion.
 - **A search hit could hide another with the same name.** Search de-duplicates by kind as well as name.
+- **Uploads over 10 MB failed through the dashboard with a plain 500.** The proxy in front of `/api/*` buffered request bodies up to Next.js's 10 MB default and forwarded a truncated body past it. It now buffers up to 128 MB, above the API's 100 MB per-file cap.
+- **Hovering a citation in a dark-themed view showed an empty box.** The citation tooltip wrote a literal white on a background taken from the page's text colour, so wherever that colour was light the text vanished. Both halves are now theme tokens; nothing changes in the dashboard itself.
 
 ## [0.43.0] - 2026-11-30
 
