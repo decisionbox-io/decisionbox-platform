@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-06
+
 ### Added
 
 - **Permission-aware route gates ([#625](https://github.com/decisionbox-io/decisionbox-platform/issues/625)).** `auth.RequirePermission(perm, fallbackRole)` gates a route on one permission when a `PermissionResolver` is registered, and on the `fallbackRole` tier when none is — so a deployment without a resolver behaves exactly as before. Every API route that belongs to a permission (`project.view`, `project.create`, `project.edit`, `project.delete`, `discovery.run`, `playbook.edit` — saving a project's prompts and analysis areas, also when they arrive through the general project update or a single-warehouse datasource edit (which now keeps the datasource's prompts when it does not send them), `ask.query`, `settings.manage`, `feedback.give`) now uses it, keeping its old tier as the fallback. `auth.Allows` makes the same decision for a handler that learns the permission only after reading the request. `GET /api/v1/me` reports `permissions_enforced`, and the dashboard's `can(perm, fallbackRole)` reads the same authority the API does; the rating thumbs use it.
 - **Ask write tools by permission.** An `askmutation.Tool` may name the `Permission` a caller needs; when the start-turn request carries the caller's resolved permissions (`permissions_enforced`, `caller_permissions`), ask-serve offers, describes and runs a tool only for a caller holding it. A tool naming none, and a turn without permissions, keep the member-or-admin rule.
+
+### Changed
+
+- **The API and ask-serve wait for Qdrant at startup instead of giving up ([#624](https://github.com/decisionbox-io/decisionbox-platform/pull/624)).** When Qdrant was still restarting as the API came up (a rolling upgrade restarts both), the API ran on without vector search, the knowledge-sources provider failed, and Ask answered "initializing" until someone restarted the pod. With `QDRANT_URL` set, the API now retries Qdrant with 2s, 4s, 8s, then 15s pauses for `STARTUP_DEPENDENCY_WAIT` (Go duration, default `3m`, `0` = one attempt), and the knowledge-sources configuration for up to 30s. ask-serve waits for its vector store the same way. **Behaviour change:** if Qdrant is still unreachable after the wait, the API exits non-zero so Kubernetes or Compose restarts it, instead of running on silently without vector search, knowledge sources and Ask. An install with `QDRANT_URL` set and Qdrant permanently down now restarts the API in a loop. Without `QDRANT_URL` nothing changes.
 
 ## [0.44.0] - 2026-12-05
 
