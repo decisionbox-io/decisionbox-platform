@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.45.1] - 2026-12-06
+
 ### Added
 
 - **`auth.PrincipalObserver`.** A plugin registered with `auth.RegisterPrincipalObserver` hears the principal behind every authenticated request (from `auth.ResolvePermissionsMiddleware`), so it can keep a login id → email directory that also covers people who only use the API, such as a mobile app. Nothing is registered by default.
