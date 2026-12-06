@@ -3,7 +3,7 @@
 DecisionBox exposes a small set of generic extension points so plugins can add behavior without forking the platform code.
 Each hook is a leaf-level registry: a plugin imports it (often with a blank import) and calls `Register*` from `init()`; the platform consults the registry at the right moment in its normal flow.
 
-This page documents the seven hooks. They are intentionally feature-agnostic so multiple unrelated plugins can attach without naming collisions.
+This page documents the eight hooks. They are intentionally feature-agnostic so multiple unrelated plugins can attach without naming collisions.
 
 ## Hook 1 — Context providers
 
@@ -242,6 +242,36 @@ Behavior:
 - Registering `nil` panics. Order of registration is preserved; later extenders see calls only when earlier ones disclaim ownership (for `Resolve`) or after earlier ones finish (for `Extend`).
 
 The default build registers no extenders; both endpoints return empty lists until a plugin attaches.
+
+## Hook 8 — Principal observer
+
+A plugin can learn who is behind each authenticated request — the login id (`Sub`) and the email it signs in with — to keep a directory of the people using the deployment. It hears everyone who reaches the API, including people who never open a page that reports itself: a mobile app, a script, an API client.
+
+```go
+import (
+    "context"
+
+    "github.com/decisionbox-io/decisionbox/libs/go-common/auth"
+)
+
+type directory struct{}
+
+func (directory) ObservePrincipal(ctx context.Context, p *auth.UserPrincipal) {
+    // Return at once: queue the write, don't make it on the request path.
+}
+
+func init() {
+    auth.RegisterPrincipalObserver(directory{})
+}
+```
+
+Behavior:
+
+- `auth.ResolvePermissionsMiddleware` calls it once per authenticated request, before permissions are resolved, so a resolver error does not hide who made the request. Requests without a principal, or whose principal has no subject, are not observed.
+- It runs on the request path of every request: it must return at once and must not modify the principal.
+- One observer at a time: the last registration wins, and registering `nil` clears it.
+
+The default build registers none.
 
 ## Migration & compatibility
 
