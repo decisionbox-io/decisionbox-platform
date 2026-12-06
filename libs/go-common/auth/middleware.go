@@ -22,6 +22,9 @@ import (
 // proceeds with the un-enriched principal (built-in roles still apply). With no
 // resolver registered (community) the no-op resolver leaves the principal
 // unchanged — zero behaviour change.
+//
+// Every authenticated request passes through here, so this is also where the
+// registered PrincipalObserver hears who made it.
 func ResolvePermissionsMiddleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +33,7 @@ func ResolvePermissionsMiddleware() func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
+			ObservePrincipal(r.Context(), p)
 			perms, roles, err := GetPermissionResolver().Resolve(r.Context(), p)
 			if err != nil {
 				next.ServeHTTP(w, r)
