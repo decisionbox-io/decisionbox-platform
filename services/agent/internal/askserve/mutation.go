@@ -21,6 +21,10 @@ type MutationTool struct {
 	Name        string
 	Description string
 	InputSchema map[string]any
+	// Permission is the permission a caller must hold to be offered this tool
+	// when the turn carries resolved permissions (see turnState.mayUse).
+	// Empty: any caller who may write.
+	Permission string
 	// Run performs the mutation. The agentserver binds any storage handle it
 	// needs into the closure, so the loop stays storage-agnostic.
 	Run func(ctx context.Context, in MutationInput) (MutationOutput, error)

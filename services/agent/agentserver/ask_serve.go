@@ -438,6 +438,7 @@ func buildMutationTools(db *mongo.Database) []askserve.MutationTool {
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: t.InputSchema,
+			Permission:  t.Permission,
 			Run: func(ctx context.Context, in askserve.MutationInput) (askserve.MutationOutput, error) {
 				res, err := t.Run(ctx, gomutation.Request{
 					ProjectID: in.ProjectID,

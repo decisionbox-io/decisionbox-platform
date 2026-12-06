@@ -68,7 +68,7 @@ func (r *runner) route(ctx context.Context, rt *ProjectRuntime, st *turnState) (
 	// Project-level tools (knowledge base; write tools on the native-tool path for a
 	// member+ caller) can answer WITHOUT a datasource. Tell the router they exist so
 	// it can flag a non-data (knowledge / save) question rather than clarify.
-	mutationsCallable := toolsSupported(rt) && st.mayMutate() && len(mutationDefs(rt.MutationTools)) > 0
+	mutationsCallable := toolsSupported(rt) && len(mutationDefs(st.offeredMutations(rt.MutationTools))) > 0
 	hasProjectLevel := rt.KnowledgeProvider != nil || mutationsCallable
 
 	dec, err := r.decideRoute(ctx, st, evidence, hasProjectLevel)

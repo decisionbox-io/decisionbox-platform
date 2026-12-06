@@ -9,6 +9,10 @@ import { DiscoveryQuestion } from '@/lib/api';
 
 jest.mock('next/navigation', () => ({ useParams: () => ({ id: 'p1' }) }));
 jest.mock('@mantine/notifications', () => ({ notifications: { show: jest.fn() } }));
+// A reader whose role may answer discovery questions (questions.answer).
+jest.mock('@/components/PermissionProvider', () => ({
+  usePermissions: () => ({ can: () => true }),
+}));
 // Shell pulls in the whole app chrome — stub it to a passthrough so the test
 // exercises the page body, not the nav.
 jest.mock('@/components/layout/AppShell', () => ({

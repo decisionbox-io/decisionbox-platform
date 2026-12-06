@@ -56,7 +56,7 @@ func promptsFor(routing turnRouting) map[string]string {
 	rt := &ProjectRuntime{}
 	return map[string]string{
 		"text prompt":   buildSystemPrompt(rt, routing, cfg, false, nil),
-		"tools prompt":  buildSystemPromptForTools(rt, routing, cfg, false, false, nil),
+		"tools prompt":  buildSystemPromptForTools(rt, routing, cfg, false, nil, nil),
 		"query_data":    toolQueryData(routing.multi, routing.shapes()).Description,
 		"search_tables": toolSearchTables(routing.shapes().anyCube).Description,
 	}
@@ -248,7 +248,7 @@ func TestToolsPrompt_OffersOnlyToolsTheTurnWasGiven(t *testing.T) {
 				offered = true
 			}
 		}
-		return buildSystemPromptForTools(rt, routing, cfg, false, false, nil), offered
+		return buildSystemPromptForTools(rt, routing, cfg, false, nil, nil), offered
 	}
 	multi := func(ds ...DatasourceInfo) turnRouting {
 		return turnRouting{datasources: ds, all: ds, primary: ds[0].ID, multi: true}

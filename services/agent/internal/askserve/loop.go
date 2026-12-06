@@ -200,6 +200,35 @@ func (st *turnState) mayMutate() bool {
 	return st.req.CallerRole == roleMember || st.req.CallerRole == roleAdmin
 }
 
+// mayUse reports whether this turn's caller may use one mutation tool. On a
+// turn that carries resolved permissions, a tool naming a permission is
+// decided by that permission alone — a viewer granted it may use the tool, a
+// member without it may not. Otherwise, and for a tool naming none, the role
+// decides (mayMutate). Fail-closed like mayMutate: an enforced turn with no
+// permissions offers no permission-gated tool.
+func (st *turnState) mayUse(mt MutationTool) bool {
+	if st.req.PermissionsEnforced && mt.Permission != "" {
+		for _, p := range st.req.CallerPermissions {
+			if p == mt.Permission {
+				return true
+			}
+		}
+		return false
+	}
+	return st.mayMutate()
+}
+
+// offeredMutations returns the mutation tools this turn's caller may use.
+func (st *turnState) offeredMutations(tools []MutationTool) []MutationTool {
+	var out []MutationTool
+	for _, mt := range tools {
+		if st.mayUse(mt) {
+			out = append(out, mt)
+		}
+	}
+	return out
+}
+
 // routingQuestion is the question the multi-datasource router reasons over. On a
 // seeded turn it appends the seed entity's label/text so an ambiguous starter
 // (e.g. "how many users?" launched from a churn insight) routes to that entity's
@@ -628,13 +657,12 @@ func (r *runner) runWithTools(ctx context.Context, rt *ProjectRuntime, st *turnS
 	hasSchema := rt.Schema != nil
 	hasInsights := rt.InsightsProvider != nil
 	hasKnowledge := rt.KnowledgeProvider != nil
-	// Write tools are offered only to a caller who may mutate (member+ / NoAuth),
-	// never to a viewer — matching the classic proposal tools' member+ visibility.
-	var mutations []gollm.ToolDefinition
-	if st.mayMutate() {
-		mutations = mutationDefs(rt.MutationTools)
-	}
-	system := buildSystemPromptForTools(rt, st.routing, r.cfg, st.chartsEnabled, len(mutations) > 0, st.req.SeedContext)
+	// Write tools are offered only to a caller who may use them: by permission
+	// when the turn carries resolved permissions, else member+ / NoAuth — never
+	// a viewer, matching the classic proposal tools' member+ visibility.
+	offered := st.offeredMutations(rt.MutationTools)
+	mutations := mutationDefs(offered)
+	system := buildSystemPromptForTools(rt, st.routing, r.cfg, st.chartsEnabled, offered, st.req.SeedContext)
 
 	var messages []gollm.Message
 	for _, m := range trimHistory(st.req.History, r.cfg.HistoryCharBudget) {
@@ -760,8 +788,8 @@ func (r *runner) runWithTools(ctx context.Context, rt *ProjectRuntime, st *turnS
 			if mt, ok := rt.mutationTool(tc.Name); ok {
 				// Defense in depth: the tool isn't offered to a viewer, but a
 				// backend that ignores the offered-tool set could still return it.
-				if !st.mayMutate() {
-					results = append(results, gollm.ToolResult{CallID: tc.ID, Content: "This action requires the member role or higher; it is not available to your role.", IsError: true})
+				if !st.mayUse(mt) {
+					results = append(results, gollm.ToolResult{CallID: tc.ID, Content: "This action is not available to your role.", IsError: true})
 					continue
 				}
 				// A write must run ALONE — never batched with any other call

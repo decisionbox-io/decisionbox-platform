@@ -21,7 +21,7 @@ jest.mock('@/components/layout/AppShell', () => ({
 let mockCanEdit = true;
 jest.mock('@/components/PermissionProvider', () => ({
   __esModule: true,
-  usePermissions: () => ({ hasRole: () => mockCanEdit, loading: false }),
+  usePermissions: () => ({ can: (perm: string) => perm !== 'project.edit' || mockCanEdit, loading: false }),
 }));
 
 const getProject = jest.fn();

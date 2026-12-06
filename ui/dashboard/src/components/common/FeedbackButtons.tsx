@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { ActionIcon, Group, Text, TextInput, Tooltip } from '@mantine/core';
 import { IconThumbUp, IconThumbUpFilled, IconThumbDown, IconThumbDownFilled } from '@tabler/icons-react';
 import { api, clampToCodePoints, FeedbackTargetType, MAX_FEEDBACK_COMMENT_LEN, TargetFeedback } from '@/lib/api';
+import { usePermissions } from '@/components/PermissionProvider';
 
 interface FeedbackButtonsProps {
   projectId?: string;
@@ -29,6 +30,7 @@ interface FeedbackButtonsProps {
  * other replaces it.
  */
 export default function FeedbackButtons({ projectId, discoveryId, targetType, targetId, feedback, onUpdate }: FeedbackButtonsProps) {
+  const { can } = usePermissions();
   const [current, setCurrent] = useState<TargetFeedback | null>(feedback || null);
   // Held EXACTLY as it arrives, undefined included. Normalising it to null
   // here while the prop stays undefined makes the comparison below true on
@@ -118,6 +120,18 @@ export default function FeedbackButtons({ projectId, discoveryId, targetType, ta
     const tally = count > 0 ? ` (${count})` : '';
     return mine === rating ? `You marked this ${verb} — click to undo` : `${verb === 'useful' ? 'Useful' : 'Not useful'}${tally}`;
   };
+
+  // A reader who may not rate findings still sees how others rated this one,
+  // but gets no thumbs to press: the API would refuse the vote.
+  if (!can('feedback.give', 'viewer')) {
+    if (likes === 0 && dislikes === 0) return null;
+    return (
+      <Group gap={4} wrap="nowrap">
+        {likes > 0 && <Text size="xs" c="dimmed" aria-label={`${likes} found this useful`}><IconThumbUp size={12} /> {likes}</Text>}
+        {dislikes > 0 && <Text size="xs" c="dimmed" aria-label={`${dislikes} found this not useful`}><IconThumbDown size={12} /> {dislikes}</Text>}
+      </Group>
+    );
+  }
 
   return (
     <Group gap={4} wrap="nowrap" onClick={(e) => e.preventDefault()}>
