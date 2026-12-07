@@ -60,8 +60,10 @@ func TestSupportsImages_OpenAI(t *testing.T) {
 		{"gpt-4.1-mini", true},
 		{"gpt-5-nano", true},
 		{"o3", true},
-		{"decisionbox-analysis-model", true}, // gateway alias: Claude backends, images passed through
-		{"decisionbox-blurb-model", true},
+		// Gateway aliases: the catalog cannot know the backend an org routes
+		// to; the gateway reports image_input per alias (ResolveModelInfo).
+		{"decisionbox-analysis-model", false},
+		{"decisionbox-blurb-model", false},
 		{"my-local-model", false}, // uncatalogued behind base_url
 	}
 	for _, c := range cases {
@@ -72,7 +74,7 @@ func TestSupportsImages_OpenAI(t *testing.T) {
 	if !gollm.SupportsImages(providerName, "my-local-model", gollm.ProviderConfig{gollm.ImageInputKey: "true"}) {
 		t.Error("the operator override must turn images on")
 	}
-	if gollm.SupportsImages(providerName, "decisionbox-analysis-model", gollm.ProviderConfig{gollm.ImageInputKey: "false"}) {
+	if gollm.SupportsImages(providerName, "gpt-4o", gollm.ProviderConfig{gollm.ImageInputKey: "false"}) {
 		t.Error("the operator override must turn images off")
 	}
 }

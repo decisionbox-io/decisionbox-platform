@@ -166,17 +166,15 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 		// across the plausible backends; reasoning does not. The gateway
 		// resolves effort itself against the real model id.
 		//
-		// ImageInput is claimed: both aliases route to Claude backends, and
-		// the gateway passes data-URI image parts that follow tool results
-		// through to them (decisionbox-ai-gateway, Ask attachments). It
-		// refuses images for a backend that cannot take them rather than
-		// dropping them, so an alias rerouted to one fails loudly. The
-		// project's image_input config field can still turn it off.
+		// ImageInput is not claimed either, for the same reason: the gateway
+		// reports it per alias on /v1/models (image_input), against the
+		// backend that alias routes to for this organisation, and Ask reads
+		// that (ResolveModelInfo). Every layer alias is covered that way, not
+		// only the two catalogued here.
 		{
 			ID:              "decisionbox-analysis-model",
 			DisplayName:     "DecisionBox Analysis (Opus)",
 			Wire:            gollm.WireOpenAICompat,
-			ImageInput:      true,
 			MaxOutputTokens: 128000,
 			MaxInputTokens:  decisionboxGatewayInputWindow,
 			Encoding:        encO200KBase,
@@ -186,7 +184,6 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			ID:              "decisionbox-blurb-model",
 			DisplayName:     "DecisionBox Blurb (Haiku/Sonnet)",
 			Wire:            gollm.WireOpenAICompat,
-			ImageInput:      true,
 			MaxOutputTokens: 64000,
 			MaxInputTokens:  decisionboxGatewayInputWindow,
 			Encoding:        encO200KBase,

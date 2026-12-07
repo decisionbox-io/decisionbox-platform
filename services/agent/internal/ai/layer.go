@@ -45,6 +45,10 @@ type LayerLLM struct {
 	// Reasoning is this layer's resolved reasoning setting, already applied to
 	// Client via SetReasoning.
 	Reasoning bool
+	// Images says the model can be shown images: from the catalog, the
+	// image_input override, or what the upstream reported (a managed
+	// gateway's alias, which the catalog cannot know).
+	Images bool
 }
 
 // LayerSet resolves a layer key to its LLM. For must never return nil: an

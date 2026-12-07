@@ -93,3 +93,28 @@ func TestImageInputConfigFields(t *testing.T) {
 		t.Errorf("options = %+v, want auto / true / false", fields[0].Options)
 	}
 }
+
+// A managed gateway's alias is not in any catalog, so what the gateway
+// reports about the model behind it decides — unless the operator said
+// otherwise.
+func TestSupportsImagesReported(t *testing.T) {
+	registerImageProviders(t)
+	cases := []struct {
+		name     string
+		model    string
+		cfg      ProviderConfig
+		reported bool
+		want     bool
+	}{
+		{"an alias the upstream says sees images", "decisionbox-ask-model", nil, true, true},
+		{"an alias the upstream says nothing about", "decisionbox-ask-model", nil, false, false},
+		{"the catalog still answers for a model it knows", "vision", nil, false, true},
+		{"the operator's no wins over the upstream", "decisionbox-ask-model", ProviderConfig{ImageInputKey: "false"}, true, false},
+		{"the operator's yes wins over the upstream", "decisionbox-ask-model", ProviderConfig{ImageInputKey: "true"}, false, true},
+	}
+	for _, c := range cases {
+		if got := SupportsImagesReported("test-images-hook", c.model, c.cfg, c.reported); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}

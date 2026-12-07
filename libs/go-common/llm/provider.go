@@ -342,6 +342,11 @@ type RemoteModel struct {
 	// indistinguishable on this wire, so callers OR it with what they already
 	// know rather than treating it as authoritative.
 	Reasoning bool
+
+	// ImageInput reports that the upstream says this model can be shown
+	// images. Like Reasoning, false means "not reported or not supported",
+	// so callers OR it with what the catalog already knows.
+	ImageInput bool
 }
 
 // ModelCapabilities is what a provider can self-report about a model from its
@@ -361,6 +366,12 @@ type ModelCapabilities struct {
 	// not-a-reasoning-model branch for a model that very much is one, which
 	// is how a thinking model ended up budgeted as though it never thinks.
 	Reasoning bool
+
+	// ImageInput reports that the upstream says the model can be shown
+	// images. Same reason as Reasoning: behind a managed gateway's alias the
+	// catalog cannot tell, and Ask would tell a model that sees images that
+	// it cannot.
+	ImageInput bool
 }
 
 // ModelInfoResolver is an optional capability interface: providers that expose

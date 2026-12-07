@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ask_assist` LLM layer** ("Ask assist"), for question help while typing in Ask: suggested questions, completions and did-you-mean. In the small-models group; with DecisionBox AI it maps to `decisionbox-ask-assist-model`.
 - **Thinking off where the model allows it.** `llm.ModelEntry.ThinkingOff` names the `thinking.type` value that switches a model's thinking off (`"disabled"` on Claude Haiku 5.5, on the Claude API, Bedrock, Vertex AI and Azure AI Foundry). A request with `ReasoningEffort: "off"` then sends it and no effort, instead of the lowest effort; models without the value keep the lowest effort, since Sonnet 5.5 and Opus 5.5 reject `"disabled"`.
 
+### Fixed
+
+- **Ask shows pictures to a model behind a managed gateway.** A gateway alias (`decisionbox-ask-model` and the other per-layer aliases) is not in any model catalog, so Ask told the model it could not look at images and refused every picture and scanned page. An OpenAI-compatible endpoint may now report `image_input` per model on `/v1/models` (the DecisionBox AI gateway does, per alias, for the model that alias routes to); `llm.ModelCapabilities.ImageInput` carries it, and each layer's `Images` is the catalog, the `image_input` override, or what the endpoint reported (`llm.SupportsImagesReported`). The two catalogued gateway aliases no longer claim images on their own: the endpoint answers for the backend each organisation is routed to.
+
 ## [0.45.1] - 2026-12-06
 
 ### Added
