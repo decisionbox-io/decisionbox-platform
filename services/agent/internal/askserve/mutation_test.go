@@ -818,7 +818,7 @@ func TestBuildSystemPromptForTools_MutationCapabilityLine(t *testing.T) {
 	routing := turnRouting{datasources: []DatasourceInfo{{ID: "default", Dialect: "bigquery"}}}
 
 	rt := &ProjectRuntime{MutationTools: []MutationTool{{Name: "save_note", Description: "Save an operator note."}}}
-	out := buildSystemPromptForTools(rt, routing, Config{}, false, rt.MutationTools, nil)
+	out := buildSystemPromptForTools(rt, routing, Config{}, false, rt.MutationTools, nil, nil)
 	if !strings.Contains(out, "save_note") || !strings.Contains(out, "Save an operator note.") {
 		t.Fatalf("mutation tool not described in prompt:\n%s", out)
 	}
@@ -832,7 +832,7 @@ func TestBuildSystemPromptForTools_MutationCapabilityLine(t *testing.T) {
 	}
 
 	// mutationsAvailable=false (e.g. a viewer) → no capability line, tool undescribed.
-	out2 := buildSystemPromptForTools(rt, routing, Config{}, false, nil, nil)
+	out2 := buildSystemPromptForTools(rt, routing, Config{}, false, nil, nil, nil)
 	if strings.Contains(out2, "NOT read-only") || strings.Contains(out2, "save_note") {
 		t.Fatalf("a viewer (mutations unavailable) should not see the write tool:\n%s", out2)
 	}
@@ -844,7 +844,7 @@ func TestBuildSystemPromptForTools_MutationCapabilityLine(t *testing.T) {
 		{Name: "save_note", Description: "Save an operator note."},
 		{Name: "query_data", Description: "SHADOW built-in."},
 	}}
-	out3 := buildSystemPromptForTools(mixed, routing, Config{}, false, mixed.MutationTools, nil)
+	out3 := buildSystemPromptForTools(mixed, routing, Config{}, false, mixed.MutationTools, nil, nil)
 	if !strings.Contains(out3, "save_note") {
 		t.Fatalf("the real write tool should still be described:\n%s", out3)
 	}
@@ -897,7 +897,7 @@ func TestOfferedMutations_FiltersByPermission(t *testing.T) {
 		t.Fatalf("offered = %+v, want only generate_report", offered)
 	}
 	routing := turnRouting{datasources: []DatasourceInfo{{ID: "default", Dialect: "bigquery"}}}
-	out := buildSystemPromptForTools(&ProjectRuntime{MutationTools: tools}, routing, Config{}, false, offered, nil)
+	out := buildSystemPromptForTools(&ProjectRuntime{MutationTools: tools}, routing, Config{}, false, offered, nil, nil)
 	if strings.Contains(out, "- save_note:") {
 		t.Fatalf("a tool the caller may not use is described in the prompt:\n%s", out)
 	}

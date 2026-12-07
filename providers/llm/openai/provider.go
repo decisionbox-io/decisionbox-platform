@@ -59,7 +59,7 @@ func init() {
 	}, gollm.ProviderMeta{
 		Name:        "OpenAI",
 		Description: "OpenAI API - GPT-4o, GPT-4o-mini, and compatible APIs",
-		ConfigFields: append(append([]gollm.ConfigField{
+		ConfigFields: append(append(append([]gollm.ConfigField{
 			{
 				Key:         "model",
 				Label:       "Model",
@@ -70,7 +70,7 @@ func init() {
 				Description: "Pick a catalogued model or type any OpenAI model ID.",
 			},
 			{Key: "base_url", Label: "Base URL", Type: "string", Default: "https://api.openai.com/v1", Description: "For OpenAI-compatible APIs"},
-		}, gollm.ContextWindowConfigFields()...), gollm.TLSConfigFields()...),
+		}, gollm.ContextWindowConfigFields()...), gollm.TLSConfigFields()...), gollm.ImageInputConfigFields()...),
 		AuthMethods: []gollm.AuthMethod{
 			{
 				ID: "api_key", Name: "API Key",
@@ -95,6 +95,13 @@ func init() {
 		// response_format json_schema (non-strict, so open-ended objects
 		// in the schema stay expressible).
 		SupportsStructuredOutput: true,
+		// A text-only model rejects image parts, and a base_url can point
+		// this provider at anything, so only a catalog row that says so
+		// counts; the image_input config field covers the rest.
+		ImageInput: func(model string, _ gollm.ProviderConfig) bool {
+			meta, ok := gollm.GetProviderMeta(providerName)
+			return ok && meta.ImageInputFor(model)
+		},
 	})
 }
 

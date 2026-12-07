@@ -213,3 +213,111 @@ func TestParseResponseBody_ToolArgumentsKeepLargeIntegers(t *testing.T) {
 		t.Errorf("tool arguments = %s, want the exact %s", out, big)
 	}
 }
+
+// A request without images must marshal exactly as it did before images
+// existed: provider prompt caches key on the prefix bytes.
+func TestBuildRequestBody_NoImages_ByteIdentical(t *testing.T) {
+	body := BuildRequestBody("gpt-4o", gollm.ChatRequest{
+		Messages: []gollm.Message{
+			{Role: "user", Content: "check"},
+			{Role: "assistant", ToolCalls: []gollm.ToolCall{{ID: "call_1", Name: "run", Input: map[string]interface{}{"q": 1}}}},
+			{Role: "user", ToolResults: []gollm.ToolResult{{CallID: "call_1", Content: "rows: 3"}}},
+		},
+	})
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"model":"gpt-4o","messages":[{"role":"user","content":"check"},` +
+		`{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"run","arguments":"{\"q\":1}"}}]},` +
+		`{"role":"tool","content":"rows: 3","tool_call_id":"call_1"}]}`
+	if string(raw) != want {
+		t.Errorf("body =\n%s\nwant\n%s", raw, want)
+	}
+}
+
+func TestBuildRequestBody_ToolImages_FollowGroupAsOneUserMessage(t *testing.T) {
+	body := BuildRequestBody("gpt-4o", gollm.ChatRequest{
+		Messages: []gollm.Message{
+			{Role: "user", ToolResults: []gollm.ToolResult{
+				{CallID: "call_1", Content: "rendered page 1", Images: []gollm.Image{{MediaType: "image/png", Data: []byte("\x89PNG fake")}}},
+				{CallID: "call_2", Content: "no picture here"},
+				{CallID: "call_3", Content: "two shots", Images: []gollm.Image{
+					{MediaType: "image/jpeg", Data: []byte("a")},
+					{MediaType: "image/webp", Data: []byte("b")},
+				}},
+			}},
+			{Role: "user", Content: "next"},
+		},
+	})
+	// Three tool messages, then the image message, then the next turn.
+	if len(body.Messages) != 5 {
+		t.Fatalf("messages = %d, want 5", len(body.Messages))
+	}
+	for i, id := range []string{"call_1", "call_2", "call_3"} {
+		m := body.Messages[i]
+		if m.Role != "tool" || m.ToolCallID != id || m.Parts != nil {
+			t.Errorf("message %d = %+v, want a plain tool message for %s", i, m, id)
+		}
+	}
+	if body.Messages[0].Content != "rendered page 1" {
+		t.Errorf("tool text changed: %q", body.Messages[0].Content)
+	}
+
+	raw, err := json.Marshal(body.Messages[3])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"role":"user","content":[` +
+		`{"type":"text","text":"Images returned by tool call call_1:"},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORyBmYWtl"}},` +
+		`{"type":"text","text":"Images returned by tool call call_3:"},` +
+		`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,YQ=="}},` +
+		`{"type":"image_url","image_url":{"url":"data:image/webp;base64,Yg=="}}]}`
+	if string(raw) != want {
+		t.Errorf("image message =\n%s\nwant\n%s", raw, want)
+	}
+	if body.Messages[4].Content != "next" {
+		t.Errorf("following turn = %+v", body.Messages[4])
+	}
+}
+
+// Each group of tool results gets its own image message, placed right
+// after that group, so a later turn's images never move earlier.
+func TestBuildRequestBody_ToolImages_OnePerGroup(t *testing.T) {
+	img := []gollm.Image{{MediaType: "image/png", Data: []byte("x")}}
+	body := BuildRequestBody("gpt-4o", gollm.ChatRequest{
+		Messages: []gollm.Message{
+			{Role: "user", ToolResults: []gollm.ToolResult{{CallID: "a", Content: "1", Images: img}}},
+			{Role: "assistant", ToolCalls: []gollm.ToolCall{{ID: "b", Name: "run"}}},
+			{Role: "user", ToolResults: []gollm.ToolResult{{CallID: "b", Content: "2", Images: img}}},
+		},
+	})
+	roles := make([]string, len(body.Messages))
+	for i, m := range body.Messages {
+		roles[i] = m.Role
+	}
+	want := []string{"tool", "user", "assistant", "tool", "user"}
+	if len(roles) != len(want) {
+		t.Fatalf("roles = %v, want %v", roles, want)
+	}
+	for i := range want {
+		if roles[i] != want[i] {
+			t.Fatalf("roles = %v, want %v", roles, want)
+		}
+	}
+	if body.Messages[1].Parts == nil || body.Messages[4].Parts == nil {
+		t.Error("each image message must carry parts")
+	}
+}
+
+// The response side never sets Parts, so parsing is unaffected.
+func TestMessage_UnmarshalIgnoresParts(t *testing.T) {
+	var m Message
+	if err := json.Unmarshal([]byte(`{"role":"assistant","content":"hi"}`), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Content != "hi" || m.Parts != nil {
+		t.Errorf("message = %+v", m)
+	}
+}

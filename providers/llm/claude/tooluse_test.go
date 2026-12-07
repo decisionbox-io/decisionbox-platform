@@ -262,3 +262,34 @@ func TestChat_StructuredOutput_ForcesToolAndFolds(t *testing.T) {
 		t.Errorf("want 1 forced tool on the wire, got %d", len(tools))
 	}
 }
+
+// "off" on Haiku 5.5 switches thinking off and sends no effort; on Sonnet 5.5,
+// which rejects "disabled", it stays the lowest effort.
+func TestChat_ThinkingOffWhereTheModelAllowsIt(t *testing.T) {
+	for _, c := range []struct {
+		model   string
+		wantOff bool
+	}{{"claude-haiku-5-5", true}, {"claude-sonnet-5-5", false}} {
+		var captured claudeRequest
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&captured)
+			_ = json.NewEncoder(w).Encode(claudeResponse{Model: c.model, Content: []claudeResponseContent{{Type: "text", Text: "ok"}}, StopReason: "end_turn"})
+		}))
+		p := newProviderAgainst(t, server)
+		if _, err := p.Chat(context.Background(), gollm.ChatRequest{
+			Model:           c.model,
+			Messages:        []gollm.Message{{Role: "user", Content: "hi"}},
+			ReasoningEffort: gollm.ReasoningEffortOff,
+		}); err != nil {
+			t.Fatalf("%s: %v", c.model, err)
+		}
+		server.Close()
+		if c.wantOff {
+			if captured.Thinking["type"] != "disabled" || captured.OutputConfig != nil {
+				t.Errorf("%s: thinking=%v output_config=%v", c.model, captured.Thinking, captured.OutputConfig)
+			}
+		} else if captured.Thinking != nil || captured.OutputConfig["effort"] != gollm.ReasoningEffortLow {
+			t.Errorf("%s: thinking=%v output_config=%v", c.model, captured.Thinking, captured.OutputConfig)
+		}
+	}
+}

@@ -113,3 +113,38 @@ func TestUsageToLLM_ThinkingTokens(t *testing.T) {
 		t.Errorf("ToLLM() = %+v, want %+v", got, want)
 	}
 }
+
+func TestToolResultContent(t *testing.T) {
+	if got := ToolResultContent(gollm.ToolResult{CallID: "a", Content: "rows: 3"}); got != "rows: 3" {
+		t.Errorf("no images: got %#v, want the plain string (unchanged wire shape)", got)
+	}
+
+	png := []byte("\x89PNG fake")
+	got, ok := ToolResultContent(gollm.ToolResult{
+		CallID:  "a",
+		Content: "page 1",
+		Images:  []gollm.Image{{MediaType: "image/png", Data: png}, {MediaType: "image/jpeg", Data: []byte("jpg")}},
+	}).([]map[string]interface{})
+	if !ok || len(got) != 3 {
+		t.Fatalf("with images: got %#v, want text + 2 image blocks", got)
+	}
+	if got[0]["type"] != "text" || got[0]["text"] != "page 1" {
+		t.Errorf("first block = %#v, want the text", got[0])
+	}
+	want := map[string]interface{}{
+		"type":   "image",
+		"source": map[string]interface{}{"type": "base64", "media_type": "image/png", "data": "iVBORyBmYWtl"},
+	}
+	if !reflect.DeepEqual(got[1], want) {
+		t.Errorf("image block = %#v, want %#v", got[1], want)
+	}
+	if src := got[2]["source"].(map[string]interface{}); src["media_type"] != "image/jpeg" {
+		t.Errorf("second image = %#v", got[2])
+	}
+
+	// The API rejects an empty text block, so an image-only result has none.
+	only, _ := ToolResultContent(gollm.ToolResult{Images: []gollm.Image{{MediaType: "image/png", Data: png}}}).([]map[string]interface{})
+	if len(only) != 1 || only[0]["type"] != "image" {
+		t.Errorf("image-only result = %#v, want one image block", only)
+	}
+}
