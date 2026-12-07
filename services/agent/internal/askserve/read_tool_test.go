@@ -254,3 +254,28 @@ func TestRouter_SkippedWhenAReadToolIsOffered(t *testing.T) {
 		t.Fatalf("final = %+v, ran = %v", store.final, ran)
 	}
 }
+
+// A read tool's structured output is fed back as JSON; no output at all is
+// said in words rather than sent as nothing.
+func TestExecRead_OutputShapes(t *testing.T) {
+	r := &runner{cfg: readCfg(), store: &fakeStore{}}
+	call := gollm.ToolCall{ID: "c1", Name: "run_python"}
+	cases := []struct {
+		out  any
+		want string
+	}{
+		{map[string]any{"rows": 3}, `{"rows":3}`},
+		{nil, "run_python completed with no output."},
+		{"", "run_python completed with no output."},
+	}
+	for _, c := range cases {
+		st := &turnState{req: TurnRequest{TurnID: "t1"}}
+		rd := readTool("run_python", func(context.Context, MutationInput) (MutationOutput, error) {
+			return MutationOutput{Output: c.out}, nil
+		})
+		obs, _ := r.execRead(context.Background(), &ProjectRuntime{}, st, rd, call)
+		if obs != c.want || st.groundedEvents != 1 {
+			t.Errorf("output %#v: obs=%q grounded=%d", c.out, obs, st.groundedEvents)
+		}
+	}
+}
