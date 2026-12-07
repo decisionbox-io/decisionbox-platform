@@ -42,6 +42,7 @@ func TestLayerAliasDerivesEveryOtherLayerSoNoProvisioningVariableIsAdded(t *test
 		llmlayer.LayerAsk:                "decisionbox-ask-model",
 		llmlayer.LayerSQLRepair:          "decisionbox-sql-repair-model",
 		llmlayer.LayerFileIngestion:      "decisionbox-file-ingestion-model",
+		llmlayer.LayerAskAssist:          "decisionbox-ask-assist-model",
 	}
 	for layer, want := range cases {
 		if got := c.layerAlias(layer); got != want {
