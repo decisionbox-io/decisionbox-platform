@@ -218,6 +218,16 @@ type ModelEntry struct {
 	// the blurb generator accepts the model. Meaningful only with Reasoning.
 	AdaptiveThinking bool
 
+	// ThinkingOff is the value of the Anthropic `thinking.type` field that
+	// switches this model's thinking off ("disabled" on Claude Haiku 5.5).
+	// A request asking for ReasoningEffortOff then gets it, instead of the
+	// lowest effort: a short task such as question help in Ask answers in
+	// about a second rather than thinking first. Empty: the model cannot be
+	// told not to think, and "off" is sent as the lowest effort
+	// (ResolveReasoningEffort). The value is per model, not per family —
+	// Sonnet 5.5 rejects "disabled".
+	ThinkingOff string
+
 	// ImageInput declares that the model accepts images in a request.
 	// Read by the ImageInput hook of providers whose wire does not decide
 	// it on its own (the OpenAI-compatible wire, where a text-only model
@@ -801,6 +811,23 @@ func IsReasoningModel(providerName, model string) bool {
 		return false
 	}
 	return e.Reasoning
+}
+
+// ThinkingOffType returns the `thinking.type` value that switches thinking
+// off for (provider, model), or "" when the model has none or is not
+// catalogued (see ModelEntry.ThinkingOff).
+func ThinkingOffType(providerName, model string) string {
+	providersMu.RLock()
+	meta, ok := providerMeta[providerName]
+	providersMu.RUnlock()
+	if !ok {
+		return ""
+	}
+	e, ok := meta.FindModel(model)
+	if !ok {
+		return ""
+	}
+	return e.ThinkingOff
 }
 
 // IsAdaptiveThinkingModel reports whether the catalog row for (provider,

@@ -214,7 +214,11 @@ func (p *ClaudeProvider) Chat(ctx context.Context, req gollm.ChatRequest) (*goll
 	if tc := anthropicwire.ToolChoice(req.ToolChoice, req.DisableParallelToolUse); tc != nil {
 		apiReq.ToolChoice = tc
 	}
-	apiReq.OutputConfig = anthropicwire.OutputConfig(req.ReasoningEffort, gollm.IsReasoningModel("claude", model))
+	if th := anthropicwire.ThinkingOff(req.ReasoningEffort, gollm.ThinkingOffType("claude", model)); th != nil {
+		apiReq.Thinking = th
+	} else {
+		apiReq.OutputConfig = anthropicwire.OutputConfig(req.ReasoningEffort, gollm.IsReasoningModel("claude", model))
+	}
 
 	var lastErr error
 	for attempt := 1; attempt <= p.maxRetries; attempt++ {
@@ -437,6 +441,9 @@ type claudeRequest struct {
 	// OutputConfig carries the reasoning-effort setting on models that take
 	// one (anthropicwire.OutputConfig); nil on every other model.
 	OutputConfig map[string]interface{} `json:"output_config,omitempty"`
+	// Thinking switches thinking off on a model that allows it
+	// (anthropicwire.ThinkingOff); nil otherwise.
+	Thinking map[string]interface{} `json:"thinking,omitempty"`
 }
 
 type claudeResponseContent struct {

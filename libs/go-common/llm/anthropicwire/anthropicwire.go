@@ -6,6 +6,7 @@ package anthropicwire
 
 import (
 	"encoding/base64"
+	"strings"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 )
@@ -139,6 +140,17 @@ func ToolChoice(choice string, disableParallel bool) map[string]interface{} {
 		tc["disable_parallel_tool_use"] = true
 	}
 	return tc
+}
+
+// ThinkingOff returns the `thinking` field that switches thinking off when
+// the request asks for ReasoningEffortOff and the model has a way to do it
+// (offType, from gollm.ThinkingOffType); nil otherwise. When it is set the
+// request carries no output_config: there is no thinking to put an effort on.
+func ThinkingOff(effort, offType string) map[string]interface{} {
+	if offType == "" || strings.ToLower(strings.TrimSpace(effort)) != gollm.ReasoningEffortOff {
+		return nil
+	}
+	return map[string]interface{}{"type": offType}
 }
 
 // OutputConfig returns the value for the request's "output_config" field, or
