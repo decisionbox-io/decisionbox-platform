@@ -876,6 +876,20 @@ func SupportsImages(providerName, model string, cfg ProviderConfig) bool {
 	return meta.ImageInput(model, cfg)
 }
 
+// SupportsImagesReported is SupportsImages for a model whose upstream also
+// reported whether it takes images (a managed gateway's alias, which the
+// catalog cannot see through). The image_input override still decides when
+// set; otherwise either the catalog or the upstream saying yes is enough.
+func SupportsImagesReported(providerName, model string, cfg ProviderConfig, reported bool) bool {
+	switch strings.ToLower(strings.TrimSpace(cfg[ImageInputKey])) {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	return reported || SupportsImages(providerName, model, cfg)
+}
+
 // ImageInputKey is the project-config key that overrides SupportsImages:
 // "true" or "false"; absent or anything else leaves the provider's own
 // answer. Stored in project.LLM.Config.

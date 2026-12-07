@@ -77,6 +77,29 @@ func TestListModels_WindowFromGatewayFields(t *testing.T) {
 	}
 }
 
+// A managed gateway reports, per alias, whether the model behind it can be
+// shown images: the alias hides the model from the catalog, so this is the
+// only way Ask can know.
+func TestListModels_ImageInputFromGateway(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[
+		  {"id":"decisionbox-ask-model","max_input_tokens":200000,"image_input":true},
+		  {"id":"decisionbox-ask-assist-model","max_input_tokens":200000}
+		]}`))
+	}))
+	defer server.Close()
+
+	p := NewOpenAIProvider("k", "m", server.URL, 0)
+	caps, err := p.ResolveModelInfo(context.Background(), "decisionbox-ask-model")
+	if err != nil || !caps.ImageInput {
+		t.Fatalf("decisionbox-ask-model: ImageInput = %v (err %v), want true", caps.ImageInput, err)
+	}
+	caps, err = p.ResolveModelInfo(context.Background(), "decisionbox-ask-assist-model")
+	if err != nil || caps.ImageInput {
+		t.Fatalf("decisionbox-ask-assist-model: ImageInput = %v (err %v), want false", caps.ImageInput, err)
+	}
+}
+
 func TestListModels_Unauthorized(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

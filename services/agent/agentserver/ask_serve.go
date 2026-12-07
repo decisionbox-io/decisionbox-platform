@@ -10,7 +10,6 @@ import (
 	"time"
 
 	gomutation "github.com/decisionbox-io/decisionbox/libs/go-common/askmutation"
-	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	gosources "github.com/decisionbox-io/decisionbox/libs/go-common/sources"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/startup"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/vectorstore"
@@ -380,7 +379,7 @@ func runAskServe(cfg *config.Config) error {
 			MutationTools:     mutationTools,
 			// Whether the answer model can be shown images, so a read tool
 			// (attached files) knows whether to send a picture.
-			ImagesSupported: gollm.SupportsImages(askLayer.Provider, askLayer.Model, askLayer.Config),
+			ImagesSupported: askLayer.Images,
 			Schema:          schemaRouter,
 			Datasources:     datasources,
 			PrimaryID:       primaryID,
