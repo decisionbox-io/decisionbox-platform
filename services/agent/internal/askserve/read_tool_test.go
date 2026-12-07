@@ -226,3 +226,31 @@ func TestLoopTools_ReadToolSeesQueryRows(t *testing.T) {
 		t.Fatalf("query results handed to the read tool = %+v", got)
 	}
 }
+
+// On a multi-datasource project, a conversation with attached files skips
+// the datasource router: the question may be about the files, which the
+// router cannot see, and a clarification would end the turn first.
+func TestRouter_SkippedWhenAReadToolIsOffered(t *testing.T) {
+	ensureToolProvider()
+	ran := false
+	rd := readTool("run_python", func(ctx context.Context, in MutationInput) (MutationOutput, error) {
+		ran = true
+		return MutationOutput{Output: "total = 42"}, nil
+	})
+	p := &scriptedToolProvider{responses: []gollm.ChatResponse{
+		toolCall("run_python", map[string]any{"code": "print(1)"}),
+		toolCall(string(actAnswer), map[string]any{"text": "The file's total is 42."}),
+	}}
+	rt := twoDatasourceRuntime(p, testutil.NewMockWarehouseProvider("sales"), testutil.NewMockWarehouseProvider("crm"), nil, nil)
+	rt.AIClient.SetProvenance("p1", "", "test-tools")
+	rt.MutationTools = []MutationTool{rd}
+
+	store := runRouted(t, rt, "what is the total in my file?")
+
+	if len(p.reqs) == 0 || !hasTool(p.reqs[0].Tools, "run_python") {
+		t.Fatal("the first model call must be the answering loop, not the router")
+	}
+	if store.final.RoutingClarify || !ran || store.final.Status != commonmodels.AskTurnStatusDone {
+		t.Fatalf("final = %+v, ran = %v", store.final, ran)
+	}
+}

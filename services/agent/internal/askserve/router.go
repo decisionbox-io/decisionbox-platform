@@ -73,6 +73,16 @@ func (r *runner) route(ctx context.Context, rt *ProjectRuntime, st *turnState) (
 	if toolsSupported(rt) {
 		st.offerTools(ctx, rt)
 		mutationsCallable = len(mutationDefs(st.offered)) > 0
+		// A read tool is offered (the conversation has attached files): the
+		// question may be about the files rather than any datasource, which
+		// the router cannot see. Leave the datasource choice to the model,
+		// as when routing is off, rather than risk a clarification that ends
+		// the turn before the files can be read.
+		for _, mt := range st.offered {
+			if mt.isRead() {
+				return false
+			}
+		}
 	}
 	hasProjectLevel := rt.KnowledgeProvider != nil || mutationsCallable
 
