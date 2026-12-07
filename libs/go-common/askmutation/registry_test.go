@@ -36,8 +36,9 @@ func TestRegisterTool_Panics(t *testing.T) {
 	t.Cleanup(ResetForTest)
 
 	cases := map[string]Tool{
-		"empty name": {Name: "", Run: okExec},
-		"nil run":    {Name: "x", Run: nil},
+		"empty name":   {Name: "", Run: okExec},
+		"nil run":      {Name: "x", Run: nil},
+		"unknown kind": {Name: "y", Run: okExec, Kind: "delete"},
 	}
 	for name, tool := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -61,4 +62,14 @@ func TestRegisterTool_Panics(t *testing.T) {
 		}()
 		RegisterTool(Tool{Name: "dup", Run: okExec})
 	})
+}
+
+func TestRegisterTool_ReadKindAccepted(t *testing.T) {
+	ResetForTest()
+	t.Cleanup(ResetForTest)
+	RegisterTool(Tool{Name: "run_python", Run: okExec, Kind: KindRead})
+	got := Tools()
+	if len(got) != 1 || got[0].Kind != KindRead {
+		t.Fatalf("Tools() = %+v", got)
+	}
 }

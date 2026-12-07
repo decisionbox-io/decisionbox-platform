@@ -164,7 +164,7 @@ func buildAnthropicMessages(msgs []gollm.Message) ([]map[string]interface{}, err
 				b := map[string]interface{}{
 					"type":        "tool_result",
 					"tool_use_id": r.CallID,
-					"content":     r.Content,
+					"content":     anthropicwire.ToolResultContent(r),
 				}
 				if r.IsError {
 					b["is_error"] = true

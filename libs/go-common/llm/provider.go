@@ -213,6 +213,29 @@ type ToolResult struct {
 	CallID  string
 	Content string
 	IsError bool
+
+	// Images are pictures the tool hands the model along with Content: a
+	// page it rendered, a picture a user attached. Set them only when
+	// SupportsImages reports true for the request's provider and model; a
+	// provider that cannot carry them returns an error rather than drop
+	// them, because a model told "here is the page" and shown nothing
+	// answers from nothing.
+	Images []Image
+}
+
+// Image is one picture sent to the model. MediaType is one of
+// ImageMediaTypes; Data is the encoded file (not base64).
+type Image struct {
+	MediaType string
+	Data      []byte
+}
+
+// ImageMediaTypes are the picture formats every image-capable wire takes.
+var ImageMediaTypes = map[string]bool{
+	"image/png":  true,
+	"image/jpeg": true,
+	"image/gif":  true,
+	"image/webp": true,
 }
 
 // Usage tracks token consumption.

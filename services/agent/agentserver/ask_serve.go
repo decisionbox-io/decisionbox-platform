@@ -10,6 +10,7 @@ import (
 	"time"
 
 	gomutation "github.com/decisionbox-io/decisionbox/libs/go-common/askmutation"
+	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	gosources "github.com/decisionbox-io/decisionbox/libs/go-common/sources"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/startup"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/vectorstore"
@@ -377,11 +378,14 @@ func runAskServe(cfg *config.Config) error {
 			InsightsProvider:  insightsProvider,
 			KnowledgeProvider: knowledgeProvider,
 			MutationTools:     mutationTools,
-			Schema:            schemaRouter,
-			Datasources:       datasources,
-			PrimaryID:         primaryID,
-			BusinessSummary:   project.BusinessSummary,
-			Build:             warehouseBuild,
+			// Whether the answer model can be shown images, so a read tool
+			// (attached files) knows whether to send a picture.
+			ImagesSupported: gollm.SupportsImages(askLayer.Provider, askLayer.Model, askLayer.Config),
+			Schema:          schemaRouter,
+			Datasources:     datasources,
+			PrimaryID:       primaryID,
+			BusinessSummary: project.BusinessSummary,
+			Build:           warehouseBuild,
 		}), nil
 	}
 
@@ -434,26 +438,61 @@ func buildMutationTools(db *mongo.Database) []askserve.MutationTool {
 	out := make([]askserve.MutationTool, 0, len(registered))
 	for _, t := range registered {
 		t := t // capture per-iteration
-		out = append(out, askserve.MutationTool{
+		mt := askserve.MutationTool{
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: t.InputSchema,
 			Permission:  t.Permission,
+			Kind:        askserve.ToolKind(t.Kind),
 			Run: func(ctx context.Context, in askserve.MutationInput) (askserve.MutationOutput, error) {
 				res, err := t.Run(ctx, gomutation.Request{
-					ProjectID: in.ProjectID,
-					SessionID: in.SessionID,
-					TurnID:    in.TurnID,
-					CallerSub: in.CallerSub,
-					Args:      in.Args,
-					Mongo:     db,
+					ProjectID:       in.ProjectID,
+					SessionID:       in.SessionID,
+					TurnID:          in.TurnID,
+					CallerSub:       in.CallerSub,
+					Args:            in.Args,
+					Mongo:           db,
+					ImagesSupported: in.ImagesSupported,
+					QueryResults:    queryResultsOf(in.QueryResults),
 				})
 				if err != nil {
 					return askserve.MutationOutput{}, err
 				}
-				return askserve.MutationOutput{ProposalID: res.ProposalID, Output: res.Output, Ack: res.Ack}, nil
+				return askserve.MutationOutput{ProposalID: res.ProposalID, Output: res.Output, Ack: res.Ack, Images: res.Images}, nil
 			},
-		})
+		}
+		if t.Offered != nil {
+			mt.Offered = func(ctx context.Context, ti askserve.TurnInfo) bool { return t.Offered(ctx, turnOf(ti, db)) }
+		}
+		if t.Prompt != nil {
+			mt.Prompt = func(ctx context.Context, ti askserve.TurnInfo) string { return t.Prompt(ctx, turnOf(ti, db)) }
+		}
+		out = append(out, mt)
+	}
+	return out
+}
+
+// turnOf converts the loop's turn identity to the registry's, binding the
+// shared Mongo handle.
+func turnOf(ti askserve.TurnInfo, db *mongo.Database) gomutation.Turn {
+	return gomutation.Turn{
+		ProjectID:       ti.ProjectID,
+		SessionID:       ti.SessionID,
+		TurnID:          ti.TurnID,
+		CallerSub:       ti.CallerSub,
+		ImagesSupported: ti.ImagesSupported,
+		Mongo:           db,
+	}
+}
+
+// queryResultsOf converts the turn's query results to the registry's shape.
+func queryResultsOf(in []askserve.TurnQueryResult) []gomutation.QueryResult {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]gomutation.QueryResult, len(in))
+	for i, q := range in {
+		out[i] = gomutation.QueryResult{Step: q.Step, Datasource: q.Datasource, Columns: q.Columns, Rows: q.Rows, RowCount: q.RowCount}
 	}
 	return out
 }

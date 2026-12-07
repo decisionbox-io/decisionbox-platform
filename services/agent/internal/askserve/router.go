@@ -65,10 +65,15 @@ func (r *runner) route(ctx context.Context, rt *ProjectRuntime, st *turnState) (
 	// analytics property was correctly irrelevant" produce identical records.
 	st.routeCandidates = datasourceIDs(st.routing.datasources)
 
-	// Project-level tools (knowledge base; write tools on the native-tool path for a
-	// member+ caller) can answer WITHOUT a datasource. Tell the router they exist so
+	// Project-level tools (knowledge base; plugin tools on the native-tool path —
+	// writes for a member+ caller, reads such as the conversation's attached
+	// files) can answer WITHOUT a datasource. Tell the router they exist so
 	// it can flag a non-data (knowledge / save) question rather than clarify.
-	mutationsCallable := toolsSupported(rt) && len(mutationDefs(st.offeredMutations(rt.MutationTools))) > 0
+	mutationsCallable := false
+	if toolsSupported(rt) {
+		st.offerTools(ctx, rt)
+		mutationsCallable = len(mutationDefs(st.offered)) > 0
+	}
 	hasProjectLevel := rt.KnowledgeProvider != nil || mutationsCallable
 
 	dec, err := r.decideRoute(ctx, st, evidence, hasProjectLevel)

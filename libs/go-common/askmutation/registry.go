@@ -1,9 +1,16 @@
 // Package askmutation is the registry through which enterprise plugins expose
-// mutation tools (today: save a note) to the agentic-Ask data-query loop
-// (services/agent/internal/askserve). The loop is a read-only reasoning engine
-// in the community platform; this registry is the single, generic extension
-// point that lets a plugin add a write action without the loop knowing about
-// any particular feature.
+// tools to the agentic-Ask data-query loop (services/agent/internal/askserve):
+// mutation tools (save a note, generate a report) and, since file attachments,
+// read tools (read the files attached to the conversation). The loop is a
+// read-only reasoning engine in the community platform; this registry is the
+// single, generic extension point that lets a plugin add a tool without the
+// loop knowing about any particular feature.
+//
+// A tool's Kind decides how the loop treats it. A mutation is a write: offered
+// to members and admins (or by its Permission), run alone, never evidence. A
+// read tool observes something the caller may see: offered to every caller (or
+// by its Permission), may be batched with other reads, and a successful call is
+// evidence an answer can stand on.
 //
 // The community build registers nothing, so the loop offers no mutation tools
 // and its behaviour is unchanged. The enterprise agent binary blank-imports a
@@ -19,9 +26,49 @@ import (
 	"sync"
 
 	"go.mongodb.org/mongo-driver/mongo"
+
+	"github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 )
 
-// Request is the per-call context a mutation tool receives. The agent binds the
+// Kind is what a tool does to the project: see the package comment.
+type Kind string
+
+const (
+	// KindMutation is a write. The zero value, so every tool registered before
+	// read tools existed keeps its behaviour.
+	KindMutation Kind = ""
+	// KindRead observes and changes nothing.
+	KindRead Kind = "read"
+)
+
+// Turn identifies the turn a tool's Offered and Prompt hooks are asked about.
+type Turn struct {
+	ProjectID string
+	SessionID string
+	TurnID    string
+	CallerSub string
+	// ImagesSupported says the turn's model can be shown images
+	// (Result.Images). A tool that only makes sense with images should not be
+	// offered without it.
+	ImagesSupported bool
+	// Mongo is the shared platform database handle the agent binds at build time.
+	Mongo *mongo.Database
+}
+
+// QueryResult is one successful query_data result of the current turn, as
+// fetched (capped at the serve mode's fetch limit, not the model's preview).
+type QueryResult struct {
+	// Step is the id the model knows the result by ("q1", "q2", …).
+	Step       string
+	Datasource string
+	Columns    []string
+	Rows       []map[string]any
+	// RowCount is what the source reported; more than len(Rows) means Rows
+	// stops at the fetch cap.
+	RowCount int
+}
+
+// Request is the per-call context a tool receives. The agent binds the
 // shared Mongo handle (the loop itself stays storage-agnostic); the rest is the
 // turn identity the tool stamps on whatever it persists.
 type Request struct {
@@ -38,9 +85,14 @@ type Request struct {
 	Args map[string]any
 	// Mongo is the shared platform database handle the agent binds at build time.
 	Mongo *mongo.Database
+	// ImagesSupported says the turn's model can be shown Result.Images.
+	ImagesSupported bool
+	// QueryResults are the turn's successful query results so far, in order.
+	// Set for read tools only.
+	QueryResults []QueryResult
 }
 
-// Result is what a mutation tool returns. A tool that produced an approvable
+// Result is what a tool returns. A tool that produced an approvable
 // proposal sets ProposalID so the loop can stamp it on the transcript's
 // ToolEvent; Output is the payload fed back to the model.
 type Result struct {
@@ -58,14 +110,18 @@ type Result struct {
 	// anything derived from the model's arguments, or the safety property the
 	// deterministic acknowledgement exists for is lost. Optional.
 	Ack string
+	// Images are shown to the model with Output (read tools only, and only
+	// when Request.ImagesSupported). They are never persisted on the
+	// transcript, so Output should say what was shown.
+	Images []llm.Image
 }
 
-// Executor runs one mutation invocation. It MUST honour ctx and return a
+// Executor runs one tool invocation. It MUST honour ctx and return a
 // non-nil error on failure (the loop surfaces it to the model as a tool error so
 // it can self-correct or explain).
 type Executor func(ctx context.Context, req Request) (Result, error)
 
-// Tool is one registered mutation tool.
+// Tool is one registered tool.
 type Tool struct {
 	// Name is the wire-level tool identifier the model emits (e.g. "save_note").
 	Name string
@@ -75,8 +131,19 @@ type Tool struct {
 	InputSchema map[string]any
 	// Permission is the permission a caller must hold for the loop to offer
 	// this tool, on a turn that carries the caller's resolved permissions.
-	// Empty: any caller allowed to write may use it.
+	// Empty: any caller allowed to write may use it (a read tool: any caller).
 	Permission string
+	// Kind is a mutation (the default) or a read tool.
+	Kind Kind
+	// Offered, when set, decides per turn whether the tool is offered at all
+	// (e.g. only in a conversation that has attached files). It is asked once
+	// at the start of a turn and must be cheap. Nil: always.
+	Offered func(ctx context.Context, t Turn) bool
+	// Prompt, when set, returns text added to the system prompt of a turn the
+	// tool is offered on: what the tool can work with this turn (the names of
+	// the attached files), never content a user supplied beyond that. Asked
+	// once at the start of the turn.
+	Prompt func(ctx context.Context, t Turn) string
 	// Run executes the tool.
 	Run Executor
 }
@@ -86,7 +153,7 @@ var (
 	registry = map[string]Tool{}
 )
 
-// RegisterTool adds a mutation tool. Plugins call this from init(). Empty name,
+// RegisterTool adds a tool. Plugins call this from init(). Empty name,
 // nil Run, or a duplicate name panics — these are programmer errors at startup.
 func RegisterTool(t Tool) {
 	if t.Name == "" {
@@ -94,6 +161,9 @@ func RegisterTool(t Tool) {
 	}
 	if t.Run == nil {
 		panic(fmt.Sprintf("askmutation: RegisterTool %q called with nil Run", t.Name))
+	}
+	if t.Kind != KindMutation && t.Kind != KindRead {
+		panic(fmt.Sprintf("askmutation: RegisterTool %q has unknown kind %q", t.Name, t.Kind))
 	}
 	mu.Lock()
 	defer mu.Unlock()

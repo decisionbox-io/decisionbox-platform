@@ -132,6 +132,8 @@ func init() {
 		// deliberately chosen a smaller context — the request would
 		// fail instead of the prompt trimming gracefully.
 		EffectiveInputWindow: ollamaEffectiveInputWindow,
+		// ImageInput is left nil: images travel on a tool result, and Chat
+		// rejects tool results (no tool use on this provider yet).
 	})
 }
 

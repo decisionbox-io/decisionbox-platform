@@ -10,43 +10,93 @@ import (
 	commonmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 )
 
-// MutationTool is a write action the ask loop may offer, supplied by the
+// MutationTool is a plugin tool the ask loop may offer, supplied by the
 // agentserver wiring from the go-common askmutation registry (enterprise fills
 // it; a community build registers none, so none are offered — the read-only
 // behaviour is unchanged). The loop treats it as an opaque named tool: it
-// forwards the model's arguments and records the returned proposal id on the
-// transcript. A mutation is NOT evidence — it never grounds a data answer — but
-// a successful one lets the model finish the turn (e.g. to confirm "saved").
+// forwards the model's arguments and records the result on the transcript.
+//
+// Most are writes (Kind ToolMutation): a mutation is NOT evidence — it never
+// grounds a data answer — but a successful one lets the model finish the turn
+// (e.g. to confirm "saved"). A read tool (Kind ToolRead) observes something the
+// caller may see — the files attached to the conversation — and a successful
+// one IS evidence.
 type MutationTool struct {
 	Name        string
 	Description string
 	InputSchema map[string]any
 	// Permission is the permission a caller must hold to be offered this tool
 	// when the turn carries resolved permissions (see turnState.mayUse).
-	// Empty: any caller who may write.
+	// Empty: any caller who may write (a read tool: any caller).
 	Permission string
-	// Run performs the mutation. The agentserver binds any storage handle it
+	// Kind is ToolMutation (the default) or ToolRead.
+	Kind ToolKind
+	// Offered, when set, decides per turn whether the tool is offered at all.
+	// Nil: always.
+	Offered func(ctx context.Context, t TurnInfo) bool
+	// Prompt, when set, returns text added to the system prompt of a turn the
+	// tool is offered on.
+	Prompt func(ctx context.Context, t TurnInfo) string
+	// Run performs the call. The agentserver binds any storage handle it
 	// needs into the closure, so the loop stays storage-agnostic.
 	Run func(ctx context.Context, in MutationInput) (MutationOutput, error)
 }
 
-// MutationInput is the per-call context handed to a mutation tool.
+// ToolKind mirrors askmutation.Kind.
+type ToolKind string
+
+const (
+	// ToolMutation is a write (the zero value).
+	ToolMutation ToolKind = ""
+	// ToolRead observes and changes nothing.
+	ToolRead ToolKind = "read"
+)
+
+// TurnInfo identifies the turn a tool's Offered / Prompt hook is asked about.
+type TurnInfo struct {
+	ProjectID       string
+	SessionID       string
+	TurnID          string
+	CallerSub       string
+	ImagesSupported bool
+}
+
+// MutationInput is the per-call context handed to a plugin tool.
 type MutationInput struct {
 	ProjectID string
 	SessionID string
 	TurnID    string
 	CallerSub string
 	Args      map[string]any
+	// ImagesSupported says MutationOutput.Images will reach the model.
+	ImagesSupported bool
+	// QueryResults are this turn's successful query results so far, with
+	// their fetched rows. Read tools only.
+	QueryResults []TurnQueryResult
 }
 
-// MutationOutput is a mutation tool's result: an optional approvable proposal id
-// (stamped on the ToolEvent), the payload fed back to the model, and an optional
-// deterministic acknowledgement for an ungrounded finish (see askmutation.Result).
+// TurnQueryResult is one successful query_data result of the turn.
+type TurnQueryResult struct {
+	Step       string
+	Datasource string
+	Columns    []string
+	Rows       []map[string]any
+	RowCount   int
+}
+
+// MutationOutput is a plugin tool's result: an optional approvable proposal id
+// (stamped on the ToolEvent), the payload fed back to the model, an optional
+// deterministic acknowledgement for an ungrounded finish (see askmutation.Result),
+// and, for a read tool, images shown to the model (never persisted).
 type MutationOutput struct {
 	ProposalID string
 	Output     any
 	Ack        string
+	Images     []gollm.Image
 }
+
+// isRead reports whether t is a read tool.
+func (t MutationTool) isRead() bool { return t.Kind == ToolRead }
 
 // deferWrite records that a write TOOL was refused because it was batched with
 // other calls. Keyed by tool NAME (a set, not a counter, and not keyed on args):
@@ -202,4 +252,49 @@ func (r *runner) execMutation(ctx context.Context, st *turnState, mt MutationToo
 	// A real proposal was created: acknowledge the save.
 	st.writesSaved++
 	return fmt.Sprintf("%s succeeded — it created a pending change (id %s) the user can review and apply; tell the user it was saved and awaits their approval.", mt.Name, out.ProposalID) + suffix
+}
+
+// execRead runs one read tool call and records its tool event. A successful
+// read is evidence (it grounds the answer, like a query); a failure is fed
+// back as a tool error so the model can correct itself. Images come back for
+// the model only when the turn's model can take them; they are never put on
+// the persisted event.
+func (r *runner) execRead(ctx context.Context, rt *ProjectRuntime, st *turnState, mt MutationTool, tc gollm.ToolCall) (string, []gollm.Image) {
+	ev := commonmodels.ToolEvent{Round: st.round, Name: mt.Name, Args: tc.Input}
+	start := time.Now()
+	out, err := mt.Run(ctx, MutationInput{
+		ProjectID:       st.req.ProjectID,
+		SessionID:       st.req.SessionID,
+		TurnID:          st.req.TurnID,
+		CallerSub:       st.req.CallerSub,
+		Args:            cloneArgs(tc.Input),
+		ImagesSupported: rt.ImagesSupported,
+		QueryResults:    st.queryRows,
+	})
+	ev.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		ev.Error = err.Error()
+		r.emitTool(ctx, st, ev, false)
+		return fmt.Sprintf("%s failed: %s", mt.Name, err.Error()), nil
+	}
+	ev.Output = out.Output
+	r.emitTool(ctx, st, ev, true)
+
+	obs := ""
+	switch v := out.Output.(type) {
+	case nil:
+	case string:
+		obs = v
+	default:
+		if raw, err := json.Marshal(v); err == nil {
+			obs = string(raw)
+		}
+	}
+	if obs == "" {
+		obs = mt.Name + " completed with no output."
+	}
+	if !rt.ImagesSupported {
+		return obs, nil
+	}
+	return obs, out.Images
 }

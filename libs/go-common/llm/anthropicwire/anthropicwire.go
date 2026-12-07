@@ -4,7 +4,11 @@
 // behave identically whichever cloud serves Claude.
 package anthropicwire
 
-import gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
+import (
+	"encoding/base64"
+
+	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
+)
 
 // CacheControl returns a fresh breakpoint marker, the value the Messages
 // API accepts as `cache_control` on a system or content block. "ephemeral"
@@ -54,6 +58,33 @@ func MarkLastMessage(messages []map[string]interface{}) {
 			c[len(c)-1]["cache_control"] = CacheControl()
 		}
 	}
+}
+
+// ToolResultContent returns the value for a tool_result block's "content"
+// field. A result without images keeps the plain string, so the request is
+// byte-identical to one built before images existed and its cached prefix
+// still matches. A result with images becomes a block list: the text (when
+// there is any — the API rejects an empty text block), then one base64
+// image block per picture.
+func ToolResultContent(r gollm.ToolResult) interface{} {
+	if len(r.Images) == 0 {
+		return r.Content
+	}
+	blocks := make([]map[string]interface{}, 0, len(r.Images)+1)
+	if r.Content != "" {
+		blocks = append(blocks, map[string]interface{}{"type": "text", "text": r.Content})
+	}
+	for _, img := range r.Images {
+		blocks = append(blocks, map[string]interface{}{
+			"type": "image",
+			"source": map[string]interface{}{
+				"type":       "base64",
+				"media_type": img.MediaType,
+				"data":       base64.StdEncoding.EncodeToString(img.Data),
+			},
+		})
+	}
+	return blocks
 }
 
 // Usage mirrors the Messages API usage object, including the prompt-cache

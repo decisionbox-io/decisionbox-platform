@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Images on tool results.** `llm.ToolResult.Images` carries pictures a tool hands the model (a rendered page, an attached image). The Anthropic wire (Claude, and Claude on Bedrock) puts them inside the `tool_result`; the OpenAI-compatible wire (OpenAI, LiteLLM, and the OpenAI-compatible paths on Bedrock, Vertex and Azure) follows the tool messages with one user message of `image_url` parts. A request without images is byte-identical to before. `llm.SupportsImages(provider, model, cfg)` says whether a model takes them: from the catalog (`ModelEntry.ImageInput` — Claude, GPT-4o / 4.1 / 5, o3, o4-mini, the DecisionBox AI models), or the provider config's `image_input` override (*Image input* on OpenAI and LiteLLM). A provider that cannot carry images for a request that has them returns an error rather than dropping them.
+- **Read tools in Ask's data-query loop.** `askmutation.Tool` gains a `Kind`: a **read** tool (`askmutation.KindRead`) is offered to every caller holding its permission (viewers included), may run alongside other calls, and a successful call is evidence an answer can stand on; existing tools stay mutations. Per-turn `Offered` and `Prompt` hooks let a plugin offer a tool only when it applies and add its own prompt block; a read tool's result may carry images (passed on only when the turn's model takes them, never persisted) and its request carries the turn's query results with their fetched rows. Used by the enterprise Ask attachments.
+
 ## [0.45.1] - 2026-12-06
 
 ### Added
