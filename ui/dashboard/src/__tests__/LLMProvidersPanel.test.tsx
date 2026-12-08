@@ -714,3 +714,64 @@ describe('LLMProvidersPanel — a failed check on a stored connection says so', 
     expect(document.querySelector('[data-live-error]')?.textContent).toContain('503 upstream');
   });
 });
+
+// --- found live by Mohamed, 2026-12-08 ---------------------------------
+
+// The reserved slot cannot be removed, SAVED OR NOT.
+//
+// The refusal was keyed on a condition that also asks whether the entry has
+// been saved, so on a project with nothing stored — the one this change
+// exists for — the slot offered a delete. Taking it left no entry with that
+// id, no default-model editor, and no way back: Add provider derives an id
+// from a name, and llmProviderIdFromName keeps every reserved id out of
+// reach. A reload was the only cure.
+describe('LLMProvidersPanel — the reserved slot cannot be deleted before its first save', () => {
+  it('offers no remove on an unsaved reserved slot', () => {
+    renderPanel([form({ id: 'default', isNew: true })]);
+    expect(screen.queryByRole('button', { name: 'Remove default' })).not.toBeInTheDocument();
+  });
+
+  it('still offers one on an unsaved secondary entry', () => {
+    renderPanel([form({ id: 'default', isNew: true }), form({ id: 'cheap', isNew: true })]);
+    expect(screen.getByRole('button', { name: 'Remove cheap' })).toBeInTheDocument();
+  });
+
+  // The pair the deletion took with it. The default-model editor belongs to
+  // this id, so it is on the card whether or not the slot has been saved —
+  // which is the half that was fixed earlier, live, and never pinned by a
+  // test. Its sibling is what went wrong above.
+  function renderWithDefaultPair(value: ProviderEntryForm[]) {
+    function Host() {
+      const live = useLiveLayerModels({
+        projectId: 'proj-1', entries: entriesFrom(value), savedEntries: entriesFrom(value),
+      });
+      return (
+        <MantineProvider>
+          <LLMProvidersPanel
+            projectId="proj-1" providers={PROVIDERS} value={value}
+            onChange={jest.fn()} secrets={[]} layersByProviderId={{}} savedIds={[]}
+            defaultModel={{ provider_id: 'default', model: '' }}
+            onDefaultModelChange={jest.fn()}
+            live={live}
+          />
+        </MantineProvider>
+      );
+    }
+    render(<Host />);
+  }
+
+  const DEFAULT_PAIR_COPY = /Every layer uses this unless it has one of its own/i;
+
+  it('keeps the default-model section on the unsaved slot', async () => {
+    renderWithDefaultPair([form({ id: 'default', isNew: true })]);
+    await act(async () => {});
+    expect(screen.getByText(DEFAULT_PAIR_COPY)).toBeInTheDocument();
+  });
+
+  it('puts it on no other entry', async () => {
+    renderWithDefaultPair([form({ id: 'default', isNew: true }), form({ id: 'cheap' })]);
+    await act(async () => {});
+    // One card has it, and it is the reserved one.
+    expect(screen.getAllByText(DEFAULT_PAIR_COPY)).toHaveLength(1);
+  });
+});

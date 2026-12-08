@@ -342,6 +342,19 @@ export function LLMProvidersPanel({
         // word was complete, while duplicate-id validation blocked the save,
         // leaving a reload as the only way out and every other edit lost.
         const isDefault = form.id === DEFAULT_LLM_PROVIDER_ID && !form.isNew;
+        // The RESERVED slot, by its id alone — saved or not.
+        //
+        // What it owns: the default row, and the refusal to be REMOVED. The
+        // second was keyed on `isDefault` instead, which also asks that the
+        // entry has been saved — so on a project with nothing stored the
+        // reserved slot offered a delete, and taking it left no entry with
+        // that id, no default-model editor, and no way back: Add provider
+        // derives an id from a name and llmProviderIdFromName keeps every
+        // reserved id out of reach. A reload was the only cure, which is the
+        // shape of dead end this whole change exists to remove. It got worse
+        // when the default pair moved onto this card, because that is what
+        // disappears with the entry.
+        //
         // The entry that OWNS the default row: the id alone, saved or not.
         //
         // Not `isDefault`, which also asks that the entry has been saved —
@@ -353,7 +366,7 @@ export function LLMProvidersPanel({
         // No form can hold this id by accident: the only two things that
         // produce one are entryFormsFrom (the slot itself) and
         // llmProviderIdFromName, which keeps every reserved id out of reach.
-        const ownsDefaultRow = form.id === DEFAULT_LLM_PROVIDER_ID;
+        const isReservedSlot = form.id === DEFAULT_LLM_PROVIDER_ID;
         const secretKey = llmProviderSecretKey(form.id);
         const savedSecret = secrets.find((s) => s.key === secretKey);
         const idInvalid = !isValidLLMProviderId(form.id);
@@ -400,7 +413,7 @@ export function LLMProvidersPanel({
                     </Tooltip>
                   )}
                 </Group>
-                {!isDefault && (
+                {!isReservedSlot && (
                   <Tooltip
                     disabled={inUseBy.length === 0}
                     label={`Reassign ${inUseBy.join(', ')} first`}
@@ -605,7 +618,7 @@ export function LLMProvidersPanel({
                 * which is also the order that makes the discovered list
                 * available to the picker.
                 */}
-              {ownsDefaultRow && defaultModel && onDefaultModelChange && live && (
+              {isReservedSlot && defaultModel && onDefaultModelChange && live && (
                 <>
                   <Divider />
                   <DefaultLayerModel
