@@ -26,11 +26,11 @@ const modelInfoResolveTimeout = 8 * time.Second
 // Output precedence:  live auto-detection → catalog / default, then capped by
 // the operator max_output_tokens override.
 //
-// reasoning is what live detection reported, and is only ever additive: the
-// caller ORs it with the layer's own setting. It matters behind a managed
-// gateway, where the alias hides the backend model from the catalog and every
-// catalog-keyed reasoning decision would otherwise read false.
-func resolveModelBudget(ctx context.Context, provider gollm.Provider, providerName, model string, cfg gollm.ProviderConfig, persistedWindow int) (window, outputCap int, reasoning bool) {
+// reported is what live detection reported. Its Reasoning and ImageInput are
+// only ever additive: the caller ORs them with what it already knows. They
+// matter behind a managed gateway, where the alias hides the backend model
+// from the catalog and every catalog-keyed decision would otherwise read false.
+func resolveModelBudget(ctx context.Context, provider gollm.Provider, providerName, model string, cfg gollm.ProviderConfig, persistedWindow int) (window, outputCap int, reported gollm.ModelCapabilities) {
 	// Live auto-detection: one best-effort call. Providers without the
 	// capability (or that don't report the numbers) leave live zero-valued.
 	var live gollm.ModelCapabilities
@@ -87,9 +87,10 @@ func resolveModelBudget(ctx context.Context, provider gollm.Provider, providerNa
 		"window_source":  windowSource,
 		"output_cap":     outputCap,
 		"live_reasoning": live.Reasoning,
+		"live_images":    live.ImageInput,
 	}).Info("Resolved model context budget")
 
-	return window, outputCap, live.Reasoning
+	return window, outputCap, live
 }
 
 // projectModelWindowStore binds a project id to the model-window repo so it

@@ -7,8 +7,8 @@ import (
 
 func TestLayersCoverTheWholeProductAndNothingElse(t *testing.T) {
 	ls := Layers()
-	if len(ls) != 18 {
-		t.Fatalf("Layers() returned %d descriptors, want 18 — a layer was added or removed without updating the test (and check whether ConfigVersion should bump: adding one must not)", len(ls))
+	if len(ls) != 20 {
+		t.Fatalf("Layers() returned %d descriptors, want 20 — a layer was added or removed without updating the test (and check whether ConfigVersion should bump: adding one must not)", len(ls))
 	}
 
 	want := map[string]string{
@@ -24,10 +24,12 @@ func TestLayersCoverTheWholeProductAndNothingElse(t *testing.T) {
 		LayerSQLRepair:          GroupSmall,
 		LayerAskRouter:          GroupSmall,
 		LayerAskSuggestions:     GroupSmall,
+		LayerAskAssist:          GroupSmall,
 		LayerTableDescriptions:  GroupSmall,
 		LayerSourceSummary:      GroupSmall,
 		LayerPackGen:            GroupSmall,
 		LayerFileIngestion:      GroupSmall,
+		LayerIngestionReview:    GroupSmall,
 		LayerExecSummary:        GroupSmall,
 		LayerReportStyle:        GroupSmall,
 	}

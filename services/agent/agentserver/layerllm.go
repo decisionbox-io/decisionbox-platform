@@ -69,7 +69,7 @@ type layerSetDeps struct {
 	buildProvider func(ctx context.Context, spec llmlayer.LayerSpec, cred llmlayer.Credential) (gollm.Provider, gollm.ProviderConfig, error)
 	// resolveBudget resolves (window, outputCap) for one target. Defaults to
 	// resolveModelBudget, which includes the live ModelInfoResolver probe.
-	resolveBudget func(ctx context.Context, provider gollm.Provider, spec llmlayer.LayerSpec, persistedWindow int) (window, outputCap int, reasoning bool)
+	resolveBudget func(ctx context.Context, provider gollm.Provider, spec llmlayer.LayerSpec, persistedWindow int) (window, outputCap int, reported gollm.ModelCapabilities)
 	// persistedWindow reads a target's self-calibrated window. Defaults to a
 	// no-op (0) so callers without a Mongo handle need no stub.
 	persistedWindow func(ctx context.Context, spec llmlayer.LayerSpec) int
@@ -140,9 +140,9 @@ func buildLayerSet(ctx context.Context, in layerSetInput) (*layerSet, error) {
 
 	type budget struct {
 		window, outputCap int
-		// reasoning is what live detection reported for this target; it only
-		// ever turns the layer's reasoning setting ON, never off.
-		reasoning bool
+		// reasoning and images are what live detection reported for this
+		// target; they only ever turn a capability ON, never off.
+		reasoning, images bool
 	}
 	providers := map[string]gollm.Provider{}
 	configs := map[string]gollm.ProviderConfig{}
@@ -251,8 +251,8 @@ func buildLayerSet(ctx context.Context, in layerSetInput) (*layerSet, error) {
 		budgetKey := providerKey + "\x00" + spec.Model
 		b, resolved := budgets[budgetKey]
 		if !resolved {
-			window, outputCap, reasoning := deps.resolveBudget(ctx, provider, spec, deps.persistedWindow(ctx, spec))
-			b = budget{window: window, outputCap: outputCap, reasoning: reasoning}
+			window, outputCap, reported := deps.resolveBudget(ctx, provider, spec, deps.persistedWindow(ctx, spec))
+			b = budget{window: window, outputCap: outputCap, reasoning: reported.Reasoning, images: reported.ImageInput}
 			budgets[budgetKey] = b
 		}
 
@@ -289,6 +289,9 @@ func buildLayerSet(ctx context.Context, in layerSetInput) (*layerSet, error) {
 			Window:     b.window,
 			OutputCap:  b.outputCap,
 			Reasoning:  layerReasoning,
+			// The catalog or the image_input override, widened by what the
+			// upstream reported: a gateway alias is not in the catalog.
+			Images: gollm.SupportsImagesReported(spec.Provider, spec.Model, mergedCfg, b.images),
 		}
 	}
 
@@ -311,6 +314,7 @@ func buildLayerSet(ctx context.Context, in layerSetInput) (*layerSet, error) {
 			"window":       l.Window,
 			"output_cap":   l.OutputCap,
 			"reasoning":    l.Reasoning,
+			"images":       l.Images,
 			"prompt_cache": promptCacheLogValue(l.Provider, l.Config),
 		}).Info("Layer LLM resolved")
 	}
@@ -379,7 +383,7 @@ func newLayerSetDeps(cfg *config.Config, secretProvider gosecrets.Provider, proj
 		buildProvider: func(_ context.Context, spec llmlayer.LayerSpec, cred llmlayer.Credential) (gollm.Provider, gollm.ProviderConfig, error) {
 			return llmlayer.BuildProviderWith(spec, cred, opts)
 		},
-		resolveBudget: func(ctx context.Context, provider gollm.Provider, spec llmlayer.LayerSpec, persisted int) (int, int, bool) {
+		resolveBudget: func(ctx context.Context, provider gollm.Provider, spec llmlayer.LayerSpec, persisted int) (int, int, gollm.ModelCapabilities) {
 			return resolveModelBudget(ctx, provider, spec.Provider, spec.Model, gollm.ProviderConfig(spec.Config), persisted)
 		},
 		persistedWindow: func(ctx context.Context, spec llmlayer.LayerSpec) int {

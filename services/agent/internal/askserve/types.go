@@ -60,6 +60,13 @@ type TurnRequest struct {
 	// behaviour does not depend on it. Hand-synced with the enterprise
 	// startTurnRequest.CallerRole.
 	CallerRole string `json:"caller_role,omitempty"`
+	// PermissionsEnforced says the caller's API gates on resolved permissions
+	// rather than on the role tier; CallerPermissions are those permissions.
+	// When set, a mutation tool that names a permission is offered only to a
+	// caller holding it (turnState.mayUse). Unset, CallerRole alone decides, as
+	// before. Hand-synced with the caller's start-turn request.
+	PermissionsEnforced bool     `json:"permissions_enforced,omitempty"`
+	CallerPermissions   []string `json:"caller_permissions,omitempty"`
 }
 
 // SeedContext is the insight / recommendation a seeded Ask conversation is
@@ -126,6 +133,12 @@ type DatasourceInfo struct {
 	// Zero-valued for a datasource whose provider declares nothing, which
 	// resolves to the pre-descriptor behaviour: SQL, entity-shaped, anchoring.
 	gowarehouse.Capability
+
+	// NonSQLLanguage names the language this datasource's queries are written
+	// in when it is NOT SQL (warehouse.NonSQLLanguageOf), and is empty for a
+	// SQL datasource. Capability.QueryLanguage cannot answer this on its own:
+	// it is resolved for every source, SQL dialects included.
+	NonSQLLanguage string
 }
 
 // DatasourceCard mirrors models.WarehouseCard — the structured routing signal

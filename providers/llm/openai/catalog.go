@@ -49,6 +49,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt5InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 5.0, OutputPerMillion: 15.0},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-5-mini",
@@ -58,6 +59,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt5InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 0.30, OutputPerMillion: 1.20},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-5-nano",
@@ -67,6 +69,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt5InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 0.05, OutputPerMillion: 0.40},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-4.1",
@@ -77,6 +80,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt41InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 2.0, OutputPerMillion: 8.0},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-4.1-mini",
@@ -87,6 +91,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt41InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 0.40, OutputPerMillion: 1.60},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-4.1-nano",
@@ -97,6 +102,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt41InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 0.10, OutputPerMillion: 0.40},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-4o",
@@ -107,6 +113,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt4oInputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 2.50, OutputPerMillion: 10.0},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-4o-mini",
@@ -117,6 +124,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt4oInputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 0.15, OutputPerMillion: 0.60},
+			ImageInput:      true,
 		},
 		{
 			ID:              "o3",
@@ -127,6 +135,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  oSeriesInputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 2.0, OutputPerMillion: 8.0},
+			ImageInput:      true,
 		},
 		{
 			ID:              "o4-mini",
@@ -137,6 +146,7 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 			MaxInputTokens:  oSeriesInputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 1.10, OutputPerMillion: 4.40},
+			ImageInput:      true,
 		},
 
 		// DecisionBox AI gateway aliases. The managed gateway is
@@ -155,6 +165,12 @@ func buildOpenAICatalog() []gollm.ModelEntry {
 		// takes an effort setting. Token limits and a pricing estimate hold
 		// across the plausible backends; reasoning does not. The gateway
 		// resolves effort itself against the real model id.
+		//
+		// ImageInput is not claimed either, for the same reason: the gateway
+		// reports it per alias on /v1/models (image_input), against the
+		// backend that alias routes to for this organisation, and Ask reads
+		// that (ResolveModelInfo). Every layer alias is covered that way, not
+		// only the two catalogued here.
 		{
 			ID:              "decisionbox-analysis-model",
 			DisplayName:     "DecisionBox Analysis (Opus)",

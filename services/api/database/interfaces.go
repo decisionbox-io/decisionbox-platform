@@ -132,9 +132,23 @@ type RunStepRepo interface {
 }
 
 // FeedbackRepo abstracts feedback operations for handler unit testing.
+//
+// Every per-reader method takes the caller's id, because a rating belongs to
+// its author and the author is part of the lookup key. The signatures took the
+// author as a new ARGUMENT rather than an option precisely so the compiler
+// enumerates every call site: a feedback read or write that forgot to say who
+// is asking used to be the bug, not a compile error.
+//
+// The reads return models.TargetFeedback — the caller's own rating plus the
+// totals — never the rows, so no caller can accidentally serve one reader's
+// comment to another.
 type FeedbackRepo interface {
-	Upsert(ctx context.Context, fb *models.Feedback) (*models.Feedback, error)
-	ListByDiscovery(ctx context.Context, discoveryID string) ([]*models.Feedback, error)
+	Upsert(ctx context.Context, fb *models.Feedback) (*models.TargetFeedback, error)
+	ListByDiscovery(ctx context.Context, discoveryID, userID string) ([]*models.TargetFeedback, error)
+	// ListRowsByDiscovery is the un-aggregated read, authors and comments
+	// included. Only an admin-gated route may serve it — see the repository.
+	ListRowsByDiscovery(ctx context.Context, discoveryID string) ([]*models.Feedback, error)
+	DeleteMine(ctx context.Context, discoveryID, userID, targetType, targetID string) (*models.TargetFeedback, error)
 	Delete(ctx context.Context, id string) error
 }
 
@@ -149,12 +163,12 @@ type InsightRepo interface {
 	Create(ctx context.Context, insight *commonmodels.StandaloneInsight) error
 	CreateMany(ctx context.Context, insights []*commonmodels.StandaloneInsight) error
 	GetByID(ctx context.Context, id string) (*commonmodels.StandaloneInsight, error)
-	ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneInsight, error)
+	ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneInsight, error)
 	ListByDiscovery(ctx context.Context, discoveryID string) ([]*commonmodels.StandaloneInsight, error)
 	CountByProject(ctx context.Context, projectID string) (int64, error)
 	// The Filtered forms state what the three above leave implicit: marked
 	// duplicates are excluded. Handlers that expose an opt-in call these.
-	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
+	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, sort string, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
 	ListByDiscoveryFiltered(ctx context.Context, discoveryID string, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
 	CountByProjectFiltered(ctx context.Context, projectID string, f ListFilter) (int64, error)
 	UpdateEmbedding(ctx context.Context, id string, embeddingText, embeddingModel string) error
@@ -167,12 +181,12 @@ type RecommendationRepo interface {
 	Create(ctx context.Context, rec *commonmodels.StandaloneRecommendation) error
 	CreateMany(ctx context.Context, recs []*commonmodels.StandaloneRecommendation) error
 	GetByID(ctx context.Context, id string) (*commonmodels.StandaloneRecommendation, error)
-	ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneRecommendation, error)
+	ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneRecommendation, error)
 	ListByDiscovery(ctx context.Context, discoveryID string) ([]*commonmodels.StandaloneRecommendation, error)
 	CountByProject(ctx context.Context, projectID string) (int64, error)
 	// The Filtered forms state what the three above leave implicit: marked
 	// duplicates are excluded. Handlers that expose an opt-in call these.
-	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
+	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, sort string, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
 	ListByDiscoveryFiltered(ctx context.Context, discoveryID string, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
 	CountByProjectFiltered(ctx context.Context, projectID string, f ListFilter) (int64, error)
 	UpdateEmbedding(ctx context.Context, id string, embeddingText, embeddingModel string) error

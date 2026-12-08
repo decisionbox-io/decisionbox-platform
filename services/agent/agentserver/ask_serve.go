@@ -7,9 +7,12 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	gomutation "github.com/decisionbox-io/decisionbox/libs/go-common/askmutation"
 	gosources "github.com/decisionbox-io/decisionbox/libs/go-common/sources"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/startup"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/vectorstore"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai/schema_retrieve"
@@ -69,8 +72,12 @@ func runAskServe(cfg *config.Config) error {
 
 	// One shared vector store (Qdrant) for the insight/recommendation index,
 	// reused across projects for the search_insights tool. A missing store
-	// degrades that one tool, not the whole service.
-	vectorStore, vsCleanup, vsErr := initQdrant(ctx, cfg)
+	// degrades that one tool, not the whole service. Wait for it first: a
+	// rolling upgrade restarts Qdrant alongside this service, and a store
+	// found missing here stays missing until the next restart.
+	vectorStore, vsCleanup, vsErr := askServeWaitForVectorStore(ctx, startup.WaitTimeout(), func(ctx context.Context) (vectorstore.Provider, func(), error) {
+		return initQdrant(ctx, cfg)
+	})
 	if vsErr != nil {
 		applog.WithError(vsErr).Warn("ask-serve: vector store unavailable — search_insights disabled")
 		vectorStore = nil
@@ -82,10 +89,13 @@ func runAskServe(cfg *config.Config) error {
 	// factory. No-op when only the community build is loaded (the search_knowledge
 	// tool is then not offered). Historically Configure was called only on the
 	// discovery path, so ask-serve saw only the no-op — this wires it here too.
-	if err := gosources.Configure(ctx, gosources.Dependencies{
-		Mongo:          mongoClient.Database(),
-		Vectorstore:    vectorStore,
-		SecretProvider: secretProvider,
+	// Retried briefly for the same reason: a failure here is not retried later.
+	if err := askServeConfigureSources(ctx, 30*time.Second, func(ctx context.Context) error {
+		return gosources.Configure(ctx, gosources.Dependencies{
+			Mongo:          mongoClient.Database(),
+			Vectorstore:    vectorStore,
+			SecretProvider: secretProvider,
+		})
 	}); err != nil {
 		applog.WithError(err).Warn("ask-serve: knowledge sources provider configuration failed — search_knowledge disabled")
 	}
@@ -142,6 +152,7 @@ func runAskServe(cfg *config.Config) error {
 		lookups := make(map[string]ai.SchemaProvider, len(warehouses))
 		labels := make(map[string]string, len(warehouses))
 		whTables := make(map[string]map[string]bool, len(warehouses))
+		whHasTables := make(map[string]bool, len(warehouses))
 		for _, wh := range warehouses {
 			whID := warehouseID(wh)
 			labels[whID] = wh.Label
@@ -194,6 +205,7 @@ func runAskServe(cfg *config.Config) error {
 			// silently drops every catalog hit from the cross-datasource view,
 			// which is the one the router reads.
 			whTables[whID] = discovery.SearchAuthority(schemas, catalogRefs)
+			whHasTables[whID] = len(schemas) > 0
 		}
 
 		// Cross-datasource span searcher: one unfiltered Qdrant search over the
@@ -235,7 +247,7 @@ func runAskServe(cfg *config.Config) error {
 						wid = models.DefaultWarehouseID
 					}
 					tset, known := whTables[wid]
-					if !known || !tset[h.Blurb.Table] {
+					if !known || !discovery.SearchAdmits(tset, whHasTables[wid], h.Blurb.Kind, h.Blurb.Table, h.Blurb.DependsOn) {
 						// Stale index for a removed/unindexed datasource, or a
 						// table no longer in the cached schema — treat the cache
 						// as the authority so search and lookup stay consistent.
@@ -297,6 +309,9 @@ func runAskServe(cfg *config.Config) error {
 				FilterValue: wh.FilterValue,
 				Card:        card,
 				Capability:  capability,
+				// From the registry by slug, so a middleware wrapping the live
+				// provider cannot erase it.
+				NonSQLLanguage: gowarehouse.NonSQLLanguageOf(wh.Provider),
 			})
 		}
 
@@ -362,11 +377,14 @@ func runAskServe(cfg *config.Config) error {
 			InsightsProvider:  insightsProvider,
 			KnowledgeProvider: knowledgeProvider,
 			MutationTools:     mutationTools,
-			Schema:            schemaRouter,
-			Datasources:       datasources,
-			PrimaryID:         primaryID,
-			BusinessSummary:   project.BusinessSummary,
-			Build:             warehouseBuild,
+			// Whether the answer model can be shown images, so a read tool
+			// (attached files) knows whether to send a picture.
+			ImagesSupported: askLayer.Images,
+			Schema:          schemaRouter,
+			Datasources:     datasources,
+			PrimaryID:       primaryID,
+			BusinessSummary: project.BusinessSummary,
+			Build:           warehouseBuild,
 		}), nil
 	}
 
@@ -419,25 +437,61 @@ func buildMutationTools(db *mongo.Database) []askserve.MutationTool {
 	out := make([]askserve.MutationTool, 0, len(registered))
 	for _, t := range registered {
 		t := t // capture per-iteration
-		out = append(out, askserve.MutationTool{
+		mt := askserve.MutationTool{
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: t.InputSchema,
+			Permission:  t.Permission,
+			Kind:        askserve.ToolKind(t.Kind),
 			Run: func(ctx context.Context, in askserve.MutationInput) (askserve.MutationOutput, error) {
 				res, err := t.Run(ctx, gomutation.Request{
-					ProjectID: in.ProjectID,
-					SessionID: in.SessionID,
-					TurnID:    in.TurnID,
-					CallerSub: in.CallerSub,
-					Args:      in.Args,
-					Mongo:     db,
+					ProjectID:       in.ProjectID,
+					SessionID:       in.SessionID,
+					TurnID:          in.TurnID,
+					CallerSub:       in.CallerSub,
+					Args:            in.Args,
+					Mongo:           db,
+					ImagesSupported: in.ImagesSupported,
+					QueryResults:    queryResultsOf(in.QueryResults),
 				})
 				if err != nil {
 					return askserve.MutationOutput{}, err
 				}
-				return askserve.MutationOutput{ProposalID: res.ProposalID, Output: res.Output, Ack: res.Ack}, nil
+				return askserve.MutationOutput{ProposalID: res.ProposalID, Output: res.Output, Ack: res.Ack, Images: res.Images}, nil
 			},
-		})
+		}
+		if t.Offered != nil {
+			mt.Offered = func(ctx context.Context, ti askserve.TurnInfo) bool { return t.Offered(ctx, turnOf(ti, db)) }
+		}
+		if t.Prompt != nil {
+			mt.Prompt = func(ctx context.Context, ti askserve.TurnInfo) string { return t.Prompt(ctx, turnOf(ti, db)) }
+		}
+		out = append(out, mt)
+	}
+	return out
+}
+
+// turnOf converts the loop's turn identity to the registry's, binding the
+// shared Mongo handle.
+func turnOf(ti askserve.TurnInfo, db *mongo.Database) gomutation.Turn {
+	return gomutation.Turn{
+		ProjectID:       ti.ProjectID,
+		SessionID:       ti.SessionID,
+		TurnID:          ti.TurnID,
+		CallerSub:       ti.CallerSub,
+		ImagesSupported: ti.ImagesSupported,
+		Mongo:           db,
+	}
+}
+
+// queryResultsOf converts the turn's query results to the registry's shape.
+func queryResultsOf(in []askserve.TurnQueryResult) []gomutation.QueryResult {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]gomutation.QueryResult, len(in))
+	for i, q := range in {
+		out[i] = gomutation.QueryResult{Step: q.Step, Datasource: q.Datasource, Columns: q.Columns, Rows: q.Rows, RowCount: q.RowCount}
 	}
 	return out
 }

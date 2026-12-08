@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/decisionbox-io/decisionbox/libs/go-common/auth"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/policy"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/secrets"
@@ -284,6 +285,9 @@ func (h *ProjectsHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if !rejectAnchoringPromotion(w, p.EffectiveWarehouses()) {
 		return
 	}
+	if !rejectUnenforceableTenantFilter(w, p.EffectiveWarehouses()) {
+		return
+	}
 	// No project id: the refusal happens before the insert that assigns one,
 	// so there is nothing yet to attribute this to but the providers. Passing
 	// p.ID here would look like attribution and be empty in practice.
@@ -355,6 +359,21 @@ func (h *ProjectsHandler) Create(w http.ResponseWriter, r *http.Request) {
 				SeedProjectPrompts(&p, pack)
 			}
 		}
+	}
+
+	// The risk configuration, checked AFTER seeding and before anything is
+	// persisted.
+	//
+	// After seeding, because a seeded project's taxonomy and area mappings
+	// come from the pack and are part of what is being created. Before
+	// persistence, because the update route checks the same rules
+	// unconditionally — so a project created with an illegal weight would
+	// have every later edit rejected with a 400 about a field the edit does
+	// not touch, including an unrelated rename. A refusal here is a refusal a
+	// client can act on; a refusal three screens later is not.
+	if issues := models.ProjectRiskConfigIssues(p.Prompts, p.CategoryWeights); len(issues) > 0 {
+		writeError(w, http.StatusBadRequest, strings.Join(issues, "; "))
+		return
 	}
 
 	// Plan-gate: provider allow-list. Self-hosted Noop permits everything.
@@ -599,6 +618,9 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		if !rejectAnchoringPromotion(w, []models.WarehouseConfig{incoming.Warehouse}) {
 			return
 		}
+		if !rejectUnenforceableTenantFilter(w, []models.WarehouseConfig{incoming.Warehouse}) {
+			return
+		}
 		// A single-warehouse project's only datasource IS the project's
 		// anchor, so swapping it for a non-anchoring source leaves nothing to
 		// carry the project — the same end state the create path refuses, one
@@ -615,6 +637,15 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		if !h.rejectPackShapeMismatch(r.Context(), w, existing.Domain, incoming.Warehouse) {
 			return
 		}
+		// The datasource's own prompts are its playbook, edited through the
+		// prompts routes. A datasource edit that does not send them keeps them;
+		// one that changes them needs playbook.edit, as those routes do.
+		if incoming.Warehouse.Prompts == nil {
+			incoming.Warehouse.Prompts = existing.Warehouse.Prompts
+		} else if !reflect.DeepEqual(incoming.Warehouse.Prompts, existing.Warehouse.Prompts) && !mayChangePlaybook(r) {
+			writeError(w, http.StatusForbidden, "changing the playbook needs the playbook.edit permission")
+			return
+		}
 		existing.Warehouse = incoming.Warehouse
 	}
 	if incoming.LLM.Provider != "" {
@@ -624,7 +655,34 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		existing.Profile = incoming.Profile
 	}
 	if incoming.Prompts != nil {
+		// The prompts are the project's playbook. Changing them here needs the
+		// same permission as the prompts route, or this would be a way round it;
+		// resending them unchanged needs nothing more than this route does.
+		if !reflect.DeepEqual(incoming.Prompts, existing.Prompts) && !mayChangePlaybook(r) {
+			writeError(w, http.StatusForbidden, "changing the playbook needs the playbook.edit permission")
+			return
+		}
 		existing.Prompts = incoming.Prompts
+	}
+	// CategoryWeights is a map: nil means "field not present in this request"
+	// (preserve), and an empty-but-present map means the client cleared every
+	// weight. Without this the field could be set at creation and never
+	// changed or cleared again, while the route answered 200 — the shape of
+	// silent failure this merge exists to avoid.
+	if incoming.CategoryWeights != nil {
+		existing.CategoryWeights = incoming.CategoryWeights
+		if len(incoming.CategoryWeights) == 0 {
+			existing.CategoryWeights = nil
+		}
+	}
+	// Checked after both merges, because the two halves of the risk
+	// configuration are validated against each other: an area's mapping is
+	// read against the project's own taxonomy, and a category weight against
+	// the engine's range. The engine ignores an illegal value, so accepting
+	// one here would answer 200 to a client whose setting will never take.
+	if issues := models.ProjectRiskConfigIssues(existing.Prompts, existing.CategoryWeights); len(issues) > 0 {
+		writeError(w, http.StatusBadRequest, strings.Join(issues, "; "))
+		return
 	}
 	if incoming.Embedding.Provider != "" {
 		existing.Embedding = incoming.Embedding
@@ -964,6 +1022,26 @@ func anchoringProviders(whs []models.WarehouseConfig) []string {
 // ceiling and would ignore the stored value, so the setting would read back as
 // applied while changing nothing — and the user would believe their
 // enrichment-only source had been made able to carry the project.
+// rejectUnenforceableTenantFilter refuses a tenant filter on a datasource whose
+// queries are not SQL. The executor enforces a filter by checking the query
+// text for its predicate, which it cannot do in a language it does not parse,
+// so it refuses every query on such a source while one is set. Saying so here
+// is the difference between a clear refusal and a project that never runs.
+func rejectUnenforceableTenantFilter(w http.ResponseWriter, whs []models.WarehouseConfig) bool {
+	for _, wh := range whs {
+		if strings.TrimSpace(wh.FilterField) == "" {
+			continue
+		}
+		if lang := gowarehouse.NonSQLLanguageOf(wh.Provider); lang != "" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf(
+				"data source %q uses provider %q, which cannot enforce a tenant filter (filter_field): its queries are written in %s, not SQL. Scope this data source through its credential instead.",
+				wh.ID, wh.Provider, lang))
+			return false
+		}
+	}
+	return true
+}
+
 func rejectAnchoringPromotion(w http.ResponseWriter, whs []models.WarehouseConfig) bool {
 	for _, wh := range whs {
 		if wh.Anchoring == nil || wh.Provider == "" {
@@ -982,4 +1060,16 @@ func rejectAnchoringPromotion(w http.ResponseWriter, whs []models.WarehouseConfi
 		}
 	}
 	return true
+}
+
+// mayChangePlaybook reports whether the caller may change a project's playbook
+// (its prompts and analysis areas) — the decision the prompts route's
+// playbook.edit gate makes. A request without a principal is off the auth
+// chain (tests, internal mounts) and is not refused here.
+func mayChangePlaybook(r *http.Request) bool {
+	u, ok := auth.FromContext(r.Context())
+	if !ok || u == nil {
+		return true
+	}
+	return auth.Allows(u, auth.PermPlaybookEdit, "member")
 }

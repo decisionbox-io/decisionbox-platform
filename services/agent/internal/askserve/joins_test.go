@@ -365,11 +365,11 @@ func TestQuerySummary_ScopedIsAbsentUnlessItWasDecided(t *testing.T) {
 // --- tool definition ---------------------------------------------------
 
 func TestToolQueryData_JoinsOnAppearsOnlyForAMultiDatasourceTurn(t *testing.T) {
-	single := toolQueryData(false, false)
+	single := toolQueryData(false, sourceShapes{})
 	if _, ok := single.InputSchema["properties"].(map[string]interface{})["joins_on"]; ok {
 		t.Fatal("a single-datasource turn has nothing to join across; its tool definition must be unchanged")
 	}
-	multi := toolQueryData(true, false)
+	multi := toolQueryData(true, sourceShapes{})
 	spec, ok := multi.InputSchema["properties"].(map[string]interface{})["joins_on"].(map[string]interface{})
 	if !ok {
 		t.Fatal("a multi-datasource turn must offer joins_on")
@@ -502,7 +502,7 @@ func TestPrompt_TextPathShowsTheExactJoinsOnJSON(t *testing.T) {
 
 	// The native path carries the contract in the tool schema instead, so its
 	// prompt is not widened with a form the model cannot get wrong there.
-	tools := buildSystemPromptForTools(rt, multi, Config{}, false, false, nil)
+	tools := buildSystemPromptForTools(rt, multi, Config{}, false, nil, nil, nil)
 	if strings.Contains(tools, `"joins_on":{"source_step"`) {
 		t.Fatalf("the tools prompt should not repeat the JSON form:\n%s", tools)
 	}
