@@ -51,20 +51,24 @@ func (r *InsightRepository) GetByID(ctx context.Context, id string) (*commonmode
 	return &insight, nil
 }
 
-// ListByProject returns a page of the project's documents, excluding the ones
-// already marked as duplicates. ListByProjectFiltered is the same query with
-// that choice made explicitly.
-func (r *InsightRepository) ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneInsight, error) {
-	return r.ListByProjectFiltered(ctx, projectID, limit, offset, ListFilter{})
+// ListByProject returns a page of the project's documents in the given order,
+// excluding the ones already marked as duplicates. ListByProjectFiltered is the
+// same query with that choice made explicitly.
+func (r *InsightRepository) ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneInsight, error) {
+	return r.ListByProjectFiltered(ctx, projectID, limit, offset, sort, ListFilter{})
 }
 
 // ListByProjectFiltered is ListByProject with the duplicate handling stated.
-func (r *InsightRepository) ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, f ListFilter) ([]*commonmodels.StandaloneInsight, error) {
+func (r *InsightRepository) ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, sort string, f ListFilter) ([]*commonmodels.StandaloneInsight, error) {
 	if limit <= 0 {
 		limit = 50
 	}
+	order, err := ListSort(sort)
+	if err != nil {
+		return nil, err
+	}
 	opts := options.Find().
-		SetSort(bson.D{{Key: "created_at", Value: -1}}).
+		SetSort(order).
 		SetLimit(int64(limit)).
 		SetSkip(int64(offset))
 
@@ -155,7 +159,7 @@ func (r *InsightRepository) GetLatestEmbeddingModel(ctx context.Context, project
 		EmbeddingModel string `bson:"embedding_model"`
 	}
 	err := r.db.Collection("insights").FindOne(ctx, bson.M{
-		"project_id":     projectID,
+		"project_id":      projectID,
 		"embedding_model": bson.M{"$ne": ""},
 	}, opts).Decode(&result)
 	if err != nil {

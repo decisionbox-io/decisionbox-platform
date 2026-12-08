@@ -228,6 +228,7 @@ func buildVertexCatalog() []gollm.ModelEntry {
 			Pricing:          gollm.TokenPricing{InputPerMillion: haiku55In, OutputPerMillion: haiku55Out, LongContextThreshold: haiku55LongContextThreshold, LongContextMultiplier: haiku55LongContextMultiplier},
 			Reasoning:        true,
 			AdaptiveThinking: true,
+			ThinkingOff:      "disabled",
 		},
 		{
 			ID:              "claude-opus-4-7",

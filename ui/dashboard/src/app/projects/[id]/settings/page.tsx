@@ -61,7 +61,6 @@ const RECOMMENDATION_VERDICT_OPTIONS = [
 
 export default function ProjectSettingsPage() {
   const { id } = useParams<{ id: string }>();
-  const router = useRouter();
 
   // The per-layer LLM configuration is one state owner shared by the two tabs
   // that show it: a layer row referencing an entry that has not been saved is
@@ -704,9 +703,6 @@ export default function ProjectSettingsPage() {
       </Tabs>
     </Shell>
   );
-
-  // suppress unused warning when router isn't wired into a tab yet
-  void router;
 }
 
 function formatRelativeTime(rfc3339: string): string {

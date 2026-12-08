@@ -217,6 +217,22 @@ type ModelEntry struct {
 	// a short task such as a table description gets a plain, fast answer, so
 	// the blurb generator accepts the model. Meaningful only with Reasoning.
 	AdaptiveThinking bool
+
+	// ThinkingOff is the value of the Anthropic `thinking.type` field that
+	// switches this model's thinking off ("disabled" on Claude Haiku 5.5).
+	// A request asking for ReasoningEffortOff then gets it, instead of the
+	// lowest effort: a short task such as question help in Ask answers in
+	// about a second rather than thinking first. Empty: the model cannot be
+	// told not to think, and "off" is sent as the lowest effort
+	// (ResolveReasoningEffort). The value is per model, not per family —
+	// Sonnet 5.5 rejects "disabled".
+	ThinkingOff string
+
+	// ImageInput declares that the model accepts images in a request.
+	// Read by the ImageInput hook of providers whose wire does not decide
+	// it on its own (the OpenAI-compatible wire, where a text-only model
+	// rejects image parts). Default false: unknown means no.
+	ImageInput bool
 }
 
 // matches reports whether id resolves to this entry. Exact,
@@ -360,6 +376,11 @@ type ProviderMeta struct {
 	// encoding, etc.) resolves at runtime when the saved model matches
 	// an alias of a catalog entry.
 	PreferLiveModelID bool `json:"-"`
+
+	// ImageInput, when non-nil, reports whether a model can be shown
+	// images on a tool result (ToolResult.Images) under the project's
+	// provider config. Callers use SupportsImages. Nil means never.
+	ImageInput func(model string, cfg ProviderConfig) bool `json:"-"`
 }
 
 // FindModel returns the catalog entry whose ID or alias matches the
@@ -461,6 +482,13 @@ func (m ProviderMeta) EncodingFor(model string) string {
 		return e.Encoding
 	}
 	return ""
+}
+
+// ImageInputFor reports the catalog's ImageInput for the given model; false
+// when the model is not catalogued.
+func (m ProviderMeta) ImageInputFor(model string) bool {
+	e, ok := m.FindModel(model)
+	return ok && e.ImageInput
 }
 
 // PricingFor returns the entry's pricing and ok=true when the model
@@ -785,6 +813,23 @@ func IsReasoningModel(providerName, model string) bool {
 	return e.Reasoning
 }
 
+// ThinkingOffType returns the `thinking.type` value that switches thinking
+// off for (provider, model), or "" when the model has none or is not
+// catalogued (see ModelEntry.ThinkingOff).
+func ThinkingOffType(providerName, model string) string {
+	providersMu.RLock()
+	meta, ok := providerMeta[providerName]
+	providersMu.RUnlock()
+	if !ok {
+		return ""
+	}
+	e, ok := meta.FindModel(model)
+	if !ok {
+		return ""
+	}
+	return e.ThinkingOff
+}
+
 // IsAdaptiveThinkingModel reports whether the catalog row for (provider,
 // model) declares that the model thinks only when a request needs it. False
 // when the provider is not registered or the model is not catalogued.
@@ -800,6 +845,74 @@ func IsAdaptiveThinkingModel(providerName, model string) bool {
 		return false
 	}
 	return e.AdaptiveThinking
+}
+
+// SupportsImages reports whether (provider, model) can be shown images on a
+// tool result (ToolResult.Images) under cfg, the project's provider config.
+// False when the provider is not registered or does not declare
+// ImageInput, and whenever ImageInput cannot tell: an image sent to a model
+// that cannot take one fails the whole request.
+//
+// cfg[ImageInputKey] overrides the provider's answer for a registered
+// provider: "true" forces on, "false" forces off, anything else defers.
+// It exists for the model DecisionBox cannot classify — a gateway alias or
+// a proxied vision model — where only the operator knows.
+func SupportsImages(providerName, model string, cfg ProviderConfig) bool {
+	providersMu.RLock()
+	meta, ok := providerMeta[providerName]
+	providersMu.RUnlock()
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg[ImageInputKey])) {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	if meta.ImageInput == nil {
+		return false
+	}
+	return meta.ImageInput(model, cfg)
+}
+
+// SupportsImagesReported is SupportsImages for a model whose upstream also
+// reported whether it takes images (a managed gateway's alias, which the
+// catalog cannot see through). The image_input override still decides when
+// set; otherwise either the catalog or the upstream saying yes is enough.
+func SupportsImagesReported(providerName, model string, cfg ProviderConfig, reported bool) bool {
+	switch strings.ToLower(strings.TrimSpace(cfg[ImageInputKey])) {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	return reported || SupportsImages(providerName, model, cfg)
+}
+
+// ImageInputKey is the project-config key that overrides SupportsImages:
+// "true" or "false"; absent or anything else leaves the provider's own
+// answer. Stored in project.LLM.Config.
+const ImageInputKey = "image_input"
+
+// ImageInputConfigFields returns the dashboard config field for the
+// ImageInputKey override. Providers whose models cannot all be classified
+// from the catalog (OpenAI-compatible endpoints, proxies) append it to
+// their ProviderMeta.ConfigFields.
+func ImageInputConfigFields() []ConfigField {
+	return []ConfigField{
+		{
+			Key:         ImageInputKey,
+			Label:       "Image input",
+			Type:        "string",
+			Description: "Whether the model can be shown images (an attached picture, a rendered document page). Leave on auto to use what DecisionBox knows about the model; set it when a custom or proxied model's real capability differs. A model shown an image it cannot read rejects the request.",
+			Options: []ConfigOption{
+				{Value: "", Label: "Auto — use model catalog"},
+				{Value: "true", Label: "Supported"},
+				{Value: "false", Label: "Not supported"},
+			},
+		},
+	}
 }
 
 // RejectsForcedToolChoice reports whether the catalog row for (provider,

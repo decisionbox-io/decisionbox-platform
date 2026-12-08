@@ -49,6 +49,9 @@ func (p *OpenAIProvider) ListModels(ctx context.Context) ([]gollm.RemoteModel, e
 			// callers can budget for reasoning tokens behind an alias the
 			// catalog cannot see through.
 			Reasoning bool `json:"reasoning"`
+			// ImageInput is non-standard as well: a managed gateway reports
+			// whether the model behind an alias can be shown images.
+			ImageInput bool `json:"image_input"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &decoded); err != nil {
@@ -67,6 +70,7 @@ func (p *OpenAIProvider) ListModels(ctx context.Context) ([]gollm.RemoteModel, e
 			MaxInputTokens:  window,
 			MaxOutputTokens: m.MaxOutputTokens,
 			Reasoning:       m.Reasoning,
+			ImageInput:      m.ImageInput,
 		})
 	}
 	return out, nil

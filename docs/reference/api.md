@@ -155,6 +155,78 @@ The Dashboard surfaces this inventory on its **System** page, adding its own bui
 
 ---
 
+## Scoring
+
+### GET /api/v1/scoring/engines
+
+The confidence engine's calibration, per engine version.
+
+Served rather than duplicated in the dashboard, because a document has to be explained with the cutoffs that actually scored it.
+Everything a reader needs about a specific insight or recommendation is stored on the document itself — its band, the reason, the base, each deduction and the final score (see [Scoring](data-models.md#scoring)).
+This endpoint supplies only the line the document cannot carry: which cutoff its score crossed.
+It also serves the severity-weight contract — `max_weight`, the top of the range a configured weight must fall in, and `global_risk_categories`, the cross-cutting category ids every pack may map an area to — for the same reason: the playbook editor enforces them on input and the pack validator rejects a violation on save, and two copies of a contract are two chances to disagree about it.
+
+```bash
+curl http://localhost:8080/api/v1/scoring/engines
+```
+
+```json
+{
+  "data": {
+    "current_version": 1,
+    "engines": [
+      {
+        "version": 1,
+        "confidence": {
+          "bases": {
+            "confirmed": 0.95,
+            "supported": 0.8,
+            "partial": 0.55,
+            "unverifiable": 0.2,
+            "rejected": 0.05
+          },
+          "default": 0.25,
+          "cutoffs": {"high": 0.75, "medium": 0.4},
+          "floor": 0.05,
+          "docks": [
+            {"code": "degraded_evidence", "label": "A source reported the rows behind this are not a faithful answer to the query", "max": 0.1, "cap": 0.2},
+            {"code": "refuted_arithmetic", "label": "A number's own arithmetic does not reproduce it", "max": 0.1, "cap": 0.15, "shared_cap_with": "refuted_quantifier"},
+            {"code": "refuted_quantifier", "label": "A claim about rank, count or trend is false over the rows it cites", "max": 0.1, "cap": 0.15, "shared_cap_with": "refuted_arithmetic"},
+            {"code": "unresolved_figure", "label": "The text still carries a reference to a number that was never supplied", "max": 0.05},
+            {"code": "sample_ended_early", "label": "Checking ran past the end of the retained row sample", "max": 0.05}
+          ]
+        },
+        "severity": {
+          "amount_bands": [],
+          "share_bands": [{"at": 20, "band": "high"}, {"at": 5, "band": "medium"}],
+          "magnitudes": {"high": 1, "medium": 0.6, "low": 0.25},
+          "baseline": 0.6,
+          "cutoffs": {"high": 0.66, "medium": 0.33},
+          "default_weight": 1,
+          "max_weight": 3,
+          "global_risk_categories": ["compliance", "security", "data_quality"]
+        }
+      }
+    ]
+  }
+}
+```
+
+The example is abridged: each engine also carries a `priority` block with the tier weights and the matrix.
+
+- `current_version` is what this deployment's agent stamps on a document it scores now.
+- `engines` lists every calibration this build can explain a document with, ascending by version. A document whose `engine_version` is absent from the list was scored by a newer agent than this API; a reader should render the rest of the breakdown and omit the cutoff line rather than substitute another version's numbers.
+- `bases` is keyed by the verdict a document carries. The two verdicts that mean validation never ran (`validation_disabled`, `skipped_budget_cap`) are deliberately absent — they take `default`, and their band is terminal rather than decided by a cutoff.
+- `cutoffs` are inclusive: a score at exactly `high` is high.
+- A deduction's `cap` bounds the total it may charge; `shared_cap_with` names the other deduction it shares that total with, which is why two 0.1 deductions can only come to 0.15 between them.
+- `severity.amount_bands` ships EMPTY, and the empty array is the information rather than an omission: an absolute money cutoff is a property of a business, not of the engine, so an unconfigured deployment bands on the share and still shows the amount at stake.
+- `severity.max_weight` is the top of the range a configured severity weight must fall in, `(0, max_weight]`, and `severity.global_risk_categories` are the cross-cutting risk category ids available to every domain pack. See [Risk taxonomy and severity weights](data-models.md#risk-taxonomy-and-severity-weights).
+
+Read-only, and served to any authenticated viewer.
+`Cache-Control: no-store`, because a cached copy would explain a document with whichever version was deployed when the response was cached.
+
+---
+
 ## Providers
 
 ### GET /api/v1/llm/layers
@@ -845,6 +917,10 @@ curl http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/prompts
     "exploration": "# Gaming Analytics Discovery Agent\n\nYou are an autonomous...",
     "recommendations": "# Generate Actionable Recommendations\n\n...",
     "base_context": "## Project Profile\n\n{{PROFILE}}\n\n...",
+    "risk_taxonomy": [
+      { "id": "player_churn", "label": "Player churn", "weight": 2.5 },
+      { "id": "monetization", "label": "Monetization", "weight": 2.0 }
+    ],
     "analysis_areas": {
       "churn": {
         "name": "Churn Risks",
@@ -853,12 +929,18 @@ curl http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/prompts
         "prompt": "# Churn Pattern Analysis\n\n...",
         "is_base": true,
         "enabled": true,
-        "priority": 1
+        "priority": 1,
+        "risk_categories": ["player_churn"]
       }
     }
   }
 }
 ```
+
+`risk_taxonomy` and each area's `risk_categories` / `severity_weight` are the severity weighting: they decide what a finding in the area is multiplied by, and the business-risk flags it carries.
+Both are snapshotted from the domain pack when the project is created and are editable here afterwards.
+A stated weight must be in `(0, 3]`; a category id must be one the taxonomy declares or one of the engine's cross-cutting ids, which [`GET /api/v1/scoring/engines`](#get-apiv1scoringengines) serves alongside the ceiling.
+See [Risk taxonomy and severity weights](data-models.md#risk-taxonomy-and-severity-weights).
 
 ### PUT /api/v1/projects/{id}/prompts
 
@@ -1211,9 +1293,16 @@ Get one recommendation. Same rules as a single insight.
 
 ## Feedback
 
+A rating belongs to its author. Every record is keyed by
+`(discovery_id, target_type, target_id, user_id)`, so one reader's thumb never
+replaces another's, and the endpoints report a finding as **the caller's own
+rating plus the totals** rather than as rows.
+
 ### POST /api/v1/discoveries/{runId}/feedback
 
-Submit feedback on an insight, recommendation, or exploration step.
+Record the caller's rating of an insight, recommendation, or exploration step.
+Requires `viewer` — a rating is the reader's own opinion, not project
+configuration.
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback \
@@ -1240,23 +1329,119 @@ curl -X POST http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/f
 | Field | Required | Values | Description |
 |-------|----------|--------|-------------|
 | `target_type` | Yes | `insight`, `recommendation`, `exploration_step` | What is being rated |
-| `target_id` | Yes | string | ID of the target (insight ID, recommendation index, step number) |
+| `target_id` | Yes | string | ID of the target (insight ID, recommendation ID, step number) |
 | `rating` | Yes | `like`, `dislike` | The rating |
-| `comment` | No | string | Optional comment (typically with dislikes) |
+| `comment` | No | string | Optional comment (typically with dislikes), up to 2000 characters |
 
-Feedback is upserted — one rating per (discovery, target_type, target_id). Submitting again replaces the previous rating.
+`target_id` is limited to 200 characters — it is part of the stored key — and a
+longer `target_id` or `comment` is a `400`. Both limits are counted in
+Unicode characters, not bytes or UTF-16 units. The dashboard caps the comment
+field at the same bound, counted the same way, so a reader cannot write one the
+API will refuse and an emoji costs one character on both sides.
+
+Upserted per reader: submitting again replaces **your own** previous rating of
+that target and nobody else's.
+
+Writes are authorised against the project the run belongs to, resolved from the
+stored discovery rather than from the request body: a reader a project excludes
+through `allowed_roles` gets a `403`, because a rating steers what the next
+discovery run investigates and avoids.
+
+The response is the finding as it now stands, so a client can update both what
+it says about you and what it says about everyone from one call:
+
+```json
+{
+  "data": {
+    "discovery_id": "507f1f77bcf86cd799439013",
+    "target_type": "insight",
+    "target_id": "churn-1",
+    "mine": {
+      "id": "507f1f77bcf86cd799439014",
+      "user_id": "auth0|abc123",
+      "rating": "like",
+      "created_at": "2026-12-01T10:30:00Z"
+    },
+    "likes": 8,
+    "dislikes": 1
+  }
+}
+```
 
 ### GET /api/v1/discoveries/{runId}/feedback
 
-List all feedback for a discovery.
+List one entry per **rated** target of a discovery run, in `(target_type,
+target_id)` order. A target nobody has rated is absent rather than reported as
+empty. Requires `viewer`.
 
 ```bash
 curl http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback
 ```
 
+Each entry has the shape shown above. `mine` is `null` — present and null,
+never absent — when the caller has not rated that target, so a client can tell
+"no rating of mine" from "a field I do not recognise"; `likes` and `dislikes`
+count every reader.
+
+No other reader's row is returned, so a reader's free-text comment is visible
+only to its author and to the database.
+
+### DELETE /api/v1/discoveries/{runId}/feedback
+
+Withdraw the caller's **own** rating of one target. Requires `viewer`: the
+delete is keyed on the caller, so it cannot reach anyone else's rating.
+
+```bash
+curl -X DELETE http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback \
+  -H "Content-Type: application/json" \
+  -d '{"target_type": "insight", "target_id": "churn-1"}'
+```
+
+Idempotent: withdrawing a rating you do not have returns `200` with the
+finding's current state, because that is the state you asked for. The response
+is the same shape as above, with the totals after the withdrawal.
+
+### GET /api/v1/discoveries/{runId}/feedback/records
+
+List every feedback **record** of a run — authors and comments included.
+Requires `admin`, because it names who rated what and carries their free text,
+which the aggregate listing above deliberately does not. Like the writes, it is
+authorised against the project the run belongs to, so an admin of another
+organisation gets a `403` rather than another org's readers and their comments.
+
+```bash
+curl http://localhost:8080/api/v1/discoveries/507f1f77bcf86cd799439013/feedback/records
+```
+
+```json
+{
+  "data": [
+    {
+      "id": "507f1f77bcf86cd799439014",
+      "project_id": "507f1f77bcf86cd799439011",
+      "discovery_id": "507f1f77bcf86cd799439013",
+      "user_id": "auth0|abc123",
+      "target_type": "insight",
+      "target_id": "churn-1",
+      "rating": "dislike",
+      "comment": "This metric definition is wrong for our game",
+      "created_at": "2026-12-01T10:30:00Z"
+    }
+  ]
+}
+```
+
+Sorted by `(target_type, target_id, user_id)`. This is where the `id` the
+delete below takes comes from: the aggregate reads carry no other reader's
+record, so for anyone else's rating — and for a rating written before ratings
+had authors, which no reader's `mine` returns — this is the only way to learn
+it.
+
 ### DELETE /api/v1/feedback/{id}
 
-Delete a feedback entry.
+Delete one feedback record by its id, **whoever wrote it**. Requires `admin`.
+This is how another reader's rating is removed. Get the `id` from the records
+listing above.
 
 ```bash
 curl -X DELETE http://localhost:8080/api/v1/feedback/507f1f77bcf86cd799439014
@@ -1515,6 +1700,10 @@ Reverse lookup used by the dashboard's Add-to-list menu. Returns an array of lis
 ## Read Marks
 
 Per-user state for which insights and recommendations the caller has already opened.
+
+Every route here requires only `viewer`, for the same reason the feedback
+routes do: each record is keyed by `(project_id, user_id, target_type,
+target_id)`, so a caller admitted by the route can only ever mark its own.
 
 ### POST /api/v1/projects/{id}/reads
 

@@ -2,9 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import {
-  Accordion, Badge, Box, Button, Card, Code, Drawer, Grid, Group, Loader, Stack, Table, Text, Title,
-} from '@mantine/core';
+import { Accordion, Badge, Box, Button, Card, Code, Drawer, Grid, Group, Loader, SimpleGrid, Stack, Table, Text, Title } from '@mantine/core';
 import {
   IconAlertTriangle, IconArrowLeft, IconCode, IconDatabase, IconSearch,
 } from '@tabler/icons-react';
@@ -18,11 +16,18 @@ import SimilarItems from '@/components/lists/SimilarItems';
 import { ValidationRouter } from '@/components/validation/ValidationRouter';
 import { ValidationLogRow } from '@/components/validation/ValidationLogRow';
 import { isLegacyValidation } from '@/components/validation/validationShape';
+import { ConfidenceCell } from '@/components/scoring/ConfidenceCell';
+import { SeverityCell } from '@/components/scoring/SeverityCell';
+import { PriorityCell } from '@/components/scoring/PriorityCell';
+import { ScoringBreakdown } from '@/components/scoring/ScoringBreakdown';
+import { RiskFlagChips } from '@/components/scoring/RiskFlagChips';
 import { DatasourceBadge } from '@/components/common/UIComponents';
 import { markRead } from '@/lib/readState';
 import QuestionsDrawer from '@/components/common/QuestionsDrawer';
-import { api, DiscoveryResult, DiscoveryQuestion, Feedback, Insight, Project, SearchResultItem, ExplorationStep, AnalysisLogStep, ValidationLogEntry } from '@/lib/api';
+import { api, DiscoveryResult, DiscoveryQuestion, Insight, Project, SearchResultItem, ExplorationStep, AnalysisLogStep, ValidationLogEntry, TargetFeedback } from '@/lib/api';
 
+// The header icon's tint. `critical` is kept for documents written before
+// severity was derived; the three bands below are what a current run writes.
 const severityColor: Record<string, string> = {
   critical: 'red', high: 'orange', medium: 'yellow', low: 'gray',
 };
@@ -46,7 +51,7 @@ export default function InsightDetailPage() {
   const [insight, setInsight] = useState<Insight | null>(null);
   const [discovery, setDiscovery] = useState<DiscoveryResult | null>(null);
   const [project, setProject] = useState<Project | null>(null);
-  const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [feedback, setFeedback] = useState<TargetFeedback | null>(null);
   const [loading, setLoading] = useState(true);
   const [similarInsights, setSimilarInsights] = useState<SearchResultItem[]>([]);
   // Pending clarifying questions the agent raised about this specific insight.
@@ -210,11 +215,20 @@ export default function InsightDetailPage() {
           <Title order={2}>{insight.name}</Title>
         </Group>
         <Group gap="xs">
-          <Badge color={severityColor[insight.severity] || 'gray'} variant="light">{insight.severity}</Badge>
+          {/* The badge alone here. The figure is in the hover, and under the
+              badge it read as a second score rather than as the measurement
+              the band came from.
+              The baseline marker is off too, which is the ONE surface where
+              it is: this is a row of badges, and a second line under one of
+              them makes that item taller than its neighbours -- and the
+              Assessment panel below states it, so nothing is lost. Everywhere
+              else the marker survives `showDriver={false}`, because a band
+              from an area baseline must not look like a measured one. */}
+          <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity}
+            showDriver={false} showBaselineMarker={false}
+            analysisArea={insight.analysis_area} />
+          <PriorityCell scoring={insight.evidence_scoring} />
           <Badge variant="outline">{insight.analysis_area}</Badge>
-          {insight.affected_count > 0 && (
-            <Badge variant="outline">{insight.affected_count.toLocaleString()} affected</Badge>
-          )}
           {insightDatasources.map((ds) => (
             <Badge key={ds} color="blue" variant="light" title="Datasource this insight was derived from">{ds}</Badge>
           ))}
@@ -256,25 +270,72 @@ export default function InsightDetailPage() {
             numbers right after the description. */}
         <Card withBorder p="lg">
           <Title order={4} mb="sm">Assessment</Title>
-          <Group gap="xl">
+          {/* A grid, not a wrapping row. As a `Group` these items were
+              content-sized inside a card that stays 679px wide at every
+              viewport, so the longest of them decided where the row broke and
+              the same panel rendered in two ragged rows for one insight and
+              three for the next. A grid puts each axis in the same place every
+              time, and the segment, which is prose, gets its own row
+              underneath rather than competing for one.
+
+              Business risk is LAST because it is the one axis a document can
+              lack: anywhere earlier, its absence slides the axes after it into
+              each other's places, so two findings side by side would carry
+              confidence and priority in different corners. */}
+          <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xl" verticalSpacing="md">
             <div>
-              <Text size="xs" c="dimmed">Risk Score</Text>
-              <Text size="lg" fw={700} c={insight.risk_score > 0.7 ? 'red' : insight.risk_score > 0.4 ? 'orange' : 'green'}>
-                {(insight.risk_score * 100).toFixed(0)}%
-              </Text>
+              <Text size="xs" c="dimmed">Severity</Text>
+              {/* The band with the figure that drove it, and the derivation
+                  behind both. A document from before the scorer existed shows
+                  its stored word marked legacy instead — nothing is
+                  recalculated. */}
+              <SeverityCell scoring={insight.evidence_scoring} severity={insight.severity} size="md"
+                showDriver={false} analysisArea={insight.analysis_area} />
             </div>
             <div>
               <Text size="xs" c="dimmed">Confidence</Text>
-              <Text size="lg" fw={700}>{(insight.confidence * 100).toFixed(0)}%</Text>
+              <ConfidenceCell
+                scoring={insight.evidence_scoring}
+                confidence={insight.confidence}
+                size="md"
+              />
             </div>
-            {insight.target_segment && (
+            <div>
+              <Text size="xs" c="dimmed">Priority</Text>
+              <PriorityCell scoring={insight.evidence_scoring} size="md" />
+            </div>
+            {/* What KIND of risk this is, beside how much it matters. Derived
+                from the analysis area's risk categories, so it renders
+                nothing at all on a deployment whose pack declares none —
+                rather than an empty row that would read as "no business
+                risk". */}
+            {insight.evidence_scoring?.risk_flags?.length ? (
               <div>
-                <Text size="xs" c="dimmed">Target Segment</Text>
-                <Text size="sm">{insight.target_segment}</Text>
+                <Text size="xs" c="dimmed">Business risk</Text>
+                <RiskFlagChips scoring={insight.evidence_scoring} size="md" />
               </div>
-            )}
-          </Group>
+            ) : null}
+          </SimpleGrid>
+          {insight.target_segment && (
+            <div style={{ marginTop: 'var(--mantine-spacing-md)' }}>
+              <Text size="xs" c="dimmed">Target Segment</Text>
+              <Text size="sm">{insight.target_segment}</Text>
+            </div>
+          )}
         </Card>
+
+        {/* How this was scored — the full derivation of all three labels, on
+            the page a reader opens to decide whether to believe one of them.
+            The badges above each open their own axis on hover; this is the
+            whole thing without a hover, which is what a reader comparing two
+            findings side by side needs. Absent on a document the scorer never
+            reached. */}
+        {insight.evidence_scoring && (
+          <Card withBorder p="lg" data-testid="scoring-card">
+            <ScoringBreakdown scoring={insight.evidence_scoring} axis="all"
+              analysisArea={insight.analysis_area} />
+          </Card>
+        )}
 
         {/* Key Indicators — plain-language bullets supporting the claim. */}
         {insight.indicators && insight.indicators.length > 0 && (
