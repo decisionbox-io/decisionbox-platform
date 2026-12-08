@@ -1509,6 +1509,8 @@ func (r *runner) finalize(ctx context.Context, st *turnState, fin TurnFinal) {
 	fin.TurnID = st.req.TurnID
 	fin.SessionID = st.req.SessionID
 	fin.Question = st.req.Question
+	fin.Origin = st.req.Origin
+	fin.ScheduleID = st.req.ScheduleID
 	fin.Model = st.model
 	fin.ToolEvents = st.events
 	fin.InputTokens = st.tokensIn

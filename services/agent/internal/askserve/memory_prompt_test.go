@@ -121,3 +121,28 @@ func TestLoopTools_PersonalToolStillRespectsItsOfferedHook(t *testing.T) {
 		}
 	}
 }
+
+func TestTurnOriginIsCarriedOntoTheFinalRecord(t *testing.T) {
+	// A turn the system started for the person (the analyst writing first, a
+	// scheduled question) must be persisted as such, or the conversation
+	// would show it as something they typed.
+	wh := testutil.NewMockWarehouseProvider("ds")
+	p := &scriptedToolProvider{responses: []gollm.ChatResponse{
+		toolCall(string(actQuery), map[string]any{"query": "SELECT 1 FROM ds.t"}),
+		toolCall(string(actAnswer), map[string]any{"text": "Revenue rose."}),
+	}}
+	store := &fakeStore{}
+	r := &runner{cfg: Config{MaxRounds: 8, MaxQueriesPerTurn: 6, MaxFetchRows: 1000, PreviewRows: 50}, store: store}
+
+	r.run(context.Background(), toolRuntime(p, wh, nil, ""), TurnRequest{
+		TurnID: "t1", SessionID: "s1", ProjectID: "p1", Question: "Revenue by region?", CallerRole: "viewer",
+		Origin: "schedule", ScheduleID: "sc1",
+	})
+
+	if store.final == nil {
+		t.Fatal("turn was not finalized")
+	}
+	if store.final.Origin != "schedule" || store.final.ScheduleID != "sc1" {
+		t.Errorf("final origin = %q / %q, want schedule / sc1", store.final.Origin, store.final.ScheduleID)
+	}
+}

@@ -63,6 +63,13 @@ type TurnRequest struct {
 	// what it contains. Hand-synced by JSON tag with the enterprise
 	// startTurnRequest.MemoryBlock.
 	MemoryBlock string `json:"memory_block,omitempty"`
+	// Origin / ScheduleID say who started this turn when the person did not
+	// type it: the enterprise analyst writing first, or a question the person
+	// scheduled (models.AskOrigin*). Recorded on the persisted message so the
+	// conversation shows it for what it is. Empty for a turn the person asked.
+	// Hand-synced by JSON tag with the enterprise startTurnRequest.
+	Origin     string `json:"origin,omitempty"`
+	ScheduleID string `json:"schedule_id,omitempty"`
 	// CallerSub is the auth subject of the user who started the turn, recorded on
 	// any proposal a mutation tool (e.g. save_note) creates so the resulting
 	// change is attributable. Audit metadata only — never an authorization input
