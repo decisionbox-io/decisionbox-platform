@@ -26,7 +26,7 @@ func TestMemoryBlockReachesBothPromptBuilders(t *testing.T) {
 }
 
 func TestNoMemoryLeavesThePromptExactlyAsItWas(t *testing.T) {
-	// Every conversation that is not an analyst one sends "": its prompt must
+	// Every conversation that is not a bot one sends "": its prompt must
 	// be byte-for-byte what it was.
 	rt := &ProjectRuntime{}
 	for _, m := range []string{"", "  \n\t "} {
@@ -62,7 +62,7 @@ func TestMemoryBlockIsBoundedWhateverTheCallerSends(t *testing.T) {
 }
 
 func TestLoopTools_PersonalToolOfferedToViewer(t *testing.T) {
-	// A personal tool touches only the caller's own data (their analyst
+	// A personal tool touches only the caller's own data (their bot
 	// memory), so a viewer is offered it — while an ordinary write registered
 	// beside it is still withheld from the same viewer.
 	wh := testutil.NewMockWarehouseProvider("ds")
@@ -96,7 +96,7 @@ func TestLoopTools_PersonalToolOfferedToViewer(t *testing.T) {
 
 func TestLoopTools_PersonalToolStillRespectsItsOfferedHook(t *testing.T) {
 	// Personal widens who may use a tool, never where it appears: the hook
-	// that keeps it to analyst conversations still decides.
+	// that keeps it to bot conversations still decides.
 	wh := testutil.NewMockWarehouseProvider("ds")
 	personal := MutationTool{
 		Name: "remember", Description: "Remember.", InputSchema: map[string]any{"type": "object"}, Personal: true,
@@ -123,7 +123,7 @@ func TestLoopTools_PersonalToolStillRespectsItsOfferedHook(t *testing.T) {
 }
 
 func TestTurnOriginIsCarriedOntoTheFinalRecord(t *testing.T) {
-	// A turn the system started for the person (the analyst writing first, a
+	// A turn the system started for the person (a bot writing first, a
 	// scheduled question) must be persisted as such, or the conversation
 	// would show it as something they typed.
 	wh := testutil.NewMockWarehouseProvider("ds")

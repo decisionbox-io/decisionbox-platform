@@ -136,7 +136,7 @@ type Tool struct {
 	// Kind is a mutation (the default) or a read tool.
 	Kind Kind
 	// Personal marks a tool that reads or writes only the CALLER's own data
-	// (their analyst memory, their schedules), never the project's. It is
+	// (their bots' memory, their schedules), never the project's. It is
 	// offered to every caller, a viewer too, because what it touches is
 	// theirs; Permission still applies when set. Such a tool MUST resolve
 	// whose data it touches from the turn's stored owner, never from

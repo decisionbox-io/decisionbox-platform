@@ -835,7 +835,7 @@ func writeProfileSection(b *strings.Builder, profile string) {
 const memoryBlockCap = 8000
 
 // writeMemorySection appends the conversation's memory, when the caller sent
-// one: an analyst conversation's running summary of its older part, the notes
+// one: a bot conversation's running summary of its older part, the notes
 // the person asked it to keep, and their schedules. Rendered upstream and
 // appended verbatim, after the profile — who the person is, then what this
 // conversation remembers.

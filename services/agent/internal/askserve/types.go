@@ -56,7 +56,7 @@ type TurnRequest struct {
 	// Hand-synced by JSON tag with the enterprise startTurnRequest.ProfileBlock.
 	ProfileBlock string `json:"profile_block,omitempty"`
 	// MemoryBlock is the conversation's memory, already RENDERED as a prompt
-	// section by the caller: on an analyst conversation, the running summary
+	// section by the caller: on a bot conversation, the running summary
 	// of its older part, the notes the person asked it to keep and their
 	// schedules. Empty on every other conversation. Appended after the
 	// profile and capped here (memoryBlockCap); this server has no notion of
@@ -64,7 +64,7 @@ type TurnRequest struct {
 	// startTurnRequest.MemoryBlock.
 	MemoryBlock string `json:"memory_block,omitempty"`
 	// Origin / ScheduleID say who started this turn when the person did not
-	// type it: the enterprise analyst writing first, or a question the person
+	// type it: an enterprise bot writing first, or a question the person
 	// scheduled (models.AskOrigin*). Recorded on the persisted message so the
 	// conversation shows it for what it is. Empty for a turn the person asked.
 	// Hand-synced by JSON tag with the enterprise startTurnRequest.

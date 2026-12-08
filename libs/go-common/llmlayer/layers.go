@@ -75,10 +75,11 @@ const (
 	// LayerUserProfile — writing the short profile of a person from the
 	// answers they gave and the findings they said were relevant to them.
 	LayerUserProfile = "user_profile"
-	// LayerAnalystMemory — folding the older part of a person's analyst
-	// conversation into its running summary, and deciding whether a finished
-	// run is worth a note to that person. Small and frequent.
-	LayerAnalystMemory = "analyst_memory"
+	// LayerBots — a person's bots' own calls: the interview that shapes a
+	// new bot, deciding whether a finished run or an alert is worth writing
+	// to its person, and folding the older part of a bot conversation into
+	// its running summary. Small and frequent.
+	LayerBots = "bots"
 )
 
 // Layer groups. The dashboard renders main layers expanded and small
@@ -257,9 +258,9 @@ var layers = []Descriptor{
 		Group:       GroupSmall,
 	},
 	{
-		Key:         LayerAnalystMemory,
-		Label:       "Analyst memory",
-		Description: "Keeping a person's analyst conversation short: summarising its older part and writing the note after a run.",
+		Key:         LayerBots,
+		Label:       "Bots",
+		Description: "People's bots: the interview that shapes a new bot, the note after a run, alert checks, and summarising long bot conversations.",
 		Group:       GroupSmall,
 	},
 }
