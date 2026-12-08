@@ -38,6 +38,15 @@ func RegisterPermissionResolver(r PermissionResolver) {
 	registeredResolver = r
 }
 
+// HasPermissionResolver reports whether a resolver is registered — whether the
+// principal's Permissions are the authority RequirePermission checks, or the
+// role tier still decides.
+func HasPermissionResolver() bool {
+	resolverMu.RLock()
+	defer resolverMu.RUnlock()
+	return registeredResolver != nil
+}
+
 // GetPermissionResolver returns the registered resolver, or a no-op resolver
 // (permissions/roles unchanged) when none is registered — the community
 // default that keeps the 3-role behaviour intact.

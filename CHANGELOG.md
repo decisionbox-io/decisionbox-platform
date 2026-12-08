@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-08
+
+### Added
+
+- **Images on tool results.** `llm.ToolResult.Images` carries pictures a tool hands the model (a rendered page, an attached image). The Anthropic wire (Claude, and Claude on Bedrock) puts them inside the `tool_result`; the OpenAI-compatible wire (OpenAI, LiteLLM, and the OpenAI-compatible paths on Bedrock, Vertex and Azure) follows the tool messages with one user message of `image_url` parts. A request without images is byte-identical to before. `llm.SupportsImages(provider, model, cfg)` says whether a model takes them: from the catalog (`ModelEntry.ImageInput` — Claude, GPT-4o / 4.1 / 5, o3, o4-mini, the DecisionBox AI models), or the provider config's `image_input` override (*Image input* on OpenAI and LiteLLM). A provider that cannot carry images for a request that has them returns an error rather than dropping them.
+- **Read tools in Ask's data-query loop.** `askmutation.Tool` gains a `Kind`: a **read** tool (`askmutation.KindRead`) is offered to every caller holding its permission (viewers included), may run alongside other calls, and a successful call is evidence an answer can stand on; existing tools stay mutations. Per-turn `Offered` and `Prompt` hooks let a plugin offer a tool only when it applies and add its own prompt block; a read tool's result may carry images (passed on only when the turn's model takes them, never persisted) and its request carries the turn's query results with their fetched rows, so a plugin can let the model read files attached to a conversation.
+- **`ask_assist` LLM layer** ("Ask assist"), for question help while typing in Ask: suggested questions, completions and did-you-mean. In the small-models group; with DecisionBox AI it maps to `decisionbox-ask-assist-model`.
+- **Thinking off where the model allows it.** `llm.ModelEntry.ThinkingOff` names the `thinking.type` value that switches a model's thinking off (`"disabled"` on Claude Haiku 5.5, on the Claude API, Bedrock, Vertex AI and Azure AI Foundry). A request with `ReasoningEffort: "off"` then sends it and no effort, instead of the lowest effort; models without the value keep the lowest effort, since Sonnet 5.5 and Opus 5.5 reject `"disabled"`.
+
+### Fixed
+
+- **Run discovery menu fits the screen.** With a long list of analysis areas the menu ran past the bottom of the window, hiding the last areas and *Run Selected* unless the page was zoomed out. The menu now stops at the bottom of the window, the areas scroll inside it, and *Run Selected* stays in view.
+- **Ask shows pictures to a model behind a managed gateway.** A gateway alias (`decisionbox-ask-model` and the other per-layer aliases) is not in any model catalog, so Ask told the model it could not look at images and refused every picture and scanned page. An OpenAI-compatible endpoint may now report `image_input` per model on `/v1/models` (the DecisionBox AI gateway does, per alias, for the model that alias routes to); `llm.ModelCapabilities.ImageInput` carries it, and each layer's `Images` is the catalog, the `image_input` override, or what the endpoint reported (`llm.SupportsImagesReported`). The two catalogued gateway aliases no longer claim images on their own: the endpoint answers for the backend each organisation is routed to.
+
+## [0.45.1] - 2026-12-06
+
+### Added
+
+- **`auth.PrincipalObserver`.** A plugin registered with `auth.RegisterPrincipalObserver` hears the principal behind every authenticated request (from `auth.ResolvePermissionsMiddleware`), so it can keep a login id → email directory that also covers people who only use the API, such as a mobile app. Nothing is registered by default.
+
+## [0.45.0] - 2026-12-06
+
+### Added
+
+- **Permission-aware route gates ([#625](https://github.com/decisionbox-io/decisionbox-platform/issues/625)).** `auth.RequirePermission(perm, fallbackRole)` gates a route on one permission when a `PermissionResolver` is registered, and on the `fallbackRole` tier when none is — so a deployment without a resolver behaves exactly as before. Every API route that belongs to a permission (`project.view`, `project.create`, `project.edit`, `project.delete`, `discovery.run`, `playbook.edit` — saving a project's prompts and analysis areas, also when they arrive through the general project update or a single-warehouse datasource edit (which now keeps the datasource's prompts when it does not send them), `ask.query`, `settings.manage`, `feedback.give`) now uses it, keeping its old tier as the fallback. `auth.Allows` makes the same decision for a handler that learns the permission only after reading the request. `GET /api/v1/me` reports `permissions_enforced`, and the dashboard's `can(perm, fallbackRole)` reads the same authority the API does; the rating thumbs use it.
+- **Ask write tools by permission.** An `askmutation.Tool` may name the `Permission` a caller needs; when the start-turn request carries the caller's resolved permissions (`permissions_enforced`, `caller_permissions`), ask-serve offers, describes and runs a tool only for a caller holding it. A tool naming none, and a turn without permissions, keep the member-or-admin rule.
+
+### Changed
+
+- **The API and ask-serve wait for Qdrant at startup instead of giving up ([#624](https://github.com/decisionbox-io/decisionbox-platform/pull/624)).** When Qdrant was still restarting as the API came up (a rolling upgrade restarts both), the API ran on without vector search, the knowledge-sources provider failed, and Ask answered "initializing" until someone restarted the pod. With `QDRANT_URL` set, the API now retries Qdrant with 2s, 4s, 8s, then 15s pauses for `STARTUP_DEPENDENCY_WAIT` (Go duration, default `3m`, `0` = one attempt), and the knowledge-sources configuration for up to 30s. ask-serve waits for its vector store the same way. **Behaviour change:** if Qdrant is still unreachable after the wait, the API exits non-zero so Kubernetes or Compose restarts it, instead of running on silently without vector search, knowledge sources and Ask. An install with `QDRANT_URL` set and Qdrant permanently down now restarts the API in a loop. Without `QDRANT_URL` nothing changes.
+
 ## [0.44.0] - 2026-12-05
 
 ### Added

@@ -818,7 +818,7 @@ func TestBuildSystemPromptForTools_MutationCapabilityLine(t *testing.T) {
 	routing := turnRouting{datasources: []DatasourceInfo{{ID: "default", Dialect: "bigquery"}}}
 
 	rt := &ProjectRuntime{MutationTools: []MutationTool{{Name: "save_note", Description: "Save an operator note."}}}
-	out := buildSystemPromptForTools(rt, routing, Config{}, false, true, nil, "")
+	out := buildSystemPromptForTools(rt, routing, Config{}, false, rt.MutationTools, nil, "", nil)
 	if !strings.Contains(out, "save_note") || !strings.Contains(out, "Save an operator note.") {
 		t.Fatalf("mutation tool not described in prompt:\n%s", out)
 	}
@@ -832,7 +832,7 @@ func TestBuildSystemPromptForTools_MutationCapabilityLine(t *testing.T) {
 	}
 
 	// mutationsAvailable=false (e.g. a viewer) → no capability line, tool undescribed.
-	out2 := buildSystemPromptForTools(rt, routing, Config{}, false, false, nil, "")
+	out2 := buildSystemPromptForTools(rt, routing, Config{}, false, nil, nil, "", nil)
 	if strings.Contains(out2, "NOT read-only") || strings.Contains(out2, "save_note") {
 		t.Fatalf("a viewer (mutations unavailable) should not see the write tool:\n%s", out2)
 	}
@@ -844,11 +844,64 @@ func TestBuildSystemPromptForTools_MutationCapabilityLine(t *testing.T) {
 		{Name: "save_note", Description: "Save an operator note."},
 		{Name: "query_data", Description: "SHADOW built-in."},
 	}}
-	out3 := buildSystemPromptForTools(mixed, routing, Config{}, false, true, nil, "")
+	out3 := buildSystemPromptForTools(mixed, routing, Config{}, false, mixed.MutationTools, nil, "", nil)
 	if !strings.Contains(out3, "save_note") {
 		t.Fatalf("the real write tool should still be described:\n%s", out3)
 	}
 	if strings.Contains(out3, "SHADOW built-in.") {
 		t.Fatalf("a reserved-named mutation tool must not be described in the prompt:\n%s", out3)
+	}
+}
+
+// On a turn that carries resolved permissions, a tool naming a permission is
+// decided by it alone; a tool naming none, and a turn without permissions,
+// keep the role rule.
+func TestMayUse_PermissionDecidesWhenEnforced(t *testing.T) {
+	report := MutationTool{Name: "generate_report", Permission: "reports.generate"}
+	note := MutationTool{Name: "save_note", Permission: "knowledge.upload"}
+	open := MutationTool{Name: "legacy_write"}
+
+	cases := []struct {
+		name string
+		req  TurnRequest
+		tool MutationTool
+		want bool
+	}{
+		{"viewer granted the permission", TurnRequest{CallerRole: "viewer", PermissionsEnforced: true, CallerPermissions: []string{"reports.generate"}}, report, true},
+		{"admin without the permission", TurnRequest{CallerRole: "admin", PermissionsEnforced: true, CallerPermissions: []string{"knowledge.upload"}}, report, false},
+		{"enforced with no permissions", TurnRequest{CallerRole: "admin", PermissionsEnforced: true}, note, false},
+		{"tool naming no permission falls back to role (member)", TurnRequest{CallerRole: "member", PermissionsEnforced: true}, open, true},
+		{"tool naming no permission falls back to role (viewer)", TurnRequest{CallerRole: "viewer", PermissionsEnforced: true, CallerPermissions: []string{"reports.generate"}}, open, false},
+		{"not enforced: permissions are ignored", TurnRequest{CallerRole: "viewer", CallerPermissions: []string{"reports.generate"}}, report, false},
+		{"not enforced: member may write", TurnRequest{CallerRole: "member"}, report, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &turnState{req: tc.req}
+			if got := st.mayUse(tc.tool); got != tc.want {
+				t.Errorf("mayUse = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Only the tools the caller may use are offered and described.
+func TestOfferedMutations_FiltersByPermission(t *testing.T) {
+	tools := []MutationTool{
+		{Name: "save_note", Description: "Save an operator note.", Permission: "knowledge.upload"},
+		{Name: "generate_report", Description: "Write a report.", Permission: "reports.generate"},
+	}
+	st := &turnState{req: TurnRequest{CallerRole: "viewer", PermissionsEnforced: true, CallerPermissions: []string{"reports.generate"}}}
+	offered := st.offeredMutations(tools)
+	if len(offered) != 1 || offered[0].Name != "generate_report" {
+		t.Fatalf("offered = %+v, want only generate_report", offered)
+	}
+	routing := turnRouting{datasources: []DatasourceInfo{{ID: "default", Dialect: "bigquery"}}}
+	out := buildSystemPromptForTools(&ProjectRuntime{MutationTools: tools}, routing, Config{}, false, offered, nil, "", nil)
+	if strings.Contains(out, "- save_note:") {
+		t.Fatalf("a tool the caller may not use is described in the prompt:\n%s", out)
+	}
+	if !strings.Contains(out, "- generate_report:") {
+		t.Fatalf("the offered tool is not described:\n%s", out)
 	}
 }

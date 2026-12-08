@@ -157,6 +157,19 @@ type turnState struct {
 	// no-proposal wording on an ungrounded finish, because the loop cannot know
 	// what a plugin's tool produced. Plugin text, never model text.
 	mutationAck string
+
+	// offered are the plugin tools (writes and reads) offered on this turn,
+	// decided once at its start (offerTools). A plugin tool not in it is
+	// refused even if the provider returns a call to it.
+	offered      []MutationTool
+	toolsOffered bool
+	// pluginPrompts are the offered tools' own prompt blocks for this turn.
+	pluginPrompts []string
+	// queryRows keeps each successful query's fetched rows, for read tools
+	// that work with them (attached-file code joining a file with a query
+	// result). Kept only when a read tool is offered (keepRows).
+	queryRows []TurnQueryResult
+	keepRows  bool
 }
 
 // maxWriteNudges bounds the outstanding-write re-prompts (one is enough to
@@ -198,6 +211,86 @@ const (
 // legitimate write. Read-only tools are unaffected.
 func (st *turnState) mayMutate() bool {
 	return st.req.CallerRole == roleMember || st.req.CallerRole == roleAdmin
+}
+
+// mayUse reports whether this turn's caller may use one plugin tool. On a
+// turn that carries resolved permissions, a tool naming a permission is
+// decided by that permission alone — a viewer granted it may use the tool, a
+// member without it may not. Otherwise, and for a tool naming none, a write
+// needs member+ (mayMutate) and a read tool is open to any caller of Ask.
+// Fail-closed like mayMutate: an enforced turn with no permissions offers no
+// permission-gated tool.
+func (st *turnState) mayUse(mt MutationTool) bool {
+	if st.req.PermissionsEnforced && mt.Permission != "" {
+		for _, p := range st.req.CallerPermissions {
+			if p == mt.Permission {
+				return true
+			}
+		}
+		return false
+	}
+	if mt.isRead() {
+		return true
+	}
+	return st.mayMutate()
+}
+
+// offeredMutations returns the plugin tools this turn's caller may use,
+// before any Offered hook is asked.
+func (st *turnState) offeredMutations(tools []MutationTool) []MutationTool {
+	var out []MutationTool
+	for _, mt := range tools {
+		if st.mayUse(mt) {
+			out = append(out, mt)
+		}
+	}
+	return out
+}
+
+// offerTools decides, once per turn, which plugin tools the turn offers: those
+// the caller may use whose Offered hook (if any) says they apply. It also
+// collects their prompt blocks. Later calls are no-ops, so the router and the
+// answering loop see the same set.
+func (st *turnState) offerTools(ctx context.Context, rt *ProjectRuntime) {
+	if st.toolsOffered {
+		return
+	}
+	st.toolsOffered = true
+	info := TurnInfo{
+		ProjectID:       st.req.ProjectID,
+		SessionID:       st.req.SessionID,
+		TurnID:          st.req.TurnID,
+		CallerSub:       st.req.CallerSub,
+		ImagesSupported: rt.ImagesSupported,
+	}
+	st.offered, st.pluginPrompts = nil, nil
+	for _, mt := range st.offeredMutations(rt.MutationTools) {
+		if reservedToolName(mt.Name) {
+			continue
+		}
+		if mt.Offered != nil && !mt.Offered(ctx, info) {
+			continue
+		}
+		st.offered = append(st.offered, mt)
+		if mt.isRead() {
+			st.keepRows = true
+		}
+		if mt.Prompt != nil {
+			if p := strings.TrimSpace(mt.Prompt(ctx, info)); p != "" {
+				st.pluginPrompts = append(st.pluginPrompts, p)
+			}
+		}
+	}
+}
+
+// offeredTool returns the plugin tool named name if this turn offered it.
+func (st *turnState) offeredTool(name string) (MutationTool, bool) {
+	for _, mt := range st.offered {
+		if mt.Name == name {
+			return mt, true
+		}
+	}
+	return MutationTool{}, false
 }
 
 // routingQuestion is the question the multi-datasource router reasons over. On a
@@ -628,13 +721,14 @@ func (r *runner) runWithTools(ctx context.Context, rt *ProjectRuntime, st *turnS
 	hasSchema := rt.Schema != nil
 	hasInsights := rt.InsightsProvider != nil
 	hasKnowledge := rt.KnowledgeProvider != nil
-	// Write tools are offered only to a caller who may mutate (member+ / NoAuth),
-	// never to a viewer — matching the classic proposal tools' member+ visibility.
-	var mutations []gollm.ToolDefinition
-	if st.mayMutate() {
-		mutations = mutationDefs(rt.MutationTools)
-	}
-	system := buildSystemPromptForTools(rt, st.routing, r.cfg, st.chartsEnabled, len(mutations) > 0, st.req.SeedContext, st.req.ProfileBlock)
+	// Plugin tools are offered only to a caller who may use them: a write by
+	// permission when the turn carries resolved permissions, else member+ /
+	// NoAuth — never a viewer, matching the classic proposal tools' member+
+	// visibility; a read tool by permission, else to any caller. A tool whose
+	// Offered hook says it does not apply (no attached files) is left out.
+	st.offerTools(ctx, rt)
+	mutations := mutationDefs(st.offered)
+	system := buildSystemPromptForTools(rt, st.routing, r.cfg, st.chartsEnabled, st.offered, st.req.SeedContext, st.req.ProfileBlock, st.pluginPrompts)
 
 	var messages []gollm.Message
 	for _, m := range trimHistory(st.req.History, r.cfg.HistoryCharBudget) {
@@ -760,8 +854,23 @@ func (r *runner) runWithTools(ctx context.Context, rt *ProjectRuntime, st *turnS
 			if mt, ok := rt.mutationTool(tc.Name); ok {
 				// Defense in depth: the tool isn't offered to a viewer, but a
 				// backend that ignores the offered-tool set could still return it.
-				if !st.mayMutate() {
-					results = append(results, gollm.ToolResult{CallID: tc.ID, Content: "This action requires the member role or higher; it is not available to your role.", IsError: true})
+				if !st.mayUse(mt) {
+					results = append(results, gollm.ToolResult{CallID: tc.ID, Content: "This action is not available to your role.", IsError: true})
+					continue
+				}
+				// Nor is one whose Offered hook left it out of this turn.
+				if _, offered := st.offeredTool(mt.Name); !offered {
+					results = append(results, gollm.ToolResult{CallID: tc.ID, Content: "This tool is not available in this conversation.", IsError: true})
+					continue
+				}
+				// A read tool runs like a query: batched freely, and evidence.
+				if mt.isRead() {
+					obs, images := r.execRead(ctx, rt, st, mt, tc)
+					if ctx.Err() != nil {
+						r.finishTimeout(ctx, st)
+						return
+					}
+					results = append(results, gollm.ToolResult{CallID: tc.ID, Content: obs, Images: images})
 					continue
 				}
 				// A write must run ALONE — never batched with any other call
@@ -1001,6 +1110,13 @@ func (r *runner) execQuery(ctx context.Context, rt *ProjectRuntime, st *turnStat
 		st.queryStepsByID = make(map[string]queryStep)
 	}
 	st.queryStepsByID[sum.Step] = queryStep{datasource: dsID, columns: sum.Columns, round: st.round}
+	if st.keepRows {
+		rows := res.Data
+		if r.cfg.MaxFetchRows > 0 && len(rows) > r.cfg.MaxFetchRows {
+			rows = rows[:r.cfg.MaxFetchRows]
+		}
+		st.queryRows = append(st.queryRows, TurnQueryResult{Step: sum.Step, Datasource: dsID, Columns: sum.Columns, Rows: rows, RowCount: sum.RowCount})
+	}
 	if sum.chartable() {
 		st.queriesChartable++
 	}

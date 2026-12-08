@@ -213,6 +213,29 @@ type ToolResult struct {
 	CallID  string
 	Content string
 	IsError bool
+
+	// Images are pictures the tool hands the model along with Content: a
+	// page it rendered, a picture a user attached. Set them only when
+	// SupportsImages reports true for the request's provider and model; a
+	// provider that cannot carry them returns an error rather than drop
+	// them, because a model told "here is the page" and shown nothing
+	// answers from nothing.
+	Images []Image
+}
+
+// Image is one picture sent to the model. MediaType is one of
+// ImageMediaTypes; Data is the encoded file (not base64).
+type Image struct {
+	MediaType string
+	Data      []byte
+}
+
+// ImageMediaTypes are the picture formats every image-capable wire takes.
+var ImageMediaTypes = map[string]bool{
+	"image/png":  true,
+	"image/jpeg": true,
+	"image/gif":  true,
+	"image/webp": true,
 }
 
 // Usage tracks token consumption.
@@ -319,6 +342,11 @@ type RemoteModel struct {
 	// indistinguishable on this wire, so callers OR it with what they already
 	// know rather than treating it as authoritative.
 	Reasoning bool
+
+	// ImageInput reports that the upstream says this model can be shown
+	// images. Like Reasoning, false means "not reported or not supported",
+	// so callers OR it with what the catalog already knows.
+	ImageInput bool
 }
 
 // ModelCapabilities is what a provider can self-report about a model from its
@@ -338,6 +366,12 @@ type ModelCapabilities struct {
 	// not-a-reasoning-model branch for a model that very much is one, which
 	// is how a thinking model ended up budgeted as though it never thinks.
 	Reasoning bool
+
+	// ImageInput reports that the upstream says the model can be shown
+	// images. Same reason as Reasoning: behind a managed gateway's alias the
+	// catalog cannot tell, and Ask would tell a model that sees images that
+	// it cannot.
+	ImageInput bool
 }
 
 // ModelInfoResolver is an optional capability interface: providers that expose

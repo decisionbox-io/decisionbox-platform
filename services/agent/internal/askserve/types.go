@@ -70,6 +70,13 @@ type TurnRequest struct {
 	// behaviour does not depend on it. Hand-synced with the enterprise
 	// startTurnRequest.CallerRole.
 	CallerRole string `json:"caller_role,omitempty"`
+	// PermissionsEnforced says the caller's API gates on resolved permissions
+	// rather than on the role tier; CallerPermissions are those permissions.
+	// When set, a mutation tool that names a permission is offered only to a
+	// caller holding it (turnState.mayUse). Unset, CallerRole alone decides, as
+	// before. Hand-synced with the caller's start-turn request.
+	PermissionsEnforced bool     `json:"permissions_enforced,omitempty"`
+	CallerPermissions   []string `json:"caller_permissions,omitempty"`
 }
 
 // SeedContext is the insight / recommendation a seeded Ask conversation is

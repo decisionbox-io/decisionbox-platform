@@ -9,6 +9,11 @@ import QuestionsPanel from '@/components/common/QuestionsPanel';
 import { DiscoveryQuestion } from '@/lib/api';
 
 jest.mock('@mantine/notifications', () => ({ notifications: { show: jest.fn() } }));
+// Whether the reader's role may answer discovery questions (questions.answer).
+let mockMayAnswer = true;
+jest.mock('@/components/PermissionProvider', () => ({
+  usePermissions: () => ({ can: (perm: string) => perm !== 'questions.answer' || mockMayAnswer }),
+}));
 jest.mock('@/lib/api', () => ({
   api: {
     answerQuestion: jest.fn().mockResolvedValue({}),
@@ -34,7 +39,10 @@ function q(partial: Partial<DiscoveryQuestion>): DiscoveryQuestion {
   };
 }
 
-beforeEach(() => jest.clearAllMocks());
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockMayAnswer = true;
+});
 
 describe('QuestionCard', () => {
   it('answers a boolean question in one selection + submit', async () => {
@@ -79,6 +87,14 @@ describe('QuestionCard', () => {
     fireEvent.change(screen.getByPlaceholderText('Your answer…'), { target: { value: 'closed flag' } });
     fireEvent.click(screen.getByRole('button', { name: 'Submit' }));
     await waitFor(() => expect(api.answerQuestion).toHaveBeenCalledWith('p1', 'q1', { answer: 'closed flag' }));
+  });
+
+  it('shows the question but no answer controls to a role without questions.answer', () => {
+    mockMayAnswer = false;
+    wrap(<QuestionCard projectId="p1" question={q({})} onResolved={jest.fn()} />);
+    expect(screen.getByText('Is code 4 closed?')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Submit' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument();
   });
 
   it('renders answered questions read-only with the recorded answer + a KB link, no controls', () => {

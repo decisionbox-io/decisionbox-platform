@@ -7,12 +7,13 @@
 //
 // The helper is intentionally minimal: it handles the fields the DecisionBox
 // agent uses today (messages, system prompt, max_tokens, temperature, token
-// usage, and tool/function calling). Streaming, logprobs, and multi-modal
-// content are out of scope — they have no consumer yet and adding them here
+// usage, tool/function calling, and images a tool returns). Streaming and
+// logprobs are out of scope — they have no consumer yet and adding them here
 // without a consumer would be speculative.
 package openaicompat
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -99,6 +100,38 @@ type Message struct {
 	Name       string     `json:"name,omitempty"`         // legacy function-call naming
 	ToolCallID string     `json:"tool_call_id,omitempty"` // only on role=tool
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+
+	// Parts, when non-nil, replaces Content on the wire with a content-part
+	// array. Only the user message that carries tool images sets it (see
+	// toolImagesMessage); every other message marshals exactly as before.
+	Parts []ContentPart `json:"-"`
+}
+
+// MarshalJSON emits Parts as the "content" array when set and the plain
+// struct otherwise, so a request without images is byte-identical to one
+// built before Parts existed.
+func (m Message) MarshalJSON() ([]byte, error) {
+	type plain Message
+	if m.Parts == nil {
+		return json.Marshal(plain(m))
+	}
+	return json.Marshal(struct {
+		plain
+		Content []ContentPart `json:"content"`
+	}{plain(m), m.Parts})
+}
+
+// ContentPart is one entry of a content-part array: a text part or an
+// image_url part carrying a data: URL.
+type ContentPart struct {
+	Type     string    `json:"type"`
+	Text     string    `json:"text,omitempty"`
+	ImageURL *ImageURL `json:"image_url,omitempty"`
+}
+
+// ImageURL is the image_url object of an image part.
+type ImageURL struct {
+	URL string `json:"url"`
 }
 
 // ToolCall is one tool invocation from the assistant turn. OpenAI returns
@@ -209,6 +242,9 @@ func BuildRequestBody(model string, req gollm.ChatRequest) RequestBody {
 					ToolCallID: r.CallID,
 				})
 			}
+			if img, ok := toolImagesMessage(m.ToolResults); ok {
+				messages = append(messages, img)
+			}
 			continue
 		}
 
@@ -291,6 +327,31 @@ func BuildRequestBody(model string, req gollm.ChatRequest) RequestBody {
 		}
 	}
 	return body
+}
+
+// toolImagesMessage builds the user message that carries the images of a
+// group of tool results, and reports false when none has any. A role=tool
+// message's content is text only on this wire, so the pictures follow the
+// group in one user message, each run of images introduced by the call it
+// came from so the model can tell whose they are.
+func toolImagesMessage(results []gollm.ToolResult) (Message, bool) {
+	var parts []ContentPart
+	for _, r := range results {
+		if len(r.Images) == 0 {
+			continue
+		}
+		parts = append(parts, ContentPart{Type: "text", Text: "Images returned by tool call " + r.CallID + ":"})
+		for _, img := range r.Images {
+			parts = append(parts, ContentPart{
+				Type:     "image_url",
+				ImageURL: &ImageURL{URL: "data:" + img.MediaType + ";base64," + base64.StdEncoding.EncodeToString(img.Data)},
+			})
+		}
+	}
+	if parts == nil {
+		return Message{}, false
+	}
+	return Message{Role: "user", Parts: parts}, true
 }
 
 // usesMaxCompletionTokens reports whether the given model ID belongs to an

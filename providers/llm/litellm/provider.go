@@ -47,7 +47,7 @@ func init() {
 	gollm.RegisterWithMeta(providerName, factory, gollm.ProviderMeta{
 		Name:        "LiteLLM",
 		Description: "LiteLLM proxy — an OpenAI-compatible gateway that routes to any configured upstream model",
-		ConfigFields: append(append([]gollm.ConfigField{
+		ConfigFields: append(append(append([]gollm.ConfigField{
 			{
 				Key:         "base_url",
 				Label:       "LiteLLM proxy URL",
@@ -65,7 +65,7 @@ func init() {
 				Placeholder: "gpt-4o",
 				Description: "Any model name the LiteLLM proxy is configured to route. Load models to pick from the proxy's live list.",
 			},
-		}, gollm.ContextWindowConfigFields()...), gollm.TLSConfigFields()...),
+		}, gollm.ContextWindowConfigFields()...), gollm.TLSConfigFields()...), gollm.ImageInputConfigFields()...),
 		AuthMethods: []gollm.AuthMethod{
 			{
 				ID: "api_key", Name: "API Key",
@@ -104,6 +104,10 @@ func init() {
 		// `format`), which is how a self-hosted qwen quant gets a
 		// guaranteed single object.
 		SupportsStructuredOutput: true,
+		// ImageInput is left nil: the proxy's model names are opaque and
+		// /model/info is a network call, too slow for a per-turn check, so
+		// images go to a LiteLLM model only when the operator sets the
+		// image_input config field.
 	})
 }
 

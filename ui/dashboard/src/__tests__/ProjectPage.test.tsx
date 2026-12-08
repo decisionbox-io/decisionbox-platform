@@ -1711,3 +1711,23 @@ describe('Run discovery area picker (#573)', () => {
     }));
   });
 });
+
+describe('Run discovery menu with a long list of areas', () => {
+  it('scrolls the areas inside the menu and keeps "Run Selected" outside the scrolling list', async () => {
+    const areas: Record<string, { name: string; enabled: boolean }> = {};
+    for (let i = 1; i <= 40; i++) areas[`area_${i}`] = { name: `Area ${i}`, enabled: true };
+    getPrompts.mockResolvedValue({ analysis_areas: areas });
+    getProjectStatus.mockResolvedValue({ project_id: 'p1', run: null });
+    triggerDiscovery.mockResolvedValue({ run_id: 'r9' });
+    renderPage();
+
+    await userEvent.click(await screen.findByRole('button', { name: /Run discovery/ }));
+    const list = await screen.findByTestId('run-discovery-area-list');
+    expect(list).toHaveStyle({ overflowY: 'auto' });
+    expect(within(list).getAllByRole('checkbox')).toHaveLength(40);
+
+    await userEvent.click(within(list).getByLabelText('Area 40'));
+    const runSelected = await screen.findByRole('menuitem', { name: 'Run Selected (1)' });
+    expect(list).not.toContainElement(runSelected);
+  });
+});

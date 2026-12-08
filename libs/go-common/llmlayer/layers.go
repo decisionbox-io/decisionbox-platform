@@ -50,6 +50,10 @@ const (
 	LayerAskRouter = "ask_router"
 	// LayerAskSuggestions — the suggested starter questions on insight pages.
 	LayerAskSuggestions = "ask_suggestions"
+	// LayerAskAssist — helping people while they write an Ask question:
+	// suggested questions, completions as they type, "did you mean".
+	// Latency-bound, so it wants a fast model.
+	LayerAskAssist = "ask_assist"
 	// LayerTableDescriptions — schema-index table descriptions (the legacy
 	// blurb_llm slot).
 	LayerTableDescriptions = "table_descriptions"
@@ -189,6 +193,12 @@ var layers = []Descriptor{
 		Key:         LayerAskSuggestions,
 		Label:       "Ask suggestions",
 		Description: "The suggested starter questions on insight and recommendation pages.",
+		Group:       GroupSmall,
+	},
+	{
+		Key:         LayerAskAssist,
+		Label:       "Ask assist",
+		Description: "Suggesting questions and completing them as people type in Ask. Runs on every pause in typing, so it wants a fast, inexpensive model without extended thinking.",
 		Group:       GroupSmall,
 	},
 	{

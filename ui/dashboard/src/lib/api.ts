@@ -2293,6 +2293,9 @@ export interface Me {
   roles: string[];
   effective_roles?: string[];
   permissions?: string[];
+  // permissions_enforced is true when the API gates on `permissions` (a
+  // permission resolver is registered); false when the role tier decides.
+  permissions_enforced?: boolean;
 }
 
 export const api = {

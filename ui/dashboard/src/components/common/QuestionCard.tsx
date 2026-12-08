@@ -7,6 +7,7 @@ import {
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import QuestionTargetLink from '@/components/common/QuestionTargetLink';
+import { usePermissions } from '@/components/PermissionProvider';
 import { api, DiscoveryQuestion, QuestionAnswerPayload } from '@/lib/api';
 
 const OTHER_ID = '__other';
@@ -52,6 +53,11 @@ export default function QuestionCard({ projectId, question, onResolved }: Questi
   const [text, setText] = useState('');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  // Answering or dismissing is questions.answer (the member tier without a
+  // permission resolver). A reader without it sees the question, not controls
+  // the API would refuse.
+  const { can } = usePermissions();
+  const mayAnswer = can('questions.answer', 'member');
 
   const otherSelected =
     (question.answer_type === 'single_choice' && single === OTHER_ID) ||
@@ -132,53 +138,57 @@ export default function QuestionCard({ projectId, question, onResolved }: Questi
         </div>
       )}
 
-      <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--db-border-default)' }}>
-        {question.answer_type === 'boolean' && (
-          <SegmentedControl
-            value={bool ?? ''}
-            onChange={setBool}
-            data={[{ label: 'Yes', value: 'yes' }, { label: 'No', value: 'no' }]}
-            size="xs"
-          />
-        )}
+      {mayAnswer && (
+        <>
+          <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--db-border-default)' }}>
+            {question.answer_type === 'boolean' && (
+              <SegmentedControl
+                value={bool ?? ''}
+                onChange={setBool}
+                data={[{ label: 'Yes', value: 'yes' }, { label: 'No', value: 'no' }]}
+                size="xs"
+              />
+            )}
 
-        {question.answer_type === 'single_choice' && (
-          <Radio.Group value={single} onChange={setSingle}>
-            <Group gap={6} style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
-              {options.map((o) => <Radio key={o.id} value={o.id} label={o.label} size="xs" />)}
-            </Group>
-          </Radio.Group>
-        )}
+            {question.answer_type === 'single_choice' && (
+              <Radio.Group value={single} onChange={setSingle}>
+                <Group gap={6} style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+                  {options.map((o) => <Radio key={o.id} value={o.id} label={o.label} size="xs" />)}
+                </Group>
+              </Radio.Group>
+            )}
 
-        {question.answer_type === 'multi_choice' && (
-          <Checkbox.Group value={multi} onChange={setMulti}>
-            <Group gap={6} style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
-              {options.map((o) => <Checkbox key={o.id} value={o.id} label={o.label} size="xs" />)}
-            </Group>
-          </Checkbox.Group>
-        )}
+            {question.answer_type === 'multi_choice' && (
+              <Checkbox.Group value={multi} onChange={setMulti}>
+                <Group gap={6} style={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+                  {options.map((o) => <Checkbox key={o.id} value={o.id} label={o.label} size="xs" />)}
+                </Group>
+              </Checkbox.Group>
+            )}
 
-        {(question.answer_type === 'free_text' || otherSelected) && (
-          <Textarea
-            mt={question.answer_type === 'free_text' ? 0 : 8}
-            placeholder={question.answer_type === 'free_text' ? 'Your answer…' : 'Add a note…'}
-            value={question.answer_type === 'free_text' ? text : note}
-            onChange={(e) => (question.answer_type === 'free_text' ? setText : setNote)(e.currentTarget.value)}
-            autosize minRows={2} size="xs"
-          />
-        )}
+            {(question.answer_type === 'free_text' || otherSelected) && (
+              <Textarea
+                mt={question.answer_type === 'free_text' ? 0 : 8}
+                placeholder={question.answer_type === 'free_text' ? 'Your answer…' : 'Add a note…'}
+                value={question.answer_type === 'free_text' ? text : note}
+                onChange={(e) => (question.answer_type === 'free_text' ? setText : setNote)(e.currentTarget.value)}
+                autosize minRows={2} size="xs"
+              />
+            )}
 
-        {/* An optional nuance note on a boolean answer ("Yes, but only after 2025-01"). */}
-        {question.answer_type === 'boolean' && (
-          <Textarea mt={8} placeholder="Optional note…" value={note}
-            onChange={(e) => setNote(e.currentTarget.value)} autosize minRows={1} size="xs" />
-        )}
-      </div>
+            {/* An optional nuance note on a boolean answer ("Yes, but only after 2025-01"). */}
+            {question.answer_type === 'boolean' && (
+              <Textarea mt={8} placeholder="Optional note…" value={note}
+                onChange={(e) => setNote(e.currentTarget.value)} autosize minRows={1} size="xs" />
+            )}
+          </div>
 
-      <Group gap={8} mt={12}>
-        <Button size="xs" onClick={submit} loading={busy}>Submit</Button>
-        <Button size="xs" variant="subtle" color="gray" onClick={dismiss} disabled={busy}>Dismiss</Button>
-      </Group>
+          <Group gap={8} mt={12}>
+            <Button size="xs" onClick={submit} loading={busy}>Submit</Button>
+            <Button size="xs" variant="subtle" color="gray" onClick={dismiss} disabled={busy}>Dismiss</Button>
+          </Group>
+        </>
+      )}
     </div>
   );
 }

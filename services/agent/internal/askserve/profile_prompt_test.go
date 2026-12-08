@@ -17,7 +17,7 @@ func TestProfileBlockReachesBothPromptBuilders(t *testing.T) {
 		got  string
 	}{
 		{"json-text", buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, profileSection)},
-		{"tools", buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, false, nil, profileSection)},
+		{"tools", buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, profileSection, nil)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if !strings.Contains(c.got, "Leads retention.") {
@@ -42,8 +42,8 @@ func TestNoProfileLeavesThePromptExactlyAsItWas(t *testing.T) {
 			if got != base {
 				t.Errorf("prompt changed for %q", c.profile)
 			}
-			baseT := buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, false, nil, "")
-			gotT := buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, false, nil, c.profile)
+			baseT := buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, "", nil)
+			gotT := buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, c.profile, nil)
 			if gotT != baseT {
 				t.Errorf("tools prompt changed for %q", c.profile)
 			}

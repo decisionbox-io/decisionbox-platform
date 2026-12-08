@@ -115,8 +115,28 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 // the loop withholds the `answer` tool until at least one query/lookup/search
 // has run, so grounding is enforced structurally rather than by prose. The
 // prose here is guidance, not a hard gate.
-func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled, mutationsAvailable bool, seed *SeedContext, profile string) string {
+//
+// plugin is the set of plugin tools offered on this turn (nil when none):
+// writes and read tools. Only those are described, so a tool the caller may
+// not use is never named. profile is the asker's rendered profile block (empty
+// when none). pluginPrompts are their own prompt blocks, appended last.
+func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, plugin []MutationTool, seed *SeedContext, profile string, pluginPrompts []string) string {
 	var b strings.Builder
+	var mutations, reads []MutationTool
+	for _, mt := range plugin {
+		// mutationDefs drops reserved (built-in-shadowing) names from the
+		// offered tool set; skip them here too so the prompt only describes
+		// tools that are actually callable.
+		if reservedToolName(mt.Name) {
+			continue
+		}
+		if mt.isRead() {
+			reads = append(reads, mt)
+		} else {
+			mutations = append(mutations, mt)
+		}
+	}
+	mutationsAvailable := len(mutations) > 0
 
 	shapes := routing.shapes()
 
@@ -172,15 +192,11 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 	if chartsEnabled {
 		b.WriteString("- render_chart: chart a prior query result (offered once a query has run). The chart data must be an exact projection of that query's preview.\n")
 	}
+	for _, mt := range reads {
+		fmt.Fprintf(&b, "- %s: %s\n", mt.Name, mt.Description)
+	}
 	if mutationsAvailable {
-		for _, mt := range rt.MutationTools {
-			// mutationDefs drops reserved (built-in-shadowing) names from the offered
-			// tool set; skip them here too so the prompt only describes tools that are
-			// actually callable — otherwise a reserved name reads as a write tool while
-			// dispatch runs the built-in read-only one.
-			if reservedToolName(mt.Name) {
-				continue
-			}
+		for _, mt := range mutations {
 			fmt.Fprintf(&b, "- %s: %s\n", mt.Name, mt.Description)
 		}
 		b.WriteString("You are NOT read-only: the write tool(s) above let you persist a change when the user asks (e.g. \"save this as a note\"). Do it when asked, and then tell the user what the tool's own result says happened — not what you assume a write does, which differs from tool to tool. If a result asks you to put something to the user before it can finish, use clarify to ask; do not substitute a different tool.\n")
@@ -195,18 +211,22 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 	// Names only tools the turn was actually offered — lookup_schema is
 	// withheld when nothing reachable has columns, and naming it in the
 	// grounding rule would send the model looking for a tool that isn't there.
-	evidence := "query_data, search_tables, or lookup_schema"
+	evidence := []string{"query_data", "search_tables", "lookup_schema"}
 	switch {
 	case shapes.allCube && rt.InsightsProvider != nil:
-		evidence = "query_data, search_tables, or search_insights"
+		evidence = []string{"query_data", "search_tables", "search_insights"}
 	case shapes.allCube:
-		evidence = "query_data or search_tables"
+		evidence = []string{"query_data", "search_tables"}
 	case rt.InsightsProvider != nil && rt.KnowledgeProvider != nil:
-		evidence = "query_data, search_tables, lookup_schema, search_insights, or search_knowledge"
+		evidence = append(evidence, "search_insights", "search_knowledge")
 	case rt.InsightsProvider != nil:
-		evidence = "query_data, search_tables, lookup_schema, or search_insights"
+		evidence = append(evidence, "search_insights")
 	case rt.KnowledgeProvider != nil:
-		evidence = "query_data, search_tables, lookup_schema, or search_knowledge"
+		evidence = append(evidence, "search_knowledge")
+	}
+	// A read tool's result is evidence too (the conversation's attached files).
+	for _, mt := range reads {
+		evidence = append(evidence, mt.Name)
 	}
 	discovery := "If you don't know the tables or columns, start with search_tables or a discovery query (e.g. `SELECT table_name FROM <dataset>.INFORMATION_SCHEMA.TABLES`); do not invent names."
 	switch {
@@ -220,7 +240,7 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 		// No INFORMATION_SCHEMA: a source that is not SQL has none to query.
 		discovery = "If you don't know the tables or columns, start with search_tables or lookup_schema; do not invent names."
 	}
-	fmt.Fprintf(&b, "\nGROUNDING (required): you MUST run at least one %s call and observe its result before you answer. Never state a table name, count, total, or value you have not seen in a result this turn — do not answer from prior knowledge or guesses. %s Only clarify when the request is genuinely too ambiguous to query, or when a tool you called asked you to confirm something with the user first; and prefer gathering evidence before you decline.\n", evidence, discovery)
+	fmt.Fprintf(&b, "\nGROUNDING (required): you MUST run at least one %s call and observe its result before you answer. Never state a table name, count, total, or value you have not seen in a result this turn — do not answer from prior knowledge or guesses. %s Only clarify when the request is genuinely too ambiguous to query, or when a tool you called asked you to confirm something with the user first; and prefer gathering evidence before you decline.\n", orList(evidence), discovery)
 	if rt.InsightsProvider != nil {
 		b.WriteString("For questions about what prior analysis found or recommended, a search_insights result is sufficient grounding on its own — you do not need to run SQL.\n")
 	}
@@ -233,6 +253,12 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 		// turn — say so, so a save-only request ("save this as a note") isn't pushed
 		// into irrelevant SQL or a decline after the write succeeds.
 		b.WriteString("Exception: after a write tool (e.g. save_note) succeeds, finish with a brief confirmation of that save — you do NOT need a data-evidence call to confirm a write. The grounding rule above applies only to answers that state warehouse figures or facts.\n")
+	}
+
+	for _, p := range pluginPrompts {
+		b.WriteString("\n")
+		b.WriteString(p)
+		b.WriteString("\n")
 	}
 
 	b.WriteString("\nFinish by calling answer (concise, analyst-style prose referencing the figures you found), clarify, or decline.")
@@ -796,4 +822,17 @@ func writeProfileSection(b *strings.Builder, profile string) {
 	}
 	b.WriteString(p)
 	b.WriteString("\n\n")
+}
+
+// orList joins names as prose: "a or b", "a, b, or c".
+func orList(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	case 2:
+		return names[0] + " or " + names[1]
+	}
+	return strings.Join(names[:len(names)-1], ", ") + ", or " + names[len(names)-1]
 }

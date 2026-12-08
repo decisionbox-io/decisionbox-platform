@@ -110,7 +110,31 @@ func init() {
 		// Anthropic path via a forced tool. Both accept open-ended
 		// schemas, so the full requested shape is representable.
 		SupportsStructuredOutput: true,
+		ImageInput:               bedrockImageInput,
 	})
+}
+
+// bedrockImageInput is the ProviderMeta.ImageInput hook. It resolves the
+// wire the way dispatch does (catalog, then the project's wire_override,
+// then the family inferrer): every Claude model reads images on the
+// Anthropic wire; an OpenAI-compatible model only when its catalog row says
+// it takes them.
+func bedrockImageInput(model string, cfg gollm.ProviderConfig) bool {
+	meta, ok := gollm.GetProviderMeta(providerName)
+	if !ok {
+		return false
+	}
+	wire, err := meta.ResolveWire(model, gollm.ParseWire(cfg["wire_override"]))
+	if err != nil {
+		return false
+	}
+	switch wire {
+	case gollm.WireAnthropic:
+		return true
+	case gollm.WireOpenAICompat:
+		return meta.ImageInputFor(model)
+	}
+	return false
 }
 
 // factory is split out from init() so provider_test can call it
