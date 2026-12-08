@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Run discovery menu fits the screen.** With a long list of analysis areas the menu ran past the bottom of the window, hiding the last areas and *Run Selected* unless the page was zoomed out. The menu now stops at the bottom of the window, the areas scroll inside it, and *Run Selected* stays in view.
 - **Ask shows pictures to a model behind a managed gateway.** A gateway alias (`decisionbox-ask-model` and the other per-layer aliases) is not in any model catalog, so Ask told the model it could not look at images and refused every picture and scanned page. An OpenAI-compatible endpoint may now report `image_input` per model on `/v1/models` (the DecisionBox AI gateway does, per alias, for the model that alias routes to); `llm.ModelCapabilities.ImageInput` carries it, and each layer's `Images` is the catalog, the `image_input` override, or what the endpoint reported (`llm.SupportsImagesReported`). The two catalogued gateway aliases no longer claim images on their own: the endpoint answers for the backend each organisation is routed to.
 
 ## [0.45.1] - 2026-12-06

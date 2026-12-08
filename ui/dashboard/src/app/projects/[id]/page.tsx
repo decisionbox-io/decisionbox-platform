@@ -462,7 +462,11 @@ export default function ProjectPage() {
   ];
 
   const topBarActions = (
-    <Menu shadow="md" width={280} disabled={triggerDisabled}>
+    // A project can have dozens of analysis areas. The size middleware caps
+    // the dropdown at the space left below the button, so the area list
+    // scrolls inside it and "Run Selected" stays on screen without zooming out.
+    <Menu shadow="md" width={280} disabled={triggerDisabled}
+      middlewares={{ flip: true, shift: true, size: { padding: 12 } }}>
       <Menu.Target>
         <button style={{
           display: 'inline-flex', alignItems: 'center', gap: 6,
@@ -480,7 +484,7 @@ export default function ProjectPage() {
           {isRunning ? 'Running...' : !schemaReady ? 'Waiting for schema index...' : 'Run discovery'}
         </button>
       </Menu.Target>
-      <Menu.Dropdown>
+      <Menu.Dropdown style={{ display: 'flex', flexDirection: 'column', overflowY: 'auto' }}>
         <Menu.Label>Exploration steps</Menu.Label>
         <div style={{ padding: '4px 12px 8px' }}>
           <NumberInput size="xs" value={maxSteps}
@@ -510,15 +514,18 @@ export default function ProjectPage() {
         <Menu.Item onClick={() => handleTrigger()}>Run All Areas</Menu.Item>
         <Menu.Divider />
         <Menu.Label>Select areas</Menu.Label>
-        {analysisAreas.map((area) => (
-          <Menu.Item key={area.id} closeMenuOnClick={false}>
-            <Checkbox label={area.name} checked={selectedAreas.includes(area.id)}
-              onChange={(e) => {
-                if (e.currentTarget.checked) setSelectedAreas([...selectedAreas, area.id]);
-                else setSelectedAreas(selectedAreas.filter((a) => a !== area.id));
-              }} />
-          </Menu.Item>
-        ))}
+        <div data-testid="run-discovery-area-list"
+          style={{ flex: '1 1 auto', minHeight: 120, overflowY: 'auto' }}>
+          {analysisAreas.map((area) => (
+            <Menu.Item key={area.id} closeMenuOnClick={false}>
+              <Checkbox label={area.name} checked={selectedAreas.includes(area.id)}
+                onChange={(e) => {
+                  if (e.currentTarget.checked) setSelectedAreas([...selectedAreas, area.id]);
+                  else setSelectedAreas(selectedAreas.filter((a) => a !== area.id));
+                }} />
+            </Menu.Item>
+          ))}
+        </div>
         {selectedAreas.length > 0 && (
           <>
             <Menu.Divider />
