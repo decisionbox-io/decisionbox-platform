@@ -53,6 +53,12 @@ type AskTurn struct {
 	// every tick. Empty on a turn created before the field existed.
 	UserID   string `bson:"user_id,omitempty" json:"user_id,omitempty"`
 	Question string `bson:"question" json:"question"`
+	// Origin says the system started this turn for the person (the enterprise
+	// analyst's scheduled question; AskOrigin*), written by the API that
+	// created it. A plugin tool reads it from here — not from the request —
+	// to refuse what only the person may ask for. Empty for a turn the person
+	// asked.
+	Origin string `bson:"origin,omitempty" json:"origin,omitempty"`
 
 	Status      string `bson:"status" json:"status"`
 	Disposition string `bson:"disposition,omitempty" json:"disposition,omitempty"`
