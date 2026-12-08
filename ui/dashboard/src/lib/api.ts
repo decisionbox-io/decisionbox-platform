@@ -2121,6 +2121,12 @@ export interface AskSessionMessage {
   input_tokens?: number;
   output_tokens?: number;
   created_at: string;
+  /** Who started the exchange: absent when the person asked; 'analyst_note'
+   *  when the analyst wrote first (the question is not shown); 'schedule'
+   *  when it answered one of the person's scheduled questions. */
+  origin?: 'analyst_note' | 'schedule';
+  /** The schedule that asked, when origin is 'schedule'. */
+  schedule_id?: string;
 }
 
 export interface AskSessionSource {

@@ -56,6 +56,11 @@ const (
 	// AskSurfacePlaybook is a conversation that maintains the project's
 	// Playbook rather than answering questions about its data.
 	AskSurfacePlaybook = "playbook"
+	// AskSurfaceAnalyst is one page of a person's analyst conversation (the
+	// enterprise analyst): an Ask conversation that remembers, can write
+	// first and runs the person's schedules. Its own surface keeps it out of
+	// the Ask history list, which matches its surface exactly.
+	AskSurfaceAnalyst = "analyst"
 )
 
 // KnownAskSurface reports whether s names a surface this build understands.
@@ -63,7 +68,7 @@ const (
 // not care, both spell AskSurfaceAsk.
 func KnownAskSurface(s string) bool {
 	switch s {
-	case "", AskSurfaceAsk, AskSurfacePlaybook:
+	case "", AskSurfaceAsk, AskSurfacePlaybook, AskSurfaceAnalyst:
 		return true
 	default:
 		return false
@@ -152,7 +157,21 @@ type AskSessionMessage struct {
 	InputTokens  int       `bson:"input_tokens,omitempty" json:"input_tokens,omitempty"`
 	OutputTokens int       `bson:"output_tokens,omitempty" json:"output_tokens,omitempty"`
 	CreatedAt    time.Time `bson:"created_at" json:"created_at"`
+	// Origin says who started this exchange. Empty: the person asked
+	// Question. Otherwise the system started it on the person's behalf —
+	// AskOriginAnalystNote (the analyst wrote first; Question is not shown)
+	// or AskOriginSchedule (Question is the person's scheduled question).
+	Origin string `bson:"origin,omitempty" json:"origin,omitempty"`
+	// ScheduleID is the schedule that asked Question, when Origin is
+	// AskOriginSchedule.
+	ScheduleID string `bson:"schedule_id,omitempty" json:"schedule_id,omitempty"`
 }
+
+// Origins of an AskSessionMessage the person did not type (see Origin).
+const (
+	AskOriginAnalystNote = "analyst_note"
+	AskOriginSchedule    = "schedule"
+)
 
 // AskSessionSource is a reference to an insight or recommendation used as context.
 type AskSessionSource struct {

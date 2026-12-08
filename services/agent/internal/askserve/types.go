@@ -55,6 +55,14 @@ type TurnRequest struct {
 	// user-profile plugin, and for anyone who has not confirmed a profile.
 	// Hand-synced by JSON tag with the enterprise startTurnRequest.ProfileBlock.
 	ProfileBlock string `json:"profile_block,omitempty"`
+	// MemoryBlock is the conversation's memory, already RENDERED as a prompt
+	// section by the caller: on an analyst conversation, the running summary
+	// of its older part, the notes the person asked it to keep and their
+	// schedules. Empty on every other conversation. Appended after the
+	// profile and capped here (memoryBlockCap); this server has no notion of
+	// what it contains. Hand-synced by JSON tag with the enterprise
+	// startTurnRequest.MemoryBlock.
+	MemoryBlock string `json:"memory_block,omitempty"`
 	// CallerSub is the auth subject of the user who started the turn, recorded on
 	// any proposal a mutation tool (e.g. save_note) creates so the resulting
 	// change is attributable. Audit metadata only — never an authorization input

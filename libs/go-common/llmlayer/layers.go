@@ -75,6 +75,10 @@ const (
 	// LayerUserProfile — writing the short profile of a person from the
 	// answers they gave and the findings they said were relevant to them.
 	LayerUserProfile = "user_profile"
+	// LayerAnalystMemory — folding the older part of a person's analyst
+	// conversation into its running summary, and deciding whether a finished
+	// run is worth a note to that person. Small and frequent.
+	LayerAnalystMemory = "analyst_memory"
 )
 
 // Layer groups. The dashboard renders main layers expanded and small
@@ -250,6 +254,12 @@ var layers = []Descriptor{
 		Key:         LayerUserProfile,
 		Label:       "User profile",
 		Description: "Writing a person's profile from what they told us about their work and which findings they said mattered to them.",
+		Group:       GroupSmall,
+	},
+	{
+		Key:         LayerAnalystMemory,
+		Label:       "Analyst memory",
+		Description: "Keeping a person's analyst conversation short: summarising its older part and writing the note after a run.",
 		Group:       GroupSmall,
 	},
 }
