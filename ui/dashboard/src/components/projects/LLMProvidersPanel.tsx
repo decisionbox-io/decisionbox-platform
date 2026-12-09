@@ -31,8 +31,7 @@ import { IconAlertCircle, IconPlus, IconShieldCheck, IconTrash } from '@tabler/i
 import {
   api, DEFAULT_LLM_PROVIDER_ID, LayerModel, LLMProviderEntry, LiveModel,
   llmEntryDisplayName, llmProviderIdFromName,
-  ProviderMeta, SecretEntryResponse, credentialFieldFor, isReservedLLMProviderId,
-  isValidLLMProviderId,
+  ProviderMeta, SecretEntryResponse, credentialFieldFor, isValidLLMProviderId,
   llmProviderSecretKey,
 } from '@/lib/api';
 import {
@@ -288,25 +287,15 @@ export function LLMProvidersPanel({
    */
   const setName = (index: number, label: string) => {
     const form = value[index];
-    // A RESERVED id never moves, saved or not.
+    // A SAVED entry's id never moves: renaming must not take the credential
+    // out from under it, or leave the layer rows pointing at nothing.
     //
-    // The id is the secret key and what layer rows point at, and the reserved
-    // ones are fixed by the API: layer_models.default must name `default`. The
-    // slot a project with nothing stored opens on is that entry, and it is
-    // `isNew` only in the sense that it has not been saved — so re-deriving
-    // its id on a keystroke moved it off `default`, after which nothing in
-    // the form could put it back and the default-model editor, which belongs
-    // to that id, vanished with it.
-    //
-    // (#581 reaches the same dead end from the Name field's existence; this
-    // closes it from the id's side, which is where the id is decided.)
-    //
-    // An id the form has not derived yet is UNDECIDED, not reserved: a
-    // just-added entry carries no id and it is this function that gives it
-    // one. (isReservedLLMProviderId normalizes the empty id to `default`,
-    // which is right for a stored entry and wrong for a blank form.)
-    const undecided = form.id === '';
-    if (!form.isNew || (!undecided && isReservedLLMProviderId(form.id))) {
+    // Nothing else needs asking. A reserved id cannot reach this function —
+    // #581 took the name field off the reserved card, and the only other
+    // card carrying a reserved id comes from a stored entry, so it returns
+    // here. And no new entry can hold one: llmProviderIdFromName keeps every
+    // reserved id out of reach however the name is spelled.
+    if (!form.isNew) {
       update(index, { label });
       return;
     }

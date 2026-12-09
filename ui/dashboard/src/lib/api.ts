@@ -1309,18 +1309,6 @@ export function llmProviderSecretKey(entryId: string): string {
 export const DEFAULT_LLM_PROVIDER_ID = 'default';
 export const BLURB_LLM_PROVIDER_ID = 'blurb';
 
-/**
- * isReservedLLMProviderId mirrors llmlayer.IsReservedProviderID, the empty id
- * included: a STORED entry with no id is the reserved default everywhere, so
- * an absent id and an explicit `default` must answer alike.
- *
- * A form whose id has not been derived yet is a different thing from a stored
- * entry with no id — callers that can hold one ask about that first.
- */
-export function isReservedLLMProviderId(id: string): boolean {
-  const normalized = id === '' ? DEFAULT_LLM_PROVIDER_ID : id;
-  return normalized === DEFAULT_LLM_PROVIDER_ID || normalized === BLURB_LLM_PROVIDER_ID;
-}
 // Azure Key Vault validates the COMPOSED secret name at 127 characters, and
 // the key hex-encodes the id at two characters each — so the id is capped.
 export const MAX_LLM_PROVIDER_ID_LEN = 32;

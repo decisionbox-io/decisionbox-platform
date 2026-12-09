@@ -3959,3 +3959,80 @@ func TestUpdateProject_APinInAnotherSpellingIsStillAPin(t *testing.T) {
 		})
 	}
 }
+
+// --- #605 ---------------------------------------------------------------
+
+// `seeded` is true only where the seed actually PRODUCED something.
+//
+// It was set on the shape of the request rather than on the result: a
+// project with no legacy llm.provider and no blurb_llm.provider has nothing
+// to synthesise from, SeedFromLegacy returned nothing, and `seeded` was set
+// anyway. The dashboard renders "these values come from this project's
+// current setup and are not saved yet — review them" on that flag alone, so
+// a first-time user was told a configuration existed somewhere and they had
+// missed it, on the one screen they were sent to because the project has
+// none.
+//
+// #604 corrected this in passing, by giving each half its own flag and
+// setting each only where that half produced rows. The behaviour was never
+// pinned, so the regression it describes would fail nothing. One table, the
+// three cases #605 asks for.
+func TestGetProjectLLMConfig_SeededOnlyWhereTheSeedProducedSomething(t *testing.T) {
+	cases := []struct {
+		name       string
+		legacyLLM  bool
+		legacyBlur bool
+		wantSeeded bool
+		why        string
+	}{
+		{
+			name:       "neither: nothing to derive, so nothing to review",
+			wantSeeded: false,
+			why:        "the banner would claim derived values on a screen showing none",
+		},
+		{
+			name:       "a legacy llm: the migration this flag exists for",
+			legacyLLM:  true,
+			wantSeeded: true,
+			why:        "one pass through settings is how a legacy project gets its per-layer rows",
+		},
+		{
+			name:       "only a blurb_llm: still something to derive",
+			legacyBlur: true,
+			wantSeeded: true,
+			why:        "EffectiveProviders synthesises a blurb entry from it, so the seed is not empty",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newMockProjectRepo()
+			h := NewProjectsHandler(repo, newMockDomainPackRepo())
+			p := &models.Project{Name: "p", Domain: "gaming", Category: "match3"}
+			if tc.legacyLLM {
+				p.LLM = models.LLMConfig{Provider: "bedrock", Model: "opus"}
+			}
+			if tc.legacyBlur {
+				p.BlurbLLM = &models.BlurbLLMConfig{Provider: "litellm", Model: "qwen3-32b"}
+			}
+			if err := repo.Create(context.Background(), p); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+
+			cfg := getLLMConfig(t, h, p.ID)
+			if cfg.Seeded != tc.wantSeeded {
+				t.Errorf("seeded = %t, want %t — %s", cfg.Seeded, tc.wantSeeded, tc.why)
+			}
+			// And the flag agrees with what is in the response: the whole
+			// defect was the two coming apart.
+			producedSomething := len(cfg.Providers) > 0 || len(cfg.LayerModels) > 0
+			if cfg.Seeded && !producedSomething {
+				t.Error("seeded = true with an empty response — the state #605 reported")
+			}
+			if cfg.Seeded != (cfg.SeededProviders || cfg.SeededLayerModels) {
+				t.Errorf("seeded = %t but halves are %t/%t — the summary must be the OR of them",
+					cfg.Seeded, cfg.SeededProviders, cfg.SeededLayerModels)
+			}
+		})
+	}
+}
