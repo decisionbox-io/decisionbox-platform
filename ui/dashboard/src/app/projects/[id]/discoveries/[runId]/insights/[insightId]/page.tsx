@@ -12,6 +12,7 @@ import FeedbackButtons from '@/components/common/FeedbackButtons';
 import SuggestedQuestions from '@/components/ask/SuggestedQuestions';
 import BookmarkButton from '@/components/lists/BookmarkButton';
 import RelatedSidebar, { RelatedChipStrip, RelatedItem } from '@/components/lists/RelatedSidebar';
+import { relatedRecBadge } from '@/components/lists/relatedRecBadge';
 import SimilarItems from '@/components/lists/SimilarItems';
 import { ValidationRouter } from '@/components/validation/ValidationRouter';
 import { ValidationLogRow } from '@/components/validation/ValidationLogRow';
@@ -182,10 +183,10 @@ export default function InsightDetailPage() {
     id: String(rec.id || i),
     title: rec.title,
     href: `/projects/${id}/discoveries/${runId}/recommendations/${rec.id || i}`,
-    badge: {
-      label: `P${rec.priority}`,
-      color: rec.priority <= 1 ? 'red' : rec.priority <= 2 ? 'orange' : 'blue',
-    },
+    // The tier, not the old P{n} label (#631): the same label and colours
+    // as the recommendation's own page and the lists; a pre-tier
+    // recommendation keeps the legacy em dash.
+    badge: relatedRecBadge(rec),
     subtitle: rec.expected_impact?.estimated_improvement,
   }));
 
