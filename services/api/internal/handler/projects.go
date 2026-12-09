@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -532,6 +533,20 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The project exactly as read, kept untouched while the merge below
+	// rewrites `existing`. The write compares against it to carry only what
+	// this request changed — see ProjectWriteOptions.Baseline.
+	//
+	// A DEEP copy, through the helper: the merge mutates maps and slices in
+	// place, so a shallow one moves with them and the diff would drop the
+	// very field the request edited.
+	baseline, err := database.CaptureProjectBaseline(existing)
+	if err != nil {
+		apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Error("Failed to snapshot project")
+		writeError(w, http.StatusInternalServerError, "failed to update project")
+		return
+	}
+
 	bodyBytes, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
@@ -546,9 +561,35 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// Which top-level fields the client actually sent — lets the datasource guard
 	// distinguish an explicit "warehouses":[] (a removal attempt) from an omitted
 	// field, since both decode to a zero-length slice.
-	var sentFields map[string]json.RawMessage
-	_ = json.Unmarshal(bodyBytes, &sentFields)
+	//
+	// Keys are lower-cased to match how the decoder bound the body above: Go
+	// matches struct fields case-insensitively, so {"LLM": …} reaches
+	// incoming.LLM just as {"llm": …} does. Comparing the exact key meant a
+	// field in another case was merged in memory and then treated as absent
+	// by every guard that asks what was sent — including the one that decides
+	// whether the write may touch the configuration at all, so the response
+	// reported a save that never landed. A guarded name in another spelling is
+	// mapped onto the exact name, by the same comparison the duplicate-pin
+	// check counts with: the two must not disagree about what the body named.
+	var rawSentFields map[string]json.RawMessage
+	_ = json.Unmarshal(bodyBytes, &rawSentFields)
+	if msg := ambiguousLLMConfigRevisionPin(bodyBytes); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	sentFields := canonicaliseSentFields(rawSentFields)
 	_, warehousesSent := sentFields["warehouses"]
+
+	// The configuration as STORED, before any merge below touches it. Both
+	// the revision bump and the repoint guard read through the legacy fields
+	// for a project with no entries of its own, and the merge is about to
+	// rewrite them.
+	llmPin, pinErr := parseLLMConfigRevisionPin(sentFields)
+	if pinErr != "" {
+		writeError(w, http.StatusBadRequest, pinErr)
+		return
+	}
+	llmBefore := captureLLMPreMergeState(existing, llmPin)
 
 	// Managed-inference override (no-op unless AI_GATEWAY_URL is set):
 	// canonicalize the incoming AI config to the gateway preset before
@@ -770,14 +811,57 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// the dual-write it performs rewrites existing.LLM / existing.BlurbLLM
 	// from the resolved default and table-description layers — so it has to
 	// run after the legacy merge above rather than be overwritten by it.
-	ok, removedProviders := h.applyLLMLayerUpdate(w, r, existing, &incoming, sentFields)
+	ok, removedProviders := h.applyLLMLayerUpdate(w, r, existing, &incoming, sentFields, llmBefore)
 	if !ok {
 		return
 	}
 
-	if err := h.repo.Update(r.Context(), id, existing); err != nil {
-		apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Error("Failed to update project")
-		writeError(w, http.StatusInternalServerError, "failed to update project: "+err.Error())
+	// What this write may do to the LLM configuration, decided from the
+	// request rather than from the document: the expectation the client
+	// asserted, whether the configuration actually changed, and whether the
+	// request named any LLM field at all.
+	llmSent := llmFieldSent(sentFields)
+	// Whether this write may change the configuration at all: a request that
+	// named part of it, or any write on a managed deployment, where the
+	// gateway preset is applied to every one.
+	persistsLLMConfig := llmSent || managedai.Enabled()
+	writeErr := h.repo.UpdateProjectWrite(r.Context(), id, existing, database.ProjectWriteOptions{
+		// The expectation the CLIENT asserted, or — for a write that touches
+		// the configuration without asserting one — the revision this
+		// request read.
+		//
+		// A write composed from a read cannot be reconciled with what landed
+		// in between: an unpinned PUT that matches the configuration it read
+		// schedules no advance, so landing after a pinned save it restores
+		// the old configuration under the new revision, and that revision
+		// then identifies two different configurations. Pinning it to what
+		// the request actually saw makes the race a 409 instead of a silent
+		// revert — the contract domain_packs already has, where a write that
+		// lands in between is refused rather than overwritten.
+		//
+		// A client that sends its own pin keeps it, since that assertion may
+		// be older than this request's read and is the one it wants checked.
+		ExpectLLMConfigRevision:  llmWriteExpectation(llmBefore, persistsLLMConfig),
+		AdvanceLLMConfigRevision: llmConfigAdvances(existing, llmBefore),
+		// The project as this request READ it, so the write carries only what
+		// it changed.
+		//
+		// This replaces naming the fields to spare. Which fields a request
+		// may write is not knowable from a list — a managed deployment
+		// rewrites the configuration on every write, a legacy block moves
+		// rows, a stamp and a mirror are derived — and every list I tried
+		// was wrong for one of them. What the request changed is knowable
+		// exactly, by comparison, and it is the same answer for every field
+		// on the document rather than for the ones someone remembered.
+		Baseline: baseline,
+	})
+	if errors.Is(writeErr, database.ErrLLMConfigRevisionConflict) {
+		writeError(w, http.StatusConflict, llmConfigRevisionConflictMessage)
+		return
+	}
+	if writeErr != nil {
+		apilog.WithFields(apilog.Fields{"project_id": id, "error": writeErr.Error()}).Error("Failed to update project")
+		writeError(w, http.StatusInternalServerError, "failed to update project: "+writeErr.Error())
 		return
 	}
 

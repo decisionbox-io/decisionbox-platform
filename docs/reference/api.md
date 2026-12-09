@@ -289,12 +289,37 @@ curl http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/llm/config
     "configured": false,
     "version": 0,
     "required_version": 1,
+    "revision": 0,
     "seeded": true,
+    "seeded_providers": true,
+    "seeded_layer_models": true,
     "providers": [{"id": "default", "provider": "bedrock", "config": {"region": "us-east-1"}}],
     "layer_models": {"default": {"provider_id": "default", "model": "us.anthropic.claude-opus-4-8-v1", "config": {"prompt_cache": "true"}}}
   }
 }
 ```
+
+Each half is seeded **independently**, so `seeded_providers` and
+`seeded_layer_models` can differ: storing `llm_providers` alone leaves the
+rows still pre-filled from the legacy fields for review. `seeded` stays true
+while either half is derived.
+
+A derived row is withheld unless the connection it names still matches the one
+its model was chosen for — the same provider and the same connection
+configuration, not merely the same provider slug, because two Ollama hosts
+serve whatever each has installed — and unless that connection is one the
+project actually has. Where the connection does match, model-scoped settings
+the legacy config still carries (a token cap, a wire override) are carried
+into the pre-fill rather than dropped. One provider's model id is
+not a sensible suggestion against another's endpoint, a publisher model cannot
+be sent to a dedicated endpoint that serves its own, and a row naming an entry
+the project does not have would be refused on save with a message about an id
+nobody typed. The default row is required, so an incomplete pre-fill is no
+pre-fill.
+
+`revision` is the project's `llm_config_revision`. Send it back as
+`if_llm_config_revision` on `PUT /api/v1/projects/{id}` to make the write
+conditional on the configuration not having moved since.
 
 ### GET /api/v1/providers/llm
 
@@ -560,6 +585,98 @@ curl -X PUT http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011 \
     "name": "Puzzle Quest (Updated)"
   }'
 ```
+
+#### The per-layer LLM configuration
+
+`llm_providers` and `layer_models` are applied independently: a body naming
+one leaves the other exactly as stored. Two guards apply to a body that names
+only `llm_providers`.
+
+A write that **repoints** a connection — a different `provider`, or a
+different `endpoint_id` — is refused with a `400` while stored `layer_models`
+rows still name that entry, naming the layers to re-choose. Those rows' models
+were chosen for the endpoint being replaced, and the project would otherwise
+stay runnable asking the new one for them. Send `layer_models` in the same
+request with those models re-chosen. A write that only adds an entry, or
+changes a region, a base URL or a TLS setting, is unaffected.
+
+A write that stores connections on a project with **no** rows is accepted and
+leaves `llm_config_version` at `0`: discovery is still refused and the
+dashboard still sends the user to settings.
+
+#### Conditional writes
+
+`if_llm_config_revision` makes a write conditional on the project still being
+at that `llm_config_revision`. A stale value is refused with a `409` telling
+the user to reload; a value that is not a number, or sent more than once in
+any spelling, is a `400`.
+
+**A write that touches the configuration can get a `409` without sending a
+pin.** Omitting the field no longer means "unconditional": such a write is
+held to the revision the server read for that request, so it cannot land on a
+configuration it never saw and revert it. The two cases differ in what they
+mean. Sending a pin and being refused says *your page was already out of date
+when you started* — reload and re-apply. Being refused without one says
+*something landed while this request was in flight* — read, re-apply and send
+it again, which is what a retry loop should do. A request that names no part
+of the configuration is never refused this way, because it no longer writes
+one.
+
+On a **managed deployment** that carve-out does not apply: every update
+applies the gateway preset whether or not the request mentioned the
+configuration, so a plain rename is a configuration write and can be refused
+without a pin like any other. Such a deployment's clients should re-read and
+reapply on a `409` even for requests that name no LLM field.
+
+It is honoured on **any** request that sends it, not only one naming an LLM
+field. This endpoint reads the project, merges the request onto it and writes
+the whole document back, so an unrelated edit made from a stale read writes
+its stale copy of the LLM fields too — a pin on such a request is a
+meaningful assertion. The expectation is also carried into the database write
+itself, so two saves cannot both pass the check and have the second silently
+replace the first.
+
+The revision moves when the configuration a client is **shown** changes, which
+for a project with no stored rows includes the legacy `llm` / `blurb_llm`
+fields and the `prompt_cache_enabled` / `reasoning_enabled` toggles the
+settings pre-fill is derived from. A save that changes nothing moves nothing.
+
+It **advances inside the write**, never from a value the request computed.
+Two requests that read one revision and compute different configurations
+would both propose the next, and whichever landed second would publish its
+configuration under a revision an editor already holds — so a stale save
+would pass. An atomic increment gives two changing writes two revisions.
+
+**A write carries only the fields the request changed** — every field, not
+just the LLM ones. This endpoint reads the project, merges the request onto it
+and hands the whole document to the write, so without that scoping a rename
+made from a stale read replays its own copy of everything it did not touch and
+silently reverts whatever landed in between. The write compares against the
+project as the request read it: a field it did not touch is not written, and
+one it changed or derived is. Two editors changing different fields therefore
+keep each other's changes, and the response reports what the database holds
+rather than what the request computed.
+
+An explicit `null` precondition is a `400`, not an omission: a client that
+serialises a missing revision as `null` is asking for a conditional write and
+would otherwise silently get an unconditional one.
+
+```bash
+curl -X PUT http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "if_llm_config_revision": 7,
+    "llm_providers": [{"id": "default", "provider": "bedrock", "config": {"region": "us-east-1"}}],
+    "layer_models": {"default": {"provider_id": "default", "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0"}}
+  }'
+```
+
+`llm_config_revision` itself is server-owned: a value in a request body is
+ignored on `PUT` **and** on `POST`, so neither round-tripping a project
+through an update nor cloning one from its `GET` response can assert a
+revision. It is always present in a response, including as `0`, because
+"still zero" and "not told" are different answers and a client that has to
+guess between them gets a conflict it did not earn.
 
 ### DELETE /api/v1/projects/{id}
 

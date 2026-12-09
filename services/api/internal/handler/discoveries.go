@@ -400,7 +400,7 @@ func (h *DiscoveriesHandler) StartRun(ctx context.Context, opts discoverytrigger
 	// Managed deployments are never gated: there is no AI configuration
 	// surface there and nothing for a user to define.
 	if !managedai.Enabled() && !p.LLMConfigured() {
-		return discoverytrigger.Result{}, &discoverytrigger.ConflictError{Message: "this project's LLM models have not been configured — open project settings at /projects/" + opts.ProjectID + "/settings#models, review the provider and model for each layer, and save"}
+		return discoverytrigger.Result{}, &discoverytrigger.ConflictError{Message: "this project's LLM models have not been configured — open project settings at /projects/" + opts.ProjectID + "/settings#ai, review the connection and the default model, and save"}
 	}
 
 	// Request-parameter validation starts here, after every precondition on

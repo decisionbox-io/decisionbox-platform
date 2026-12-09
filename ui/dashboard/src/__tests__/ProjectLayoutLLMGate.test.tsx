@@ -45,10 +45,16 @@ describe('project layout — per-layer LLM configuration gate', () => {
     expect(replace).not.toHaveBeenCalled();
   });
 
-  it('sends an unconfigured project to the models tab', async () => {
+  // The LLM Providers tab, because that is where a project with nothing
+  // configured is set up: the connection, its credential and the default
+  // model the gate is waiting for are all on that card. It used to be the
+  // Models tab, which has held neither the default-model editor nor a save
+  // control for such a project since the pair moved — so the automatic flow
+  // landed one tab away from the only thing it could do.
+  it('sends an unconfigured project to the LLM Providers tab', async () => {
     (api.getProject as jest.Mock).mockResolvedValue({ id: 'proj-1', llm_config_required: true });
     renderLayout();
-    await waitFor(() => expect(replace).toHaveBeenCalledWith('/projects/proj-1/settings#models'));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('/projects/proj-1/settings#ai'));
     // And it explains why rather than silently bouncing.
     expect(await screen.findByText(/needs a provider and a model for each layer/i)).toBeInTheDocument();
     expect(screen.queryByText('project page')).not.toBeInTheDocument();
@@ -97,12 +103,12 @@ describe('project layout — per-layer LLM configuration gate', () => {
   it('shows the settings page once the redirect lands there', async () => {
     (api.getProject as jest.Mock).mockResolvedValue({ id: 'proj-1', llm_config_required: true });
     const { rerender } = renderLayout();
-    await waitFor(() => expect(replace).toHaveBeenCalledWith('/projects/proj-1/settings#models'));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith('/projects/proj-1/settings#ai'));
     expect(await screen.findByText(/needs a provider and a model for each layer/i)).toBeInTheDocument();
 
     // The navigation the router just performed, with the layout and its state
     // preserved — which is what Next.js does.
-    pathname = '/projects/proj-1/settings#models';
+    pathname = '/projects/proj-1/settings#ai';
     rerender(
       <MantineProvider>
         <ProjectLayout><div>project page</div></ProjectLayout>
