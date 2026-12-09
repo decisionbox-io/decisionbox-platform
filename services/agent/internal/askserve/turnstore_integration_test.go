@@ -228,6 +228,7 @@ func TestIntegration_TurnStore_FinalizeKeepsWhoStartedTheTurn(t *testing.T) {
 		TurnID: "t1", SessionID: "s1", Question: "Revenue by region?",
 		Status: commonmodels.AskTurnStatusDone, Disposition: commonmodels.AskTurnDispositionAnswer,
 		Answer: "Up 4%.", Origin: commonmodels.AskOriginSchedule, ScheduleID: "sc1",
+		ReplyTo: &commonmodels.AskReplyRef{ID: "c1", Title: "Weekly revenue"},
 	}); err != nil {
 		t.Fatalf("finalize: %v", err)
 	}
@@ -241,5 +242,8 @@ func TestIntegration_TurnStore_FinalizeKeepsWhoStartedTheTurn(t *testing.T) {
 	}
 	if m := sess.Messages[0]; m.Origin != commonmodels.AskOriginSchedule || m.ScheduleID != "sc1" {
 		t.Errorf("persisted origin = %q / %q, want schedule / sc1", m.Origin, m.ScheduleID)
+	}
+	if m := sess.Messages[0]; m.ReplyTo == nil || m.ReplyTo.ID != "c1" || m.ReplyTo.Title != "Weekly revenue" {
+		t.Errorf("persisted reply_to = %+v, want c1 / Weekly revenue", m.ReplyTo)
 	}
 }

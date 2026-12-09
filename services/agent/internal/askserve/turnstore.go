@@ -195,6 +195,7 @@ func (s *turnStore) Finalize(ctx context.Context, fin TurnFinal) error {
 		CreatedAt:    now,
 		Origin:       fin.Origin,
 		ScheduleID:   fin.ScheduleID,
+		ReplyTo:      fin.ReplyTo,
 	}
 	// Append via an aggregation pipeline with $ifNull so a legacy session whose
 	// `messages` / `message_count` are null (pre-dating those fields) is
@@ -322,6 +323,7 @@ type TurnFinal struct {
 	// message (see TurnRequest.Origin).
 	Origin       string
 	ScheduleID   string
+	ReplyTo      *commonmodels.AskReplyRef
 	Status       string
 	Disposition  string
 	Answer       string

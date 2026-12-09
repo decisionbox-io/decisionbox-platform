@@ -166,6 +166,16 @@ type AskSessionMessage struct {
 	// ScheduleID is the schedule that asked Question, when Origin is
 	// AskOriginSchedule or AskOriginAlert.
 	ScheduleID string `bson:"schedule_id,omitempty" json:"schedule_id,omitempty"`
+	// ReplyTo is what the person was replying to with Question — one of a
+	// bot's cards — when they were. Its title is kept with the message so
+	// the conversation still says what was answered.
+	ReplyTo *AskReplyRef `bson:"reply_to,omitempty" json:"reply_to,omitempty"`
+}
+
+// AskReplyRef names what a question replied to: its id and its title.
+type AskReplyRef struct {
+	ID    string `bson:"id" json:"id"`
+	Title string `bson:"title" json:"title"`
 }
 
 // Origins of an AskSessionMessage the person did not type (see Origin).

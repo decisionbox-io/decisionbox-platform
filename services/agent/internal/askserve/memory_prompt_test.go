@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
+	commonmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/testutil"
 )
 
@@ -144,5 +145,28 @@ func TestTurnOriginIsCarriedOntoTheFinalRecord(t *testing.T) {
 	}
 	if store.final.Origin != "schedule" || store.final.ScheduleID != "sc1" {
 		t.Errorf("final origin = %q / %q, want schedule / sc1", store.final.Origin, store.final.ScheduleID)
+	}
+}
+
+func TestWhatAQuestionRepliedToIsCarriedOntoTheFinalRecord(t *testing.T) {
+	// A question replying to one of a bot's cards keeps saying so in the
+	// conversation, whichever path answered it.
+	wh := testutil.NewMockWarehouseProvider("ds")
+	p := &scriptedToolProvider{responses: []gollm.ChatResponse{
+		toolCall(string(actAnswer), map[string]any{"text": "Because transit is slow."}),
+	}}
+	store := &fakeStore{}
+	r := &runner{cfg: Config{MaxRounds: 8, MaxQueriesPerTurn: 6, MaxFetchRows: 1000, PreviewRows: 50}, store: store}
+
+	r.run(context.Background(), toolRuntime(p, wh, nil, ""), TurnRequest{
+		TurnID: "t1", SessionID: "s1", ProjectID: "p1", Question: "Why?", CallerRole: "viewer",
+		ReplyTo: &commonmodels.AskReplyRef{ID: "c1", Title: "Late rate into Rio is up"},
+	})
+
+	if store.final == nil {
+		t.Fatal("turn was not finalized")
+	}
+	if got := store.final.ReplyTo; got == nil || got.ID != "c1" || got.Title != "Late rate into Rio is up" {
+		t.Errorf("final reply_to = %+v, want c1 / its title", got)
 	}
 }

@@ -3,6 +3,7 @@ package askserve
 import (
 	"context"
 
+	commonmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/queryexec"
 )
@@ -70,6 +71,11 @@ type TurnRequest struct {
 	// Hand-synced by JSON tag with the enterprise startTurnRequest.
 	Origin     string `json:"origin,omitempty"`
 	ScheduleID string `json:"schedule_id,omitempty"`
+	// ReplyTo is what the person was replying to with this question (one of
+	// a bot's cards), recorded on the persisted message. What it said is in
+	// MemoryBlock; this is only its id and title. Hand-synced by JSON tag
+	// with the enterprise startTurnRequest.
+	ReplyTo *commonmodels.AskReplyRef `json:"reply_to,omitempty"`
 	// CallerSub is the auth subject of the user who started the turn, recorded on
 	// any proposal a mutation tool (e.g. save_note) creates so the resulting
 	// change is attributable. Audit metadata only — never an authorization input
