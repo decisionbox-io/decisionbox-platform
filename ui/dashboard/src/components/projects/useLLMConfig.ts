@@ -633,8 +633,20 @@ export function useLLMConfig(projectId: string, onSaved?: (p: Project) => void):
   const validation = useMemo((): { error: string | null; tab: LLMConfigTab | null } => {
     const ids = entries.map((e) => e.id);
     if (!ids.includes(DEFAULT_LLM_PROVIDER_ID)) {
+      // Which of the two things is missing, because they need different
+      // answers and only one of them has an answer on screen.
+      //
+      // The reserved slot is normally PRESENT and simply has no provider
+      // yet — entryFormsFrom always supplies it and the panel offers no way
+      // to remove it — which is the state every unconfigured project opens
+      // in. "One provider must be the default" sent that user looking for a
+      // control that marks an entry as the default, and there is none: the
+      // default is a slot, not a pointer. So name the card they can act on.
+      const slot = entryForms.find((f) => f.id === DEFAULT_LLM_PROVIDER_ID);
       return {
-        error: 'One provider must be the default — it is what every layer uses unless it names another.',
+        error: slot
+          ? 'Choose a provider for the default connection — it is what every layer uses unless it names another.'
+          : 'One provider must be the default — it is what every layer uses unless it names another.',
         tab: 'providers',
       };
     }

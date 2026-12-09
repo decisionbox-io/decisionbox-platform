@@ -430,6 +430,14 @@ A project holds a set of named **provider entries** — connections, each with i
 
 **Settings → LLM Providers** manages the connections. **Settings → Models** chooses the models: one default pair that every layer uses, plus an override for any layer that wants something else. The common case is three controls — provider, model, reasoning — and a project never has to touch the rest.
 
+The **LLM Providers** tab always shows the reserved `default` connection, and it is a slot rather than a pointer: the card cannot be removed and has no name of its own to edit, because its id is what an older agent image reads credentials under.
+That is a guarantee about the tab, not about the API.
+The tab supplies the card blank whenever `GET /api/v1/projects/{id}/llm/config` comes back without an entry whose id is `default`, which is the only thing it goes by.
+That happens for a project created with no LLM at all, where the response carries no providers — and equally for one whose response carries others but not that id, such as a project holding only secondary entries, or a legacy project with a `blurb_llm` but no `llm.provider`, where the seed returns `blurb` alone.
+A legacy project with an `llm.provider` is seeded a `default` entry and never sees the blank card.
+To change what every layer inherits, point that card at another provider.
+Connections you add beside it are named by you, and each can be removed while no layer uses it.
+
 ### The layers
 
 `GET /api/v1/llm/layers` is the authoritative list; the dashboard reads it rather than holding a copy. There are seventeen, grouped by whether the model choice changes what people see.
