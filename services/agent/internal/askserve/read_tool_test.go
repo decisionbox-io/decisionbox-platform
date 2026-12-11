@@ -172,7 +172,7 @@ func TestLoopTools_ReadToolNotOfferedWhenHookSaysNo(t *testing.T) {
 // grounding rule names it as evidence.
 func TestBuildSystemPromptForTools_ReadToolAndPromptBlock(t *testing.T) {
 	rd := readTool("run_python", nil)
-	out := buildSystemPromptForTools(&ProjectRuntime{}, turnRouting{}, Config{}, false, []MutationTool{rd}, nil, []string{"ATTACHED FILES\n- budget.xlsx"})
+	out := buildSystemPromptForTools(&ProjectRuntime{}, turnRouting{}, Config{}, false, []MutationTool{rd}, nil, "", []string{"ATTACHED FILES\n- budget.xlsx"})
 	if !strings.Contains(out, "- run_python: Read the attached files.") {
 		t.Fatal("the read tool must be listed")
 	}

@@ -579,7 +579,7 @@ func toolsSupported(rt *ProjectRuntime) bool {
 // decline rather than emit an ungrounded answer) is the safety net there.
 func (r *runner) runText(ctx context.Context, rt *ProjectRuntime, st *turnState) {
 	conv := ai.NewConversation(ai.ConversationOptions{
-		SystemPrompt: buildSystemPrompt(rt, st.routing, r.cfg, st.chartsEnabled, st.req.SeedContext),
+		SystemPrompt: buildSystemPrompt(rt, st.routing, r.cfg, st.chartsEnabled, st.req.SeedContext, st.req.ProfileBlock),
 		// Two messages per step (assistant action + observation) across the
 		// round budget, plus history headroom — generous so the engine's own
 		// caps, not this ceiling, bound the turn.
@@ -728,7 +728,7 @@ func (r *runner) runWithTools(ctx context.Context, rt *ProjectRuntime, st *turnS
 	// Offered hook says it does not apply (no attached files) is left out.
 	st.offerTools(ctx, rt)
 	mutations := mutationDefs(st.offered)
-	system := buildSystemPromptForTools(rt, st.routing, r.cfg, st.chartsEnabled, st.offered, st.req.SeedContext, st.pluginPrompts)
+	system := buildSystemPromptForTools(rt, st.routing, r.cfg, st.chartsEnabled, st.offered, st.req.SeedContext, st.req.ProfileBlock, st.pluginPrompts)
 
 	var messages []gollm.Message
 	for _, m := range trimHistory(st.req.History, r.cfg.HistoryCharBudget) {

@@ -13,7 +13,7 @@ import (
 // JSON action vocabulary the loop parses, the hard safety rules, and the
 // result-summarization behaviour so the model reaches for aggregate SQL instead
 // of expecting full result sets.
-func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, seed *SeedContext) string {
+func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, seed *SeedContext, profile string) string {
 	var b strings.Builder
 
 	// Every "SQL" in this prompt is branched on what the turn can actually
@@ -28,6 +28,7 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 	}
 
 	writeSeedSection(&b, seed, shapes)
+	writeProfileSection(&b, profile)
 	writeDataSection(&b, routing)
 	writeProjectContextSection(&b, rt)
 
@@ -117,9 +118,9 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 //
 // plugin is the set of plugin tools offered on this turn (nil when none):
 // writes and read tools. Only those are described, so a tool the caller may
-// not use is never named. pluginPrompts are their own prompt blocks, appended
-// last.
-func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, plugin []MutationTool, seed *SeedContext, pluginPrompts []string) string {
+// not use is never named. profile is the asker's rendered profile block (empty
+// when none). pluginPrompts are their own prompt blocks, appended last.
+func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, plugin []MutationTool, seed *SeedContext, profile string, pluginPrompts []string) string {
 	var b strings.Builder
 	var mutations, reads []MutationTool
 	for _, mt := range plugin {
@@ -146,6 +147,7 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 	}
 
 	writeSeedSection(&b, seed, shapes)
+	writeProfileSection(&b, profile)
 	writeDataSection(&b, routing)
 	writeProjectContextSection(&b, rt)
 
@@ -791,6 +793,35 @@ func writeResultHandling(b *strings.Builder, cfg Config, nonSQL bool) {
 		b.WriteString("- For totals, counts, distributions, or \"how many\" questions, write aggregate SQL (COUNT, SUM, AVG, GROUP BY) — do NOT page through raw rows.\n")
 	}
 	fmt.Fprintf(b, "- You may run at most %d queries and take at most %d steps this turn. Be economical; reuse results already in this conversation instead of re-querying.\n", cfg.MaxQueriesPerTurn, cfg.MaxRounds)
+}
+
+// profileBlockCap bounds the profile section inside the prompt.
+//
+// The caller already bounds what it renders — comfortably under this — but
+// the size of THIS server's prompt is not a caller's to decide. The cap is
+// generous enough that a legitimate block is never clipped and small enough
+// that a wrong one cannot eat the context window or the bill.
+const profileBlockCap = 4000
+
+// writeProfileSection appends the asker's profile, when the caller sent one.
+//
+// Rendered upstream and appended verbatim: this server has no notion of a
+// profile, and the rules about what one may say to a model live where the
+// profile does. Written after the seed section so an anchored conversation
+// still leads with what it is anchored on.
+func writeProfileSection(b *strings.Builder, profile string) {
+	p := strings.TrimSpace(profile)
+	if p == "" {
+		return
+	}
+	if r := []rune(p); len(r) > profileBlockCap {
+		// Cut on a rune boundary: every language this product offers is
+		// written in its own script, so a byte cut would leave a broken
+		// character in the prompt.
+		p = string(r[:profileBlockCap]) + "…"
+	}
+	b.WriteString(p)
+	b.WriteString("\n\n")
 }
 
 // orList joins names as prose: "a or b", "a, b, or c".

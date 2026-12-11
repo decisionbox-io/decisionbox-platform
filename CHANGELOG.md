@@ -191,6 +191,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **ask-serve carries the asker's profile into its system prompt.** `StartTurnRequest.profile_block` is a bounded prompt section the CALLER has already rendered — never a profile's fields. Which states of a profile may be sent, what must never travel, and how it is quoted are all decided by the caller; this server appends the string it is handed, exactly as it already does for `seed_context`, and needs no notion of a profile at all. Written after the seed section, so an anchored conversation still leads with what it is anchored on. Empty unless a caller sends one, and an empty value leaves both prompts byte-for-byte as they were.
+
 - **A Playbook now carries its own revision history.** `domain_packs` documents gain `revision` — monotonic, bumped by every write that changes the pack's content — and `revisions[]`, a bounded log of who changed what, when, and how the change arrived (`origin: "user"` for a direct edit, `"ask_session"` for an approved proposal from a conversation, which also records the session and proposal). Each entry snapshots the areas it touched as they stood, so the history can say what changed rather than only that something did. [Details](docs/concepts/domain-packs.md#revision-history).
 
   `revision` is also a concurrency guard on the server: `PUT /api/v1/domain-packs/{slug}` writes only if the pack is still at the revision the server read for that request, so a write that lands in between gets a `409` instead of being silently overwritten. The pin is taken server-side, not from the request body, so an editor that saves a copy it loaded earlier still replaces the whole document, as before.
@@ -202,6 +204,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An Ask session records which surface it belongs to.** `ask_sessions` gains an optional `surface` (`ask` by default, absent on every existing row, which `EffectiveSurface()` reads as `ask`). A surface decides which tools a turn is given, which system prompt it runs under, and which history list the session appears in, so two conversations in the same project can be about entirely different things without mixing. `GET /api/v1/projects/{id}/ask/sessions` accepts `?surface=` and lists `ask` when it is omitted — unchanged for every existing client. An unrecognised value is a `400` rather than the wrong list. [Details](docs/concepts/ask.md#which-surface-a-conversation-is-on).
 
   `AskSessionRepo.ListByProject` takes the surface as a required argument rather than an option: one surface's history must never show another's, and a default would make forgetting that silent instead of a compile error.
+
+- **A `user_profile` LLM layer.** Writing a short profile of a person — from what they said about their work and which of a project's findings they said mattered to them — is a new place the product calls a model, and every such place is configurable per project. Without its own key it would have borrowed one: `analysis`, where a cheap model would be a waste of the good one, or `ask_suggestions`, where a project that tuned starter questions would have silently had that choice applied to something else.
+
+  It is a `small` layer, so a project that has only set the default pair needs no change at all: `EffectiveLayerModel` falls back to the default row for a layer nobody has overridden, which is the whole point of having a default. `ConfigVersion` therefore stays at `1` — adding a layer never re-gates a configured project, and the test that pins the version says so.
 
 ## [0.42.1] - 2026-11-26
 

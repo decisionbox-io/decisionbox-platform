@@ -12,7 +12,7 @@ func TestPrompt_PermitsClarifyWhenAToolAsksForConfirmation(t *testing.T) {
 	// it, and a tool that asks for confirmation had no way to put the question.
 	// The native-tools prompt is what a provider with real tool-calling gets,
 	// which is every deployment that has one — so it is the one that matters.
-	tools := buildSystemPromptForTools(&ProjectRuntime{}, turnRouting{}, Config{}, false, []MutationTool{{Name: "save_note", Description: "Save an operator note."}}, nil, nil)
+	tools := buildSystemPromptForTools(&ProjectRuntime{}, turnRouting{}, Config{}, false, []MutationTool{{Name: "save_note", Description: "Save an operator note."}}, nil, "", nil)
 	if !strings.Contains(tools, "use clarify to ask; do not substitute a different tool") {
 		t.Error("the write-tool section does not say how to put a question to the user")
 	}
@@ -20,7 +20,7 @@ func TestPrompt_PermitsClarifyWhenAToolAsksForConfirmation(t *testing.T) {
 		t.Error("the tools grounding rule still forbids clarify outright")
 	}
 	// And the JSON-action prompt, for providers without tool-calling.
-	p := buildSystemPrompt(&ProjectRuntime{}, turnRouting{}, Config{}, false, nil)
+	p := buildSystemPrompt(&ProjectRuntime{}, turnRouting{}, Config{}, false, nil, "")
 	if !strings.Contains(p, "asks you to put something to the user before continuing") {
 		t.Error("the clarify action does not mention confirming on a tool's behalf")
 	}
