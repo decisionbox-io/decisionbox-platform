@@ -1,10 +1,13 @@
 package discovery
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/decisionbox-io/decisionbox/libs/go-common/agentplugin"
 	gomodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
@@ -61,5 +64,69 @@ func TestRenderCompactedSteps_WebStep(t *testing.T) {
 func TestEmbedTextForStep_WebStep(t *testing.T) {
 	if got := embedTextForStep(*webStep(2)); !strings.Contains(got, "[WEB]: eurozone retail sales") {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestClassifyExplorationStep_WebSteps(t *testing.T) {
+	typ, msg := classifyExplorationStep("web_search", 4, "check the weather", "")
+	if typ != "web_search" || !strings.Contains(msg, "Step 4 (web search)") {
+		t.Fatalf("got %q %q", typ, msg)
+	}
+	typ, msg = classifyExplorationStep("web_fetch", 5, "", "")
+	if typ != "web_fetch" || msg != "Step 5 (web page)" {
+		t.Fatalf("got %q %q", typ, msg)
+	}
+}
+
+// fakeLookup is a build's web lookup.
+type fakeLookup struct {
+	offered bool
+	reqs    []agentplugin.WebRequest
+}
+
+func (f *fakeLookup) Offered(context.Context, string) bool { return f.offered }
+func (f *fakeLookup) Search(_ context.Context, r agentplugin.WebRequest) (agentplugin.WebResponse, error) {
+	f.reqs = append(f.reqs, r)
+	return agentplugin.WebResponse{Text: "searched", Sources: []gomodels.WebSource{{URL: "https://a.example/s"}}}, nil
+}
+func (f *fakeLookup) Fetch(_ context.Context, r agentplugin.WebRequest) (agentplugin.WebResponse, error) {
+	f.reqs = append(f.reqs, r)
+	if r.Input == "bad" {
+		return agentplugin.WebResponse{}, errors.New("refused")
+	}
+	return agentplugin.WebResponse{Text: "read", Sources: []gomodels.WebSource{{URL: r.Input}}}, nil
+}
+
+// The run gets the web actions only when the build has a lookup and the
+// project may reach the web; each call carries the run and what it observed.
+func TestOrchestratorWebAction(t *testing.T) {
+	agentplugin.ResetWebLookupForTest()
+	t.Cleanup(agentplugin.ResetWebLookupForTest)
+	o := &Orchestrator{projectID: "p1", runID: "r1"}
+	if o.webAction(context.Background(), false) != nil {
+		t.Fatal("no lookup registered: no web action")
+	}
+
+	lookup := &fakeLookup{}
+	agentplugin.RegisterWebLookup(lookup)
+	if o.webAction(context.Background(), false) != nil {
+		t.Fatal("a project that may not reach the web gets no web action")
+	}
+
+	lookup.offered = true
+	search := o.webAction(context.Background(), false)
+	fetch := o.webAction(context.Background(), true)
+	text, sources, err := search(context.Background(), "eurozone retail", []string{"rows"})
+	if err != nil || text != "searched" || len(sources) != 1 {
+		t.Fatalf("search = %q %v %v", text, sources, err)
+	}
+	if text, _, err = fetch(context.Background(), "https://a.example/s", nil); err != nil || text != "read" {
+		t.Fatalf("fetch = %q %v", text, err)
+	}
+	if _, _, err = fetch(context.Background(), "bad", nil); err == nil {
+		t.Fatal("a refusal must reach the engine as an error")
+	}
+	if r := lookup.reqs[0]; r.ProjectID != "p1" || r.RunID != "r1" || r.Input != "eurozone retail" || len(r.Observed) != 1 {
+		t.Fatalf("request = %+v", r)
 	}
 }

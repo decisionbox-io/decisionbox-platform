@@ -137,3 +137,32 @@ func TestReplayedActionJSON_WebStep(t *testing.T) {
 		t.Fatalf("replayed = %s", got)
 	}
 }
+
+// A resumed run rebuilds a web step's turn from what the step kept and never
+// sends it outside again — a success and a refusal alike.
+func TestReplayStep_WebStepIsNotResent(t *testing.T) {
+	w := &fakeWeb{}
+	e, _ := buildTestEngine(t, ExplorationEngineOptions{MaxSteps: 3, WebSearch: w.fn(), WebFetch: w.fn()}, nil)
+	conv := NewConversation(ConversationOptions{SystemPrompt: "sys", MaxMessages: 100})
+
+	ok := models.ExplorationCheckpoint{Step: models.ExplorationStep{Step: 1, Action: ActionWebSearch, WebInput: "eurozone retail", WebResult: "Retail rose 0.4%."}}
+	if _, terminal := e.replayStep(context.Background(), conv, ok); terminal {
+		t.Fatal("a web step does not end the run")
+	}
+	refused := models.ExplorationCheckpoint{Step: models.ExplorationStep{Step: 2, Action: ActionWebFetch, WebInput: "https://a.example", Error: "refused: composed URL"}}
+	e.replayStep(context.Background(), conv, refused)
+
+	if len(w.inputs) != 0 {
+		t.Fatalf("a replayed web step must not be sent again: %v", w.inputs)
+	}
+	var user []string
+	for _, m := range conv.GetMessages() {
+		if m.Role == "user" {
+			user = append(user, m.Content)
+		}
+	}
+	joined := strings.Join(user, "\n")
+	if !strings.Contains(joined, "Retail rose 0.4%.") || !strings.Contains(joined, "web_fetch did not run: refused") {
+		t.Fatalf("replayed results = %q", joined)
+	}
+}
