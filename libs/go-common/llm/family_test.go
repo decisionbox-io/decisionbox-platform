@@ -50,3 +50,22 @@ func TestThinksByDefault(t *testing.T) {
 		}
 	}
 }
+
+// A provider that never registered still gets the family floor: the package
+// default is what it falls back to, and a Qwen model is never budgeted below
+// the floor whatever that default becomes.
+func TestUnregisteredProviderWindowHonoursTheFamilyFloor(t *testing.T) {
+	const provider = "no-such-provider-for-floor-test"
+	if got := GetMaxInputTokens(provider, "qwen3-8b"); got < QwenMinInputWindow {
+		t.Errorf("GetMaxInputTokens(unregistered, qwen) = %d, want >= %d", got, QwenMinInputWindow)
+	}
+	if got := GetEffectiveInputWindow(provider, "qwen3-8b", nil); got < QwenMinInputWindow {
+		t.Errorf("GetEffectiveInputWindow(unregistered, qwen) = %d, want >= %d", got, QwenMinInputWindow)
+	}
+	if got := GetMaxInputTokens(provider, "gpt-4o"); got != DefaultMaxInputTokens {
+		t.Errorf("GetMaxInputTokens(unregistered, non-qwen) = %d, want the package default %d", got, DefaultMaxInputTokens)
+	}
+	if got := GetEffectiveInputWindow(provider, "gpt-4o", nil); got != DefaultMaxInputTokens {
+		t.Errorf("GetEffectiveInputWindow(unregistered, non-qwen) = %d, want the package default %d", got, DefaultMaxInputTokens)
+	}
+}

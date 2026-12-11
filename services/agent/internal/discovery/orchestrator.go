@@ -1066,27 +1066,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// legacy Status field.
 	if o.aiClient != nil && opts.ValidationEnabled {
 		o.validationCfg, o.validationCaps = verifier.LoadConfigFromEnv()
-		// The per-round output ceiling is resolved from the model each half
-		// actually runs on, not from a literal: an unset deployment value
-		// means "as much as this model allows", bounded by the loop's own
-		// envelope. A fixed ceiling silently truncated the verdict JSON of
-		// any model that needed more, which cost the whole document — and,
-		// through Combine, the confirmed verdict and the recommendation phase
-		// with it. VALIDATION_*_MAX_OUTPUT still wins where set, and is still
-		// clamped to what the layer's model accepts.
-		_, verifierModelCap := o.budgetFor(llmlayer.LayerValidationVerifier)
-		refuterModelCap := 0
-		if o.validationCfg.RefuterEnabled {
-			_, refuterModelCap = o.budgetFor(llmlayer.LayerValidationRefuter)
-		}
-		// A half whose model thinks spends its budget on thinking before it
-		// writes the verdict, so its envelope and verdict floor are sized for
-		// that first.
-		o.validationCfg.ApplyThinking(
-			o.effectiveReasoningFor(llmlayer.LayerValidationVerifier),
-			o.validationCfg.RefuterEnabled && o.effectiveReasoningFor(llmlayer.LayerValidationRefuter),
-		)
-		o.validationCfg.ApplyModelOutputCaps(verifierModelCap, refuterModelCap)
+		o.sizeValidationBudgets()
 
 		// The verifier and the refuter are separate layers, so a project can
 		// run the two halves on different models. The mode-keyed client set is
