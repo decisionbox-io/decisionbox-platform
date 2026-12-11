@@ -401,21 +401,64 @@ func (c ProjectConfig) LayersUsingProvider(providerID string) []string {
 	return out
 }
 
-func (c ProjectConfig) resolvedPromptCache() bool {
-	// Matches EffectivePromptCacheEnabled: the project field when set, else
-	// the legacy llm.config entry, else on.
-	if c.Legacy.PromptCache != nil {
-		return *c.Legacy.PromptCache
+// defaultEntryToggleSource is the config the RESOLVER reads for the default
+// layer's two toggles: the stored default entry's own when there is one, the
+// legacy block's when the entry is synthesised from it.
+//
+// Not c.Legacy.Config directly. Once an entry is stored, the legacy block
+// stops reaching the run — SpecUnchecked builds its config from the entry and
+// the row — so a stored entry's toggle is the one in force and the legacy
+// one is a record of what used to be. Reading only the latter made the seed
+// offer to re-enable caching an operator had turned off on the entry.
+func (c ProjectConfig) defaultEntryToggleSource() map[string]string {
+	entry, ok := c.ProviderByID(DefaultProviderID)
+	if !ok {
+		return c.Legacy.Config
 	}
-	return !strings.EqualFold(strings.TrimSpace(c.Legacy.Config[gollm.PromptCacheKey]), "false")
+	return entry.Config
+}
+
+// resolvedPromptCache and resolvedReasoning answer for the default layer of a
+// project with no rows yet, which is the only shape SeedFromLegacy runs on.
+//
+// Each keeps its own precedence, because the two really do differ and the
+// difference is not cosmetic:
+//
+//	prompt_cache   the project field when set, else the config entry, else on
+//	               — what EffectivePromptCacheEnabled has always answered,
+//	               and what resolveBoolConfig answers for a project with no
+//	               rows to resolve through.
+//	reasoning      the project field OR the config entry, because that is
+//	               what the discovery orchestrator does today: a project with
+//	               the field off and the entry on is running with reasoning
+//	               ON, and the seed has to say so or confirming it turns
+//	               reasoning off.
+//
+// A toggle on the stored entry therefore FILLS A GAP rather than overriding
+// an effective project setting. An override that always won inverted the
+// first rule: a project with prompt_cache_enabled false and the entry's
+// prompt_cache true read back as true, and saving the untouched pre-fill
+// turned caching on.
+func (c ProjectConfig) resolvedPromptCache() bool {
+	// resolveBoolConfig itself, with configured=false: that IS this rule, and
+	// a second spelling of it did not recognise the whole vocabulary. Written
+	// out as "anything but false is on", it read `prompt_cache: "off"` and
+	// `"0"` as enabled where the resolver reads them as disabled — so the
+	// pre-fill offered to turn caching ON for a project that has it off, and
+	// confirming the untouched form would have done it.
+	return resolveBoolConfig(
+		c.defaultEntryToggleSource(), gollm.PromptCacheKey, c.Legacy.PromptCache, true, false)
 }
 
 func (c ProjectConfig) resolvedReasoning() bool {
 	if c.Legacy.Reasoning != nil && *c.Legacy.Reasoning {
 		return true
 	}
-	// The orchestrator ORs the project field with the config entry today.
-	return gollm.ReasoningEnabled(c.Legacy.Config)
+	// gollm.ReasoningEnabled, not parseBoolConfig: this is the OR the
+	// discovery orchestrator performs, and that is the function it performs
+	// it with. The seed has to match what is running, so it asks the same
+	// question of the same code.
+	return gollm.ReasoningEnabled(c.defaultEntryToggleSource())
 }
 
 // ValidateLayerKey accepts a layer key, or the reserved DefaultLayer row.

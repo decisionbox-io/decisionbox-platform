@@ -290,6 +290,17 @@ func (r *recordingProjectRepo) Update(_ context.Context, _ string, p *models.Pro
 	return nil
 }
 
+// UpdateProjectWrite is the path these routes take: a prompts write carries
+// the project as it was READ, so the write touches only the fields the
+// request changed rather than replaying the whole document. Recorded the same
+// way — what these tests ask is whether a write happened and what it carried.
+func (r *recordingProjectRepo) UpdateProjectWrite(
+	_ context.Context, _ string, p *models.Project, _ database.ProjectWriteOptions,
+) error {
+	r.updated = p
+	return nil
+}
+
 func putPrompts(t *testing.T, repo database.ProjectRepo, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/projects/p1/prompts", strings.NewReader(body))
