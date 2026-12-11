@@ -2,7 +2,9 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	goauth "github.com/decisionbox-io/decisionbox/libs/go-common/auth"
@@ -201,13 +203,42 @@ func clearedProjectFields(p *models.Project) bson.M {
 			unset[f.bsonName] = ""
 		}
 	}
-	if len(unset) == 0 {
-		return nil
-	}
 	return unset
 }
 
+// ErrLLMConfigRevisionConflict is returned when a conditional LLM
+// configuration write does not match the project's stored revision.
+var ErrLLMConfigRevisionConflict = errors.New("the LLM configuration changed since it was read")
+
 func (r *ProjectRepository) Update(ctx context.Context, id string, p *models.Project) error {
+	return r.update(ctx, id, p, nil, ProjectWriteOptions{})
+}
+
+// UpdateProjectWrite writes with the LLM-configuration options below.
+func (r *ProjectRepository) UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts ProjectWriteOptions) error {
+	if opts.ExpectLLMConfigRevision == nil {
+		return r.update(ctx, id, p, nil, opts)
+	}
+	return r.update(ctx, id, p, revisionFilter(*opts.ExpectLLMConfigRevision), opts)
+}
+
+// revisionFilter matches a stored revision, accepting both spellings of zero:
+// the field is omitempty in bson, and every project written before it existed
+// has none.
+func revisionFilter(expected int) bson.M {
+	if expected == 0 {
+		return bson.M{"$in": bson.A{0, nil}}
+	}
+	return bson.M{"$eq": expected}
+}
+
+func (r *ProjectRepository) update(
+	ctx context.Context,
+	id string,
+	p *models.Project,
+	revisionPin bson.M,
+	opts ProjectWriteOptions,
+) error {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
 		return fmt.Errorf("invalid project id %q: %w", id, err)
@@ -220,20 +251,194 @@ func (r *ProjectRepository) Update(ctx context.Context, id string, p *models.Pro
 	// → 405 (regression bite on 2026-04-28 in a wizard blurb step).
 	p.ID = ""
 	p.UpdatedAt = time.Now()
-	update := bson.M{"$set": p}
-	if unset := clearedProjectFields(p); len(unset) > 0 {
+
+	// The revision is never SET from a value this process computed.
+	//
+	// Two requests that read revision 1 and compute different configurations
+	// would both propose 2, and whichever landed second would publish its
+	// configuration under a revision an editor already holds — so a stale
+	// save would pass the precondition. $inc makes the advance part of the
+	// atomic write instead: two changing writes get 2 and 3, and the editor
+	// holding 2 is stale, which is the truth.
+	revision := p.LLMConfigRevision
+	p.LLMConfigRevision = 0 // omitempty keeps it out of $set
+
+	set, err := projectSetDocument(p)
+	if err != nil {
+		return err
+	}
+	unset := clearedProjectFields(p)
+
+	// Only the fields this request actually CHANGED.
+	//
+	// The update handler reads the project, merges a request onto it and
+	// writes the whole struct back, so by default every write carries a copy
+	// of every field — including the ones it never touched, as they were when
+	// it read them. A write that lands after someone else's therefore reverts
+	// them. That is a single hazard with as many entrances as there are
+	// fields and callers, and it was found over and over, one entrance at a
+	// time: an unpinned configuration write, a rename, a prompts write, the
+	// lazy prompt seeder.
+	//
+	// Diffing against what the caller read closes all of them together, and
+	// asks nothing of the caller but the truth about what it read. A field
+	// the request did not touch is byte-identical and simply is not written;
+	// one the handler derived — a mirror, a stamp, a normalisation — differs
+	// and is.
+	if opts.Baseline != nil {
+		base, berr := projectSetDocument(opts.Baseline)
+		if berr != nil {
+			return berr
+		}
+		for k, v := range set {
+			// updated_at always moves and is always this write's to set.
+			if k == "updated_at" {
+				continue
+			}
+			if before, had := base[k]; had && sameBSONValue(before, v) {
+				delete(set, k)
+			}
+		}
+		// The REMOVALS are scoped the same way, and for the same reason.
+		//
+		// clearedProjectFields asks "is this field empty in what I am about
+		// to write", which on a stale read is also true of a field that was
+		// empty when this request READ the project and has been filled since.
+		// Unsetting that deletes someone else's new value — and worse than
+		// the $set case, because a deletion leaves nothing behind: a rename
+		// made from a read of an unconfigured project would erase the
+		// configuration its first save had just stored. A removal is only
+		// this request's to make if it had something to remove.
+		for k := range unset {
+			if _, had := base[k]; !had {
+				delete(unset, k)
+			}
+		}
+	}
+
+	update := bson.M{"$set": set}
+	if opts.AdvanceLLMConfigRevision {
+		update["$inc"] = bson.M{"llm_config_revision": 1}
+	}
+	if len(unset) > 0 {
 		update["$unset"] = unset
 	}
 
-	result, err := r.col.UpdateOne(ctx, bson.M{"_id": oid}, update)
+	filter := bson.M{"_id": oid}
+	if revisionPin != nil {
+		filter["llm_config_revision"] = revisionPin
+	}
+
+	// FindOneAndUpdate, returning the document AFTER the write, whenever this
+	// write was scoped to what it changed or advances the revision.
+	//
+	// Both for the same reason: the caller's struct is the merge target AND
+	// its JSON response, so what it holds is what this request computed — not
+	// what is stored. For a scoped write those differ by exactly the fields
+	// it deliberately did not write, and the handler reads some of them back
+	// out (llm_config_required comes from the configuration), so a rename
+	// could answer that a project still needs setup moments after it was
+	// configured. For the revision they differ because the increment belongs
+	// to Mongo. Reading the post-image settles both without either layer
+	// guessing.
+	if opts.Baseline != nil || opts.AdvanceLLMConfigRevision {
+		var after models.Project
+		ferr := r.col.FindOneAndUpdate(ctx, filter, update,
+			options.FindOneAndUpdate().SetReturnDocument(options.After),
+		).Decode(&after)
+		if ferr != nil {
+			if errors.Is(ferr, mongo.ErrNoDocuments) {
+				p.ID = id
+				return r.revisionMissOrConflict(ctx, oid, revisionPin)
+			}
+			p.ID = id
+			return fmt.Errorf("update project: %w", ferr)
+		}
+		*p = after
+		p.ID = id
+		return nil
+	}
+
+	result, err := r.col.UpdateOne(ctx, filter, update)
 	p.ID = id
+	p.LLMConfigRevision = revision
 	if err != nil {
 		return fmt.Errorf("update project: %w", err)
 	}
 	if result.MatchedCount == 0 {
-		return fmt.Errorf("project not found")
+		return r.revisionMissOrConflict(ctx, oid, revisionPin)
 	}
 	return nil
+}
+
+// revisionMissOrConflict tells a project that is gone from one whose
+// revision moved under us, so a concurrent edit does not report as a missing
+// project — the same distinction the Playbook repository draws.
+func (r *ProjectRepository) revisionMissOrConflict(ctx context.Context, oid primitive.ObjectID, revisionPin bson.M) error {
+	if revisionPin != nil {
+		n, cerr := r.col.CountDocuments(ctx, bson.M{"_id": oid})
+		if cerr != nil {
+			// A timeout or a dropped connection is not a deleted project,
+			// and reporting one as the other sends the caller — and whoever
+			// reads the log — after the wrong thing.
+			return fmt.Errorf("update project: could not tell a revision conflict from a missing project: %w", cerr)
+		}
+		if n > 0 {
+			return ErrLLMConfigRevisionConflict
+		}
+	}
+	return fmt.Errorf("project not found")
+}
+
+// projectSetDocument renders the project as the document $set would receive,
+// so individual keys can be left out of a write.
+func projectSetDocument(p *models.Project) (bson.M, error) {
+	raw, err := bson.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("encode project: %w", err)
+	}
+	var out bson.M
+	if err := bson.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode project: %w", err)
+	}
+	return out, nil
+}
+
+// CaptureProjectBaseline deep-copies a project, for ProjectWriteOptions.Baseline.
+//
+// It has to be DEEP. The merge that follows mutates maps and slices in place
+// — normalizeLLMLayerConfig rewrites entry ids through the slice it was
+// handed, setDefaultRowToggle writes into the layer-models map — so a
+// shallow copy moves with them, the diff sees no change, and the field the
+// user actually edited is the one that does not get written. A plain `*p`
+// looks right and silently drops edits, which is worse than no baseline at
+// all; this exists so no caller has to get that right twice.
+//
+// Through the same encoder the diff uses, so a round-tripped copy compares
+// equal to its original field for field.
+func CaptureProjectBaseline(p *models.Project) (*models.Project, error) {
+	raw, err := bson.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("capture project baseline: %w", err)
+	}
+	var out models.Project
+	if err := bson.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("capture project baseline: %w", err)
+	}
+	out.ID = p.ID
+	return &out, nil
+}
+
+// sameBSONValue compares two decoded BSON values structurally, so a field
+// re-encoded from an unchanged struct compares equal to what is stored.
+//
+// reflect.DeepEqual is not enough on its own here only because the two sides
+// are both freshly decoded from bson.Marshal of the same Go types, which
+// makes their shapes directly comparable — so it is exactly enough, and
+// saying so is cheaper than a bespoke walk that could disagree with the
+// encoder.
+func sameBSONValue(a, b interface{}) bool {
+	return reflect.DeepEqual(a, b)
 }
 
 func (r *ProjectRepository) Delete(ctx context.Context, id string) error {

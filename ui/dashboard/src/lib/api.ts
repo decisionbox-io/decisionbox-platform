@@ -378,6 +378,18 @@ export interface Project {
   llm_providers?: LLMProviderEntry[];
   layer_models?: Record<string, LayerModel>;
   llm_config_version?: number;
+  /**
+   * The configuration revision. Server-owned: a body that carries it is
+   * ignored, so round-tripping a project through a PUT cannot assert a
+   * revision and defeat the guard.
+   */
+  llm_config_revision?: number;
+  /**
+   * Write-only precondition on `llm_providers` / `layer_models`: the write
+   * applies only while the project is still at this revision, and is
+   * refused with a 409 otherwise. Never returned.
+   */
+  if_llm_config_revision?: number;
   // Read-time flag: this project has not been configured for per-layer models
   // and must be sent to settings before it can run. Always false on a managed
   // deployment, which has no AI configuration surface.
@@ -1296,6 +1308,7 @@ export function llmProviderSecretKey(entryId: string): string {
 // it is a slot that gets rewritten rather than a pointer that gets re-aimed.
 export const DEFAULT_LLM_PROVIDER_ID = 'default';
 export const BLURB_LLM_PROVIDER_ID = 'blurb';
+
 // Azure Key Vault validates the COMPOSED secret name at 127 characters, and
 // the key hex-encodes the id at two characters each — so the id is capped.
 export const MAX_LLM_PROVIDER_ID_LEN = 32;
@@ -1385,9 +1398,24 @@ export interface ProjectLLMConfigResponse {
   configured: boolean;
   version: number;
   required_version: number;
+  /**
+   * The configuration revision, sent back as `if_llm_config_revision` so a
+   * save made against a configuration that has since moved is refused
+   * rather than applied over it.
+   */
+  revision?: number;
   providers: LLMProviderEntry[];
   layer_models: Record<string, LayerModel>;
+  /** True while EITHER half below is derived from the legacy fields. */
   seeded: boolean;
+  /**
+   * The halves separately. They are stored independently, so a project can
+   * have stored connections and a derived default model, or the reverse —
+   * and an override must only ever be written against a pair someone has
+   * actually saved.
+   */
+  seeded_providers?: boolean;
+  seeded_layer_models?: boolean;
 }
 
 export interface LiveModelsResponse {
@@ -1435,6 +1463,29 @@ export interface AuthorizationCode {
    * a display name, not a capability.
    */
   identity_scopes?: string[];
+}
+
+/**
+ * credentialFieldFor returns the ONE credential input an auth method asks
+ * for, or undefined where it asks for none (IAM role, workload identity,
+ * ambient cloud credentials).
+ *
+ * The same question decides three things that must not disagree: whether the
+ * form shows a credential input, whether a save has a credential to write,
+ * and whether an entry can be left waiting for one. Asking it in three
+ * places let a Bedrock entry whose failed access-key write was replaced by
+ * IAM Role stay pending for a credential the form no longer accepts — and a
+ * pending entry blocks the per-layer save, so there was no way out of it.
+ *
+ * Each auth method declares at most one credential field today: api_key for
+ * direct providers, credentials_json for cloud blobs.
+ */
+export function credentialFieldFor(
+  provider: ProviderMeta | undefined,
+  authMethod: string,
+): ConfigField | undefined {
+  const method = (provider?.auth_methods ?? []).find((m) => m.id === authMethod);
+  return (method?.fields ?? []).find((f) => f.type === 'credential');
 }
 
 export interface ConfigField {
