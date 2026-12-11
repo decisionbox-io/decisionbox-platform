@@ -210,3 +210,40 @@ func TestIntegration_TurnStore_EnsureTurnIdempotent(t *testing.T) {
 		t.Fatalf("EnsureTurn clobbered existing record: %+v", turn)
 	}
 }
+
+func TestIntegration_TurnStore_FinalizeKeepsWhoStartedTheTurn(t *testing.T) {
+	store, db, cleanup := setupStore(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.Collection("ask_sessions").InsertOne(ctx, commonmodels.AskSession{
+		ID: "s1", ProjectID: "p1", Messages: []commonmodels.AskSessionMessage{}, CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if err := store.CreateTurn(ctx, commonmodels.AskTurn{ID: "t1", SessionID: "s1", ProjectID: "p1", Question: "Revenue by region?"}); err != nil {
+		t.Fatalf("create turn: %v", err)
+	}
+	if err := store.Finalize(ctx, TurnFinal{
+		TurnID: "t1", SessionID: "s1", Question: "Revenue by region?",
+		Status: commonmodels.AskTurnStatusDone, Disposition: commonmodels.AskTurnDispositionAnswer,
+		Answer: "Up 4%.", Origin: commonmodels.AskOriginSchedule, ScheduleID: "sc1",
+		ReplyTo: &commonmodels.AskReplyRef{ID: "c1", Title: "Weekly revenue"},
+	}); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+
+	var sess commonmodels.AskSession
+	if err := db.Collection("ask_sessions").FindOne(ctx, bson.M{"_id": "s1"}).Decode(&sess); err != nil {
+		t.Fatalf("read session: %v", err)
+	}
+	if len(sess.Messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(sess.Messages))
+	}
+	if m := sess.Messages[0]; m.Origin != commonmodels.AskOriginSchedule || m.ScheduleID != "sc1" {
+		t.Errorf("persisted origin = %q / %q, want schedule / sc1", m.Origin, m.ScheduleID)
+	}
+	if m := sess.Messages[0]; m.ReplyTo == nil || m.ReplyTo.ID != "c1" || m.ReplyTo.Title != "Weekly revenue" {
+		t.Errorf("persisted reply_to = %+v, want c1 / Weekly revenue", m.ReplyTo)
+	}
+}

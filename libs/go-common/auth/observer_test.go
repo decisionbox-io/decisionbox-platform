@@ -66,3 +66,30 @@ func TestResolvePermissionsMiddlewareObservesPrincipal(t *testing.T) {
 		t.Errorf("observed %v, want [u1]", seen)
 	}
 }
+
+func TestAddedPrincipalObserversHearEveryRequestBesideTheRegisteredOne(t *testing.T) {
+	t.Cleanup(ResetPrincipalObserversForTest)
+	ResetPrincipalObserversForTest()
+
+	var registered, first, second []string
+	RegisterPrincipalObserver(observerFunc(func(_ context.Context, p *UserPrincipal) { registered = append(registered, p.Sub) }))
+	AddPrincipalObserver(observerFunc(func(_ context.Context, p *UserPrincipal) { first = append(first, p.Sub) }))
+	AddPrincipalObserver(observerFunc(func(_ context.Context, p *UserPrincipal) { second = append(second, p.Sub) }))
+	AddPrincipalObserver(nil) // ignored
+
+	ObservePrincipal(context.Background(), &UserPrincipal{Sub: "u1"})
+	ObservePrincipal(context.Background(), &UserPrincipal{}) // no subject: nobody hears it
+
+	for name, got := range map[string][]string{"registered": registered, "first added": first, "second added": second} {
+		if len(got) != 1 || got[0] != "u1" {
+			t.Errorf("%s observer heard %v, want [u1]", name, got)
+		}
+	}
+
+	// Re-registering replaces only the registered slot; added observers stay.
+	RegisterPrincipalObserver(nil)
+	ObservePrincipal(context.Background(), &UserPrincipal{Sub: "u2"})
+	if len(registered) != 1 || len(first) != 2 || len(second) != 2 {
+		t.Errorf("after clearing the registered slot: registered=%v first=%v second=%v", registered, first, second)
+	}
+}

@@ -72,6 +72,14 @@ const (
 	LayerExecSummary = "exec_summary"
 	// LayerReportStyle — interpreting a report's requested style.
 	LayerReportStyle = "report_style"
+	// LayerUserProfile — writing the short profile of a person from the
+	// answers they gave and the findings they said were relevant to them.
+	LayerUserProfile = "user_profile"
+	// LayerBots — a person's bots' own calls: the interview that shapes a
+	// new bot, deciding whether a finished run or an alert is worth writing
+	// to its person, and folding the older part of a bot conversation into
+	// its running summary. Small and frequent.
+	LayerBots = "bots"
 )
 
 // Layer groups. The dashboard renders main layers expanded and small
@@ -241,6 +249,18 @@ var layers = []Descriptor{
 		Key:         LayerReportStyle,
 		Label:       "Report style",
 		Description: "Interpreting the style a requested report should be written in.",
+		Group:       GroupSmall,
+	},
+	{
+		Key:         LayerUserProfile,
+		Label:       "User profile",
+		Description: "Writing a person's profile from what they told us about their work and which findings they said mattered to them.",
+		Group:       GroupSmall,
+	},
+	{
+		Key:         LayerBots,
+		Label:       "Bots",
+		Description: "People's bots: the interview that shapes a new bot, the note after a run, alert checks, and summarising long bot conversations.",
 		Group:       GroupSmall,
 	},
 }

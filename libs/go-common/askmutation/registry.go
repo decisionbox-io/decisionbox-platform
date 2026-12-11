@@ -135,6 +135,14 @@ type Tool struct {
 	Permission string
 	// Kind is a mutation (the default) or a read tool.
 	Kind Kind
+	// Personal marks a tool that reads or writes only the CALLER's own data
+	// (their bots' memory, their schedules), never the project's. It is
+	// offered to every caller, a viewer too, because what it touches is
+	// theirs; Permission still applies when set. Such a tool MUST resolve
+	// whose data it touches from the turn's stored owner, never from
+	// Request.CallerSub, which is attribution only. Pair it with Offered so
+	// it appears only where it belongs.
+	Personal bool
 	// Offered, when set, decides per turn whether the tool is offered at all
 	// (e.g. only in a conversation that has attached files). It is asked once
 	// at the start of a turn and must be cheap. Nil: always.
