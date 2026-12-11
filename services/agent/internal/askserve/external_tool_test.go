@@ -60,6 +60,9 @@ func TestLoopTools_ExternalToolAnswersAsOutsideSource(t *testing.T) {
 	if !strings.Contains(store.final.Answer, "0.4%") {
 		t.Fatalf("the model's answer must stand, got %q", store.final.Answer)
 	}
+	if !strings.HasPrefix(store.final.Answer, outsideOnlyNote) {
+		t.Fatalf("an answer resting only on outside sources must say so, got %q", store.final.Answer)
+	}
 	if len(store.final.Sources) != 1 {
 		t.Fatalf("sources = %+v", store.final.Sources)
 	}
@@ -138,7 +141,19 @@ func TestFinishTerminal_ExternalAndWriteKeepsAnswer(t *testing.T) {
 	r := &runner{cfg: readCfg(), store: store}
 	st := &turnState{req: TurnRequest{TurnID: "t1", ProjectID: "p1"}, mutationsDone: 1, writesSaved: 1, externalDone: 1}
 	r.finishTerminal(context.Background(), st, &turnAction{Kind: actAnswer, Text: "Rates rose; I saved a note."})
-	if store.final.Answer != "Rates rose; I saved a note." {
+	if store.final.Answer != outsideOnlyNote+"\n\nRates rose; I saved a note." {
+		t.Fatalf("answer = %q", store.final.Answer)
+	}
+}
+
+// An answer with the project's data behind it carries no outside-only note,
+// even when it also used an outside source.
+func TestFinishTerminal_DataAndOutsideHasNoNote(t *testing.T) {
+	store := &fakeStore{}
+	r := &runner{cfg: readCfg(), store: store}
+	st := &turnState{req: TurnRequest{TurnID: "t1", ProjectID: "p1"}, groundedEvents: 1, externalDone: 1}
+	r.finishTerminal(context.Background(), st, &turnAction{Kind: actAnswer, Text: "Sales fell 3% while the market fell 1%."})
+	if store.final.Answer != "Sales fell 3% while the market fell 1%." {
 		t.Fatalf("answer = %q", store.final.Answer)
 	}
 }

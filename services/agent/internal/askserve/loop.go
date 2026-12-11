@@ -1430,6 +1430,11 @@ func (r *runner) finishTerminal(ctx context.Context, st *turnState, act *turnAct
 		// deterministically — never the model's (potentially fabricated) free text.
 		if !st.evidenced() {
 			answer = mutationAck(st)
+		} else if st.groundedEvents == 0 && st.externalDone > 0 {
+			// Only outside sources stand behind this answer. Say so in the
+			// loop's own words, so a figure in it can never read as the
+			// project's data — whatever the model wrote.
+			answer = outsideOnlyNote + "\n\n" + answer
 		}
 	}
 	// A write the user asked for was deferred but never created — the model
@@ -1455,6 +1460,11 @@ func (r *runner) finishTerminal(ctx context.Context, st *turnState, act *turnAct
 		Answer:      answer,
 	})
 }
+
+// outsideOnlyNote heads an answer that rests on outside sources alone (an
+// external tool's results, no query or project search). Loop text, never
+// model text.
+const outsideOnlyNote = "This answer comes from outside sources on the web, not from your project's data."
 
 // writeAckText is the deterministic confirmation emitted when a turn finishes on
 // the strength of a write (a mutation tool) alone, with no query/search evidence
