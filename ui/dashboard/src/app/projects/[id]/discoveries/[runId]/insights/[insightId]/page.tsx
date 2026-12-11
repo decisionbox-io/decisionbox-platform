@@ -22,6 +22,7 @@ import { PriorityCell } from '@/components/scoring/PriorityCell';
 import { ScoringBreakdown } from '@/components/scoring/ScoringBreakdown';
 import { RiskFlagChips } from '@/components/scoring/RiskFlagChips';
 import { DatasourceBadge } from '@/components/common/UIComponents';
+import OutsideSources from '@/components/citations/OutsideSources';
 import { markRead } from '@/lib/readState';
 import QuestionsDrawer from '@/components/common/QuestionsDrawer';
 import { api, DiscoveryResult, DiscoveryQuestion, Insight, Project, SearchResultItem, ExplorationStep, AnalysisLogStep, ValidationLogEntry, TargetFeedback } from '@/lib/api';
@@ -337,6 +338,10 @@ export default function InsightDetailPage() {
           </Card>
         )}
 
+        {/* Outside sources: web pages the finding rests on. Shown as such,
+            never as the project's data. */}
+        <OutsideSources sources={insight.external_sources} />
+
         {/* Key Indicators — plain-language bullets supporting the claim. */}
         {insight.indicators && insight.indicators.length > 0 && (
           <Card withBorder p="lg">
@@ -454,25 +459,6 @@ export default function InsightDetailPage() {
           </Group>
         }
       >
-        {/* Outside sources: web pages the finding rests on. Shown as such,
-            never as the project's data. */}
-        {insight.external_sources && insight.external_sources.length > 0 && (
-          <Card withBorder p="sm" mb="sm" data-testid="external-sources">
-            <Text size="sm" fw={600} mb={4}>Outside sources</Text>
-            <Text size="xs" c="dimmed" mb={6}>
-              This finding also rests on pages from the public web. They are outside facts, not your data.
-            </Text>
-            <Stack gap={4}>
-              {insight.external_sources.map((src) => (
-                <Text key={src.url} size="xs">
-                  <a href={src.url} target="_blank" rel="noopener noreferrer">{src.title || src.url}</a>
-                  {src.fetched_at && <Text span size="xs" c="dimmed"> · read {new Date(src.fetched_at).toLocaleDateString()}</Text>}
-                </Text>
-              ))}
-            </Stack>
-          </Card>
-        )}
-
         <Accordion variant="separated" defaultValue="exploration">
           {/* Source exploration queries (cited by the LLM) */}
           {sourceSteps.length > 0 && (
