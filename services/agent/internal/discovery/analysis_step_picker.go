@@ -73,6 +73,10 @@ type PickSource string
 const (
 	PickSourceVector     PickSource = "vector"
 	PickSourceExactMatch PickSource = "exact_match"
+	// PickSourceOutside marks a web step carried into every area: what the
+	// run looked up outside (the weather on a date, a market figure) is
+	// context for any finding, and an area query rarely shares its words.
+	PickSourceOutside PickSource = "outside"
 )
 
 // DropReason describes why a step was excluded from the final pick.
@@ -268,6 +272,22 @@ func (p *AnalysisStepPicker) Pick(ctx context.Context, area AnalysisArea, allSte
 				Source: PickSourceExactMatch,
 			}
 		}
+	}
+
+	// 2b. Outside context. A run takes few web steps (its web lookup caps
+	// them), and what they found is context for every area — the weather
+	// on the days revenue dipped bears on a revenue area whose name shares
+	// no word with "rain". Each successful one is carried in at the
+	// exact-match floor, so the analysis can cite it and the finding then
+	// carries it as an outside source.
+	for _, step := range allSteps {
+		if !isOutsideStep(step) {
+			continue
+		}
+		if _, present := picked[step.Step]; present {
+			continue
+		}
+		picked[step.Step] = PickedStep{Step: step, Score: ExactMatchFloor, Source: PickSourceOutside}
 	}
 
 	// 3. Sort: score desc, step asc on ties (deterministic).
@@ -589,4 +609,9 @@ func formatAlsoExamined(purposes []string) string {
 	return "\n\nAlso examined during exploration but omitted here for length " +
 		"(the underlying data exists — cite it via source_steps if a finding needs it): " +
 		strings.Join(uniq, "; ") + "."
+}
+
+// isOutsideStep reports whether a step is a successful web lookup.
+func isOutsideStep(s models.ExplorationStep) bool {
+	return (s.Action == "web_search" || s.Action == "web_fetch") && s.Error == "" && s.WebResult != ""
 }

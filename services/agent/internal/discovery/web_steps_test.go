@@ -130,3 +130,35 @@ func TestOrchestratorWebAction(t *testing.T) {
 		t.Fatalf("request = %+v", r)
 	}
 }
+
+// A web step reaches every area's analysis even when its words share
+// nothing with the area's, so a finding can cite it; a failed one does not.
+func TestAnalysisStepPicker_CarriesOutsideSteps(t *testing.T) {
+	failed := *webStep(4, "https://c.example")
+	failed.Error = "refused"
+	steps := []models.ExplorationStep{
+		{Step: 1, Action: "query_data", Query: "SELECT 1"},
+		*webStep(2, "https://a.example"),
+		failed,
+	}
+	picker := NewAnalysisStepPicker(func(context.Context, string, RunStepIndexSearchOpts) ([]RunStepIndexHit, error) {
+		return []RunStepIndexHit{{Step: 1, Score: 0.9}}, nil
+	})
+	res, err := picker.Pick(context.Background(), AnalysisArea{ID: "revenue", Name: "Revenue"}, steps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[int]PickSource{}
+	for _, p := range res.Picked {
+		got[p.Step.Step] = p.Source
+	}
+	if got[2] != PickSourceOutside {
+		t.Fatalf("the web step must be carried in: %v", got)
+	}
+	if _, ok := got[4]; ok {
+		t.Fatal("a failed web step carries nothing to cite")
+	}
+	if got[1] != PickSourceVector {
+		t.Fatalf("data steps are picked as before: %v", got)
+	}
+}
