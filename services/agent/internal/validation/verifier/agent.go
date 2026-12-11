@@ -54,6 +54,13 @@ type ModeConfig struct {
 	// binding constraint is the difference between an actionable message and
 	// a misleading one.
 	OutputBound OutputConstraint
+	// Thinking records that this mode's model thinks before it answers (see
+	// Config.ApplyThinking). Its thinking is output, so the verdict floor and
+	// the envelope are sized for it.
+	Thinking bool
+	// tokenCapPinned records that TokenCap came from the deployment
+	// (VALIDATION_*_TOKEN_CAP), which ApplyThinking then leaves alone.
+	tokenCapPinned bool
 }
 
 // OutputConstraint names what set a mode's output ceiling.

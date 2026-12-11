@@ -74,6 +74,22 @@ func resolveModelBudget(ctx context.Context, provider gollm.Provider, providerNa
 		window, windowSource = live.MaxInputTokens, windowSource+"_capped_by_live"
 	}
 
+	// The model family's floor (a Qwen model is never budgeted below 128K).
+	// Never above the operator's own number, nor above a window this project
+	// learned from a real overflow: both describe the endpoint. The floor only
+	// replaces figures that describe something else — a gateway route
+	// annotated for an older, smaller deployment, or a catalog row.
+	floored := gollm.FloorInputWindow(providerName, model, window)
+	if o := gollm.MaxInputOverride(cfg); o > 0 && floored > o {
+		floored = o
+	}
+	if persistedWindow > 0 && floored > persistedWindow {
+		floored = persistedWindow
+	}
+	if floored > window {
+		window, windowSource = floored, windowSource+"_raised_to_family_floor"
+	}
+
 	base := gollm.GetMaxOutputTokens(providerName, model)
 	if live.MaxOutputTokens > 0 {
 		base = live.MaxOutputTokens

@@ -246,6 +246,9 @@ func runValidateDocInner(ctx context.Context, cfg *config.Config, db *database.D
 	if vCfg.RefuterEnabled {
 		refuterModelCap = layerOutputCap(refuterLayer)
 	}
+	// Sized for thinking first, as RunDiscovery does: a half whose model
+	// thinks spends its budget on thinking before it writes the verdict.
+	vCfg.ApplyThinking(verifierLayer.Thinks(), vCfg.RefuterEnabled && refuterLayer.Thinks())
 	vCfg.ApplyModelOutputCaps(layerOutputCap(verifierLayer), refuterModelCap)
 
 	stepByID := indexExplorationSteps(steps)

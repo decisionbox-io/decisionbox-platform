@@ -212,6 +212,14 @@ func run() error {
 	if cfg.RefuterEnabled {
 		refuterModelCap, refuterLiveReasoning = replayModelCaps(ctx, refuterProv, refuterSpec)
 	}
+	// Sized for thinking first, exactly as RunDiscovery sizes it.
+	replayThinks := func(spec llmlayer.LayerSpec, live bool) bool {
+		return spec.Reasoning || live || gollm.IsReasoningModel(spec.Provider, spec.Model) || gollm.ThinksByDefault(spec.Model)
+	}
+	cfg.ApplyThinking(
+		replayThinks(verifierSpec, verifierLiveReasoning),
+		cfg.RefuterEnabled && replayThinks(refuterSpec, refuterLiveReasoning),
+	)
 	cfg.ApplyModelOutputCaps(verifierModelCap, refuterModelCap)
 	// Live detection only ever widens, exactly as buildLayerSet applies it:
 	// an uncatalogued gateway alias that reports reasoning makes production

@@ -1079,6 +1079,13 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		if o.validationCfg.RefuterEnabled {
 			_, refuterModelCap = o.budgetFor(llmlayer.LayerValidationRefuter)
 		}
+		// A half whose model thinks spends its budget on thinking before it
+		// writes the verdict, so its envelope and verdict floor are sized for
+		// that first.
+		o.validationCfg.ApplyThinking(
+			o.effectiveReasoningFor(llmlayer.LayerValidationVerifier),
+			o.validationCfg.RefuterEnabled && o.effectiveReasoningFor(llmlayer.LayerValidationRefuter),
+		)
 		o.validationCfg.ApplyModelOutputCaps(verifierModelCap, refuterModelCap)
 
 		// The verifier and the refuter are separate layers, so a project can

@@ -51,6 +51,17 @@ type LayerLLM struct {
 	Images bool
 }
 
+// Thinks reports whether this layer's model thinks before it answers, for
+// sizing output budgets: the layer's reasoning setting (widened by what the
+// upstream reported), the catalog's flag, or a family that thinks by default
+// whatever route serves it. False for a nil layer.
+func (l *LayerLLM) Thinks() bool {
+	if l == nil {
+		return false
+	}
+	return l.Reasoning || gollm.IsReasoningModel(l.Provider, l.Model) || gollm.ThinksByDefault(l.Model)
+}
+
 // LayerSet resolves a layer key to its LLM. For must never return nil: an
 // unknown or unresolvable layer falls back to the default, because a run that
 // dies on a layer key typo is worse than one that runs on the default model.

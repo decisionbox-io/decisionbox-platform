@@ -156,11 +156,15 @@ func (o *Orchestrator) effectiveReasoning() bool {
 // opted into (Kimi via LiteLLM, say) still gets headroom, and a big
 // non-reasoning model (Opus, GPT, …) with the toggle off returns false, so its
 // exploration budget is unchanged.
+//
+// A model family that thinks by default (gollm.ThinksByDefault: Qwen 3) counts
+// too, whatever route serves it. This only sizes budgets; whether a request
+// carries a reasoning setting is decided on the client, from the catalog.
 func (o *Orchestrator) effectiveReasoningFor(layer string) bool {
 	if l := o.layer(layer); l != nil {
-		return l.Reasoning || gollm.IsReasoningModel(l.Provider, l.Model)
+		return l.Thinks()
 	}
-	return o.reasoningEnabled || gollm.ReasoningEnabled(o.llmConfig) || gollm.IsReasoningModel(o.llmProvider, o.llmModel)
+	return o.reasoningEnabled || gollm.ReasoningEnabled(o.llmConfig) || gollm.IsReasoningModel(o.llmProvider, o.llmModel) || gollm.ThinksByDefault(o.llmModel)
 }
 
 // installContextWindowObserver wires each client's context-window observer to

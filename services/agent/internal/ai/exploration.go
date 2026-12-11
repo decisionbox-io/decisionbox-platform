@@ -183,7 +183,12 @@ const explorationMaxOutputTokensEnv = "EXPLORATION_MAX_OUTPUT_TOKENS"
 // bounded by the model's output cap and budgeted against the context window, so
 // it can never overflow. A non-reasoning model (Opus, GPT, ...) never reaches
 // this path and keeps exactly defaultExplorationMaxOutputTokens.
-const reasoningExplorationOutputTokens = 16384
+//
+// It was 16384, sized while the only thinking model under test was served
+// with a 16K output cap. Current thinking models (Qwen 3.x) routinely spend
+// more than that thinking before a single action, and a step cut off mid-think
+// is a step lost, so the ceiling is the 32K a thinking step actually uses.
+const reasoningExplorationOutputTokens = 32768
 
 // explorationReservedSystemTokens is the flat headroom kept for chat-template
 // scaffolding on top of the measured conversation input when budgeting the
