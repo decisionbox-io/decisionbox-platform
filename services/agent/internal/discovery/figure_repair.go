@@ -147,7 +147,9 @@ func (w figureWriter) correctRefutedFigures(areaID string, insights []models.Ins
 		if len(corrections) == 0 {
 			continue
 		}
-		ins.FigureCorrections = corrections
+		// Appended: attachFigureVerdicts may already have recorded a fraction restated
+		// as a percentage on this insight, and that correction stays visible.
+		ins.FigureCorrections = append(ins.FigureCorrections, corrections...)
 		reconcileClaimCounts(ins, corrections)
 		// Re-settle against the same evidence, so the verdicts describe the values that
 		// will be rendered rather than the ones that were refuted.
