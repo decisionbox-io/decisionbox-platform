@@ -193,6 +193,9 @@ func (s *turnStore) Finalize(ctx context.Context, fin TurnFinal) error {
 		ToolEvents:   fin.ToolEvents,
 		Sources:      fin.Sources,
 		CreatedAt:    now,
+		Origin:       fin.Origin,
+		ScheduleID:   fin.ScheduleID,
+		ReplyTo:      fin.ReplyTo,
 	}
 	// Append via an aggregation pipeline with $ifNull so a legacy session whose
 	// `messages` / `message_count` are null (pre-dating those fields) is
@@ -313,9 +316,14 @@ func finalizeUpdate(fin TurnFinal, now time.Time) bson.M {
 // TurnFinal carries everything Finalize needs to close out a turn and write
 // its session message.
 type TurnFinal struct {
-	TurnID       string
-	SessionID    string
-	Question     string
+	TurnID    string
+	SessionID string
+	Question  string
+	// Origin / ScheduleID are copied from the request onto the persisted
+	// message (see TurnRequest.Origin).
+	Origin       string
+	ScheduleID   string
+	ReplyTo      *commonmodels.AskReplyRef
 	Status       string
 	Disposition  string
 	Answer       string

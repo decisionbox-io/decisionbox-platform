@@ -443,6 +443,7 @@ func buildMutationTools(db *mongo.Database) []askserve.MutationTool {
 			InputSchema: t.InputSchema,
 			Permission:  t.Permission,
 			Kind:        askserve.ToolKind(t.Kind),
+			Personal:    t.Personal,
 			Run: func(ctx context.Context, in askserve.MutationInput) (askserve.MutationOutput, error) {
 				res, err := t.Run(ctx, gomutation.Request{
 					ProjectID:       in.ProjectID,

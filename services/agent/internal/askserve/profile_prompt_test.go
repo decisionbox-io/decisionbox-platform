@@ -16,8 +16,8 @@ func TestProfileBlockReachesBothPromptBuilders(t *testing.T) {
 		name string
 		got  string
 	}{
-		{"json-text", buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, profileSection)},
-		{"tools", buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, profileSection, nil)},
+		{"json-text", buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, profileSection, "")},
+		{"tools", buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, profileSection, "", nil)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if !strings.Contains(c.got, "Leads retention.") {
@@ -37,13 +37,13 @@ func TestNoProfileLeavesThePromptExactlyAsItWas(t *testing.T) {
 		{"whitespace only", "   \n\t "},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			base := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, "")
-			got := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, c.profile)
+			base := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, "", "")
+			got := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, c.profile, "")
 			if got != base {
 				t.Errorf("prompt changed for %q", c.profile)
 			}
-			baseT := buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, "", nil)
-			gotT := buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, c.profile, nil)
+			baseT := buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, "", "", nil)
+			gotT := buildSystemPromptForTools(rt, turnRouting{}, Config{}, false, nil, nil, c.profile, "", nil)
 			if gotT != baseT {
 				t.Errorf("tools prompt changed for %q", c.profile)
 			}
@@ -56,7 +56,7 @@ func TestProfileIsWrittenAfterTheSeedSection(t *testing.T) {
 	// asking is context after that.
 	rt := &ProjectRuntime{}
 	seed := &SeedContext{Type: "insight", ID: "i1", Label: "Margin fell", Text: "In the north."}
-	got := buildSystemPrompt(rt, turnRouting{}, Config{}, false, seed, profileSection)
+	got := buildSystemPrompt(rt, turnRouting{}, Config{}, false, seed, profileSection, "")
 	si, pi := strings.Index(got, "Margin fell"), strings.Index(got, "Leads retention.")
 	if si < 0 || pi < 0 {
 		t.Fatalf("seed=%d profile=%d — both should be present:\n%s", si, pi, got)
@@ -71,9 +71,9 @@ func TestProfileBlockIsBoundedWhateverTheCallerSends(t *testing.T) {
 	// prompt is not a caller's to decide.
 	rt := &ProjectRuntime{}
 	huge := strings.Repeat("é", profileBlockCap*3)
-	got := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, huge)
+	got := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, huge, "")
 
-	base := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, "")
+	base := buildSystemPrompt(rt, turnRouting{}, Config{}, false, nil, "", "")
 	added := len([]rune(got)) - len([]rune(base))
 	if added > profileBlockCap+8 {
 		t.Errorf("profile section added %d runes, cap is %d", added, profileBlockCap)

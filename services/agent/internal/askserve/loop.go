@@ -229,7 +229,7 @@ func (st *turnState) mayUse(mt MutationTool) bool {
 		}
 		return false
 	}
-	if mt.isRead() {
+	if mt.isRead() || mt.Personal {
 		return true
 	}
 	return st.mayMutate()
@@ -579,7 +579,7 @@ func toolsSupported(rt *ProjectRuntime) bool {
 // decline rather than emit an ungrounded answer) is the safety net there.
 func (r *runner) runText(ctx context.Context, rt *ProjectRuntime, st *turnState) {
 	conv := ai.NewConversation(ai.ConversationOptions{
-		SystemPrompt: buildSystemPrompt(rt, st.routing, r.cfg, st.chartsEnabled, st.req.SeedContext, st.req.ProfileBlock),
+		SystemPrompt: buildSystemPrompt(rt, st.routing, r.cfg, st.chartsEnabled, st.req.SeedContext, st.req.ProfileBlock, st.req.MemoryBlock),
 		// Two messages per step (assistant action + observation) across the
 		// round budget, plus history headroom — generous so the engine's own
 		// caps, not this ceiling, bound the turn.
@@ -728,7 +728,7 @@ func (r *runner) runWithTools(ctx context.Context, rt *ProjectRuntime, st *turnS
 	// Offered hook says it does not apply (no attached files) is left out.
 	st.offerTools(ctx, rt)
 	mutations := mutationDefs(st.offered)
-	system := buildSystemPromptForTools(rt, st.routing, r.cfg, st.chartsEnabled, st.offered, st.req.SeedContext, st.req.ProfileBlock, st.pluginPrompts)
+	system := buildSystemPromptForTools(rt, st.routing, r.cfg, st.chartsEnabled, st.offered, st.req.SeedContext, st.req.ProfileBlock, st.req.MemoryBlock, st.pluginPrompts)
 
 	var messages []gollm.Message
 	for _, m := range trimHistory(st.req.History, r.cfg.HistoryCharBudget) {
@@ -1509,6 +1509,9 @@ func (r *runner) finalize(ctx context.Context, st *turnState, fin TurnFinal) {
 	fin.TurnID = st.req.TurnID
 	fin.SessionID = st.req.SessionID
 	fin.Question = st.req.Question
+	fin.Origin = st.req.Origin
+	fin.ScheduleID = st.req.ScheduleID
+	fin.ReplyTo = st.req.ReplyTo
 	fin.Model = st.model
 	fin.ToolEvents = st.events
 	fin.InputTokens = st.tokensIn

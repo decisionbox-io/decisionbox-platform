@@ -25,8 +25,8 @@ func TestPrompt_NeverAsksForThinkingKey(t *testing.T) {
 	multiRT := &ProjectRuntime{Datasources: []DatasourceInfo{{ID: "wh_a"}, {ID: "wh_b"}}, PrimaryID: "wh_a"}
 	multi, _ := multiRT.resolveTurnRouting("")
 	for name, p := range map[string]string{
-		"single": buildSystemPrompt(single, pinned, Config{}, true, nil, ""),
-		"multi":  buildSystemPrompt(multiRT, multi, Config{}, true, nil, ""),
+		"single": buildSystemPrompt(single, pinned, Config{}, true, nil, "", ""),
+		"multi":  buildSystemPrompt(multiRT, multi, Config{}, true, nil, "", ""),
 	} {
 		if strings.Contains(p, `"thinking"`) {
 			t.Errorf("%s text prompt asks for a \"thinking\" key", name)

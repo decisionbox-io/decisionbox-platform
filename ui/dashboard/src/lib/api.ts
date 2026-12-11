@@ -2134,6 +2134,9 @@ export interface AskRequest {
   surface?: string;
   // Which data source the turn is about. Omitted lets the server choose.
   datasource_id?: string;
+  // On a bot's conversation: the card this question replies to. The server
+  // checks it is the asker's own, from this bot, and gives the bot its text.
+  reply_to?: string;
 }
 
 export interface AskSuggestionsResponse {
@@ -2172,6 +2175,16 @@ export interface AskSessionMessage {
   input_tokens?: number;
   output_tokens?: number;
   created_at: string;
+  /** Who started the exchange: absent when the person asked; 'bot_note'
+   *  when a bot wrote first (the question is not shown); 'schedule' when it
+   *  answered one of the person's scheduled questions; 'alert' when one of
+   *  their alerts' conditions held. */
+  origin?: 'bot_note' | 'schedule' | 'alert';
+  /** The schedule that asked, when origin is 'schedule' or 'alert'. */
+  schedule_id?: string;
+  /** What the person was replying to with this question: one of a bot's
+   *  cards, by id and title. */
+  reply_to?: { id: string; title: string };
 }
 
 export interface AskSessionSource {

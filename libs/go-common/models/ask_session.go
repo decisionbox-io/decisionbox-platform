@@ -56,6 +56,11 @@ const (
 	// AskSurfacePlaybook is a conversation that maintains the project's
 	// Playbook rather than answering questions about its data.
 	AskSurfacePlaybook = "playbook"
+	// AskSurfaceBot is one page of a conversation with one of a person's bots
+	// (enterprise bots): an Ask conversation that remembers, can write first,
+	// and runs the person's schedules and alerts. Its own surface keeps it
+	// out of the Ask history list, which matches its surface exactly.
+	AskSurfaceBot = "bot"
 )
 
 // KnownAskSurface reports whether s names a surface this build understands.
@@ -63,7 +68,7 @@ const (
 // not care, both spell AskSurfaceAsk.
 func KnownAskSurface(s string) bool {
 	switch s {
-	case "", AskSurfaceAsk, AskSurfacePlaybook:
+	case "", AskSurfaceAsk, AskSurfacePlaybook, AskSurfaceBot:
 		return true
 	default:
 		return false
@@ -152,7 +157,33 @@ type AskSessionMessage struct {
 	InputTokens  int       `bson:"input_tokens,omitempty" json:"input_tokens,omitempty"`
 	OutputTokens int       `bson:"output_tokens,omitempty" json:"output_tokens,omitempty"`
 	CreatedAt    time.Time `bson:"created_at" json:"created_at"`
+	// Origin says who started this exchange. Empty: the person asked
+	// Question. Otherwise the system started it on the person's behalf —
+	// AskOriginBotNote (a bot wrote first; Question is not shown),
+	// AskOriginSchedule (Question is the person's scheduled question) or
+	// AskOriginAlert (an alert's condition held; Question names it).
+	Origin string `bson:"origin,omitempty" json:"origin,omitempty"`
+	// ScheduleID is the schedule that asked Question, when Origin is
+	// AskOriginSchedule or AskOriginAlert.
+	ScheduleID string `bson:"schedule_id,omitempty" json:"schedule_id,omitempty"`
+	// ReplyTo is what the person was replying to with Question — one of a
+	// bot's cards — when they were. Its title is kept with the message so
+	// the conversation still says what was answered.
+	ReplyTo *AskReplyRef `bson:"reply_to,omitempty" json:"reply_to,omitempty"`
 }
+
+// AskReplyRef names what a question replied to: its id and its title.
+type AskReplyRef struct {
+	ID    string `bson:"id" json:"id"`
+	Title string `bson:"title" json:"title"`
+}
+
+// Origins of an AskSessionMessage the person did not type (see Origin).
+const (
+	AskOriginBotNote  = "bot_note"
+	AskOriginSchedule = "schedule"
+	AskOriginAlert    = "alert"
+)
 
 // AskSessionSource is a reference to an insight or recommendation used as context.
 type AskSessionSource struct {

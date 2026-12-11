@@ -3,6 +3,7 @@ package askserve
 import (
 	"context"
 
+	commonmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/queryexec"
 )
@@ -55,6 +56,26 @@ type TurnRequest struct {
 	// user-profile plugin, and for anyone who has not confirmed a profile.
 	// Hand-synced by JSON tag with the enterprise startTurnRequest.ProfileBlock.
 	ProfileBlock string `json:"profile_block,omitempty"`
+	// MemoryBlock is the conversation's memory, already RENDERED as a prompt
+	// section by the caller: on a bot conversation, the running summary
+	// of its older part, the notes the person asked it to keep and their
+	// schedules. Empty on every other conversation. Appended after the
+	// profile and capped here (memoryBlockCap); this server has no notion of
+	// what it contains. Hand-synced by JSON tag with the enterprise
+	// startTurnRequest.MemoryBlock.
+	MemoryBlock string `json:"memory_block,omitempty"`
+	// Origin / ScheduleID say who started this turn when the person did not
+	// type it: an enterprise bot writing first, or a question the person
+	// scheduled (models.AskOrigin*). Recorded on the persisted message so the
+	// conversation shows it for what it is. Empty for a turn the person asked.
+	// Hand-synced by JSON tag with the enterprise startTurnRequest.
+	Origin     string `json:"origin,omitempty"`
+	ScheduleID string `json:"schedule_id,omitempty"`
+	// ReplyTo is what the person was replying to with this question (one of
+	// a bot's cards), recorded on the persisted message. What it said is in
+	// MemoryBlock; this is only its id and title. Hand-synced by JSON tag
+	// with the enterprise startTurnRequest.
+	ReplyTo *commonmodels.AskReplyRef `json:"reply_to,omitempty"`
 	// CallerSub is the auth subject of the user who started the turn, recorded on
 	// any proposal a mutation tool (e.g. save_note) creates so the resulting
 	// change is attributable. Audit metadata only — never an authorization input

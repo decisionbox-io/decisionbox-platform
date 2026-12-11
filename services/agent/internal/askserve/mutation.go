@@ -31,6 +31,9 @@ type MutationTool struct {
 	Permission string
 	// Kind is ToolMutation (the default) or ToolRead.
 	Kind ToolKind
+	// Personal: the tool touches only the caller's own data, so any caller
+	// may use it (see askmutation.Tool.Personal).
+	Personal bool
 	// Offered, when set, decides per turn whether the tool is offered at all.
 	// Nil: always.
 	Offered func(ctx context.Context, t TurnInfo) bool

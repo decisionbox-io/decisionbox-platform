@@ -13,7 +13,7 @@ import (
 // JSON action vocabulary the loop parses, the hard safety rules, and the
 // result-summarization behaviour so the model reaches for aggregate SQL instead
 // of expecting full result sets.
-func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, seed *SeedContext, profile string) string {
+func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, seed *SeedContext, profile, memory string) string {
 	var b strings.Builder
 
 	// Every "SQL" in this prompt is branched on what the turn can actually
@@ -29,6 +29,7 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 
 	writeSeedSection(&b, seed, shapes)
 	writeProfileSection(&b, profile)
+	writeMemorySection(&b, memory)
 	writeDataSection(&b, routing)
 	writeProjectContextSection(&b, rt)
 
@@ -118,9 +119,10 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 //
 // plugin is the set of plugin tools offered on this turn (nil when none):
 // writes and read tools. Only those are described, so a tool the caller may
-// not use is never named. profile is the asker's rendered profile block (empty
-// when none). pluginPrompts are their own prompt blocks, appended last.
-func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, plugin []MutationTool, seed *SeedContext, profile string, pluginPrompts []string) string {
+// not use is never named. profile is the asker's rendered profile block and
+// memory the conversation's rendered memory block (each empty when none).
+// pluginPrompts are their own prompt blocks, appended last.
+func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, plugin []MutationTool, seed *SeedContext, profile, memory string, pluginPrompts []string) string {
 	var b strings.Builder
 	var mutations, reads []MutationTool
 	for _, mt := range plugin {
@@ -148,6 +150,7 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 
 	writeSeedSection(&b, seed, shapes)
 	writeProfileSection(&b, profile)
+	writeMemorySection(&b, memory)
 	writeDataSection(&b, routing)
 	writeProjectContextSection(&b, rt)
 
@@ -821,6 +824,30 @@ func writeProfileSection(b *strings.Builder, profile string) {
 		p = string(r[:profileBlockCap]) + "…"
 	}
 	b.WriteString(p)
+	b.WriteString("\n\n")
+}
+
+// memoryBlockCap bounds the memory section inside the prompt, for the reason
+// profileBlockCap bounds the profile: the caller renders and bounds it, and the
+// size of this server's prompt is still not the caller's to decide. Larger
+// than the profile's because it carries a running summary of a long
+// conversation plus the notes the person asked to be remembered.
+const memoryBlockCap = 8000
+
+// writeMemorySection appends the conversation's memory, when the caller sent
+// one: a bot conversation's running summary of its older part, the notes
+// the person asked it to keep, and their schedules. Rendered upstream and
+// appended verbatim, after the profile — who the person is, then what this
+// conversation remembers.
+func writeMemorySection(b *strings.Builder, memory string) {
+	m := strings.TrimSpace(memory)
+	if m == "" {
+		return
+	}
+	if r := []rune(m); len(r) > memoryBlockCap {
+		m = string(r[:memoryBlockCap]) + "…"
+	}
+	b.WriteString(m)
 	b.WriteString("\n\n")
 }
 
