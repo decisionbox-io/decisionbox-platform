@@ -454,6 +454,25 @@ export default function InsightDetailPage() {
           </Group>
         }
       >
+        {/* Outside sources: web pages the finding rests on. Shown as such,
+            never as the project's data. */}
+        {insight.external_sources && insight.external_sources.length > 0 && (
+          <Card withBorder p="sm" mb="sm" data-testid="external-sources">
+            <Text size="sm" fw={600} mb={4}>Outside sources</Text>
+            <Text size="xs" c="dimmed" mb={6}>
+              This finding also rests on pages from the public web. They are outside facts, not your data.
+            </Text>
+            <Stack gap={4}>
+              {insight.external_sources.map((src) => (
+                <Text key={src.url} size="xs">
+                  <a href={src.url} target="_blank" rel="noopener noreferrer">{src.title || src.url}</a>
+                  {src.fetched_at && <Text span size="xs" c="dimmed"> · read {new Date(src.fetched_at).toLocaleDateString()}</Text>}
+                </Text>
+              ))}
+            </Stack>
+          </Card>
+        )}
+
         <Accordion variant="separated" defaultValue="exploration">
           {/* Source exploration queries (cited by the LLM) */}
           {sourceSteps.length > 0 && (
@@ -480,6 +499,11 @@ export default function InsightDetailPage() {
                         </Group>
                       </Group>
                       {step.thinking && <Text size="xs" c="dimmed" mb={4}>{step.thinking}</Text>}
+                      {step.web_input && (
+                        <Text size="xs" mb={4} data-testid="web-step">
+                          {step.action === 'web_fetch' ? 'Read a web page' : 'Searched the web'}: {step.web_input}
+                        </Text>
+                      )}
                       {step.query && (
                         <Code block style={{ fontSize: '10px', maxHeight: 120, overflow: 'auto' }}>
                           {step.query}

@@ -717,6 +717,8 @@ export interface Insight {
   indicators: string[];
   target_segment: string;
   source_steps?: number[];
+  /** Outside web pages among the cited steps, derived by the agent. */
+  external_sources?: WebSource[];
   validation?: InsightValidation;
   // The derived grade. Absent on a document written before the scorer
   // existed, which is what marks `confidence` above as legacy.
@@ -1014,6 +1016,17 @@ export interface ExplorationStep {
   // warehouse_id is the datasource this step's query ran against on a
   // multi-warehouse project (empty/absent on a single-warehouse project).
   warehouse_id?: string;
+  // Set on an outside-world step (action web_search / web_fetch): what was
+  // asked of the web and the pages that came back. Never the project's data.
+  web_input?: string;
+  web_sources?: WebSource[];
+}
+
+/** An outside web page a finding or answer rests on (enterprise web tools). */
+export interface WebSource {
+  url: string;
+  title?: string;
+  fetched_at: string;
 }
 
 export interface AnalysisLogStep {
@@ -2223,6 +2236,8 @@ export interface StandaloneInsight {
   indicators: string[];
   target_segment: string;
   source_steps?: number[];
+  /** Outside web pages among the cited steps, derived by the agent. */
+  external_sources?: WebSource[];
   validation?: InsightValidation;
   evidence_scoring?: Scoring;
   embedding_text?: string;

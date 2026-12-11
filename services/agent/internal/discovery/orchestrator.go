@@ -1445,6 +1445,11 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		SchemaProvider:    schemaProvider,
 		StepIndexer:       stepIndexer,
 		CorrelationLookup: o.correlationLookup(dc, guidance),
+		// The outside-world actions, when this build has a web lookup and
+		// the project may reach the web. Nil otherwise: the actions are then
+		// never offered.
+		WebSearch: o.webAction(ctx, false),
+		WebFetch:  o.webAction(ctx, true),
 
 		// R3: reasoning-aware, window-budgeted per-step output ceiling.
 		Window:             exploreWindow,
@@ -1970,6 +1975,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		// would produce a finding indistinguishable from a sound one. Deriving
 		// it means the label survives whatever the model wrote.
 		attachSourceQuality(insights, stepByID)
+		attachExternalSources(insights, stepByID)
 
 		// Derive every insight's grade from the evidence the run produced --
 		// the verdict its claims earned and the figures Go re-checked -- and
@@ -3062,6 +3068,9 @@ func (o *Orchestrator) decodeInsightItems(raws []json.RawMessage, areaID string,
 		// clearing it means an authored value cannot survive even if the
 		// output happened to use the field's own name.
 		insight.Quality = nil
+		// The same holds for outside sources: derived from the cited web
+		// steps (attachExternalSources), never authored.
+		insight.ExternalSources = nil
 
 		insight.AnalysisArea = areaID
 		if insight.DiscoveredAt.IsZero() {
@@ -3165,6 +3174,35 @@ func attachSourceQuality(insights []models.Insight, stepByID map[int]*models.Exp
 		}
 		if len(caveats) > 0 {
 			ins.Quality = caveats
+		}
+	}
+}
+
+// attachExternalSources sets an insight's ExternalSources to the outside web
+// pages among the steps it cites — a web_search or web_fetch step — deduped by
+// URL in citation order. Derived, like Quality, because a finding that rests
+// on the web must say so wherever it is shown, and the model cannot be relied
+// on to carry that itself.
+func attachExternalSources(insights []models.Insight, stepByID map[int]*models.ExplorationStep) {
+	for i := range insights {
+		ins := &insights[i]
+		var sources []gomodels.WebSource
+		seen := make(map[string]bool)
+		for _, id := range ins.SourceSteps {
+			step, ok := stepByID[id]
+			if !ok || step == nil {
+				continue
+			}
+			for _, src := range step.WebSources {
+				if src.URL == "" || seen[src.URL] {
+					continue
+				}
+				seen[src.URL] = true
+				sources = append(sources, src)
+			}
+		}
+		if len(sources) > 0 {
+			ins.ExternalSources = sources
 		}
 	}
 }
@@ -4943,6 +4981,31 @@ func (o *Orchestrator) correlationLookup(dc *datasourceContext, guidance correla
 			ProjectID:     projectID,
 			DatasourceIDs: []string{a, b},
 		})
+	}
+}
+
+// webAction binds the build's web lookup to this run, or returns nil when the
+// build has none or the project has not switched web tools on. Asked once,
+// when the run starts, like the correlation lookup.
+func (o *Orchestrator) webAction(ctx context.Context, fetch bool) ai.WebActionFunc {
+	lookup := agentplugin.GetWebLookup()
+	if lookup == nil || !lookup.Offered(ctx, o.projectID) {
+		return nil
+	}
+	projectID, runID := o.projectID, o.runID
+	return func(ctx context.Context, input string, observed []string) (string, []gomodels.WebSource, error) {
+		req := agentplugin.WebRequest{ProjectID: projectID, RunID: runID, Input: input, Observed: observed}
+		var resp agentplugin.WebResponse
+		var err error
+		if fetch {
+			resp, err = lookup.Fetch(ctx, req)
+		} else {
+			resp, err = lookup.Search(ctx, req)
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		return resp.Text, resp.Sources, nil
 	}
 }
 

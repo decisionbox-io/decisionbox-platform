@@ -291,3 +291,31 @@ func TestCallCorrelationProvider_PanicYieldsNoAnswer(t *testing.T) {
 		t.Fatalf("keys = %+v, want nil — nothing was computed", keys)
 	}
 }
+
+type stubWeb struct{}
+
+func (stubWeb) Offered(context.Context, string) bool { return true }
+func (stubWeb) Search(context.Context, WebRequest) (WebResponse, error) {
+	return WebResponse{Text: "s"}, nil
+}
+func (stubWeb) Fetch(context.Context, WebRequest) (WebResponse, error) {
+	return WebResponse{Text: "f"}, nil
+}
+
+func TestRegisterWebLookup(t *testing.T) {
+	ResetWebLookupForTest()
+	t.Cleanup(ResetWebLookupForTest)
+	if GetWebLookup() != nil {
+		t.Fatal("nothing registered: nil")
+	}
+	RegisterWebLookup(stubWeb{})
+	if GetWebLookup() == nil {
+		t.Fatal("registered lookup must be returned")
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("a second registration must panic")
+		}
+	}()
+	RegisterWebLookup(stubWeb{})
+}
