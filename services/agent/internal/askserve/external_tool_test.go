@@ -159,3 +159,17 @@ func TestBuildSystemPromptForTools_ExternalTools(t *testing.T) {
 		t.Fatal("an external tool is not a write")
 	}
 }
+
+// A turn keeps its citations on the turn itself, so the poll that delivers
+// the answer can deliver them with it.
+func TestFinalizeUpdate_KeepsSourcesOnTheTurn(t *testing.T) {
+	src := []commonmodels.AskSessionSource{{ID: "https://example.org/r", Type: commonmodels.AskSourceTypeWeb, URL: "https://example.org/r"}}
+	set := finalizeUpdate(TurnFinal{Status: commonmodels.AskTurnStatusDone, Sources: src}, time.Now())
+	got, ok := set["sources"].([]commonmodels.AskSessionSource)
+	if !ok || len(got) != 1 || got[0].URL != "https://example.org/r" {
+		t.Fatalf("sources = %#v", set["sources"])
+	}
+	if _, ok := finalizeUpdate(TurnFinal{Status: commonmodels.AskTurnStatusDone}, time.Now())["sources"]; ok {
+		t.Fatal("a turn with no citations writes no sources field")
+	}
+}
