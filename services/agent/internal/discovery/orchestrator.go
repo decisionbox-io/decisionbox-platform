@@ -4765,7 +4765,13 @@ func droppedToTelemetry(dropped []DroppedStep) []models.DroppedAnalysisStep {
 	return out
 }
 
+// cleanJSONResponse extracts the JSON a model response carries and makes its string
+// literals legal (escapeControlCharsInStrings).
 func cleanJSONResponse(response string) string {
+	return escapeControlCharsInStrings(extractJSONText(response))
+}
+
+func extractJSONText(response string) string {
 	response = strings.TrimSpace(response)
 
 	// A response that already opens with JSON is the answer, and a fence later in it is
