@@ -20,7 +20,10 @@ import (
 // grounds a data answer — but a successful one lets the model finish the turn
 // (e.g. to confirm "saved"). A read tool (Kind ToolRead) observes something the
 // caller may see — the files attached to the conversation — and a successful
-// one IS evidence.
+// one IS evidence. An external tool (Kind ToolExternal) reaches outside the
+// project: a successful one lets the model answer a question about the
+// outside world, but it is never evidence about the project's data, and what
+// it returns reaches the transcript as citations.
 type MutationTool struct {
 	Name        string
 	Description string
@@ -29,7 +32,7 @@ type MutationTool struct {
 	// when the turn carries resolved permissions (see turnState.mayUse).
 	// Empty: any caller who may write (a read tool: any caller).
 	Permission string
-	// Kind is ToolMutation (the default) or ToolRead.
+	// Kind is ToolMutation (the default), ToolRead or ToolExternal.
 	Kind ToolKind
 	// Personal: the tool touches only the caller's own data, so any caller
 	// may use it (see askmutation.Tool.Personal).
@@ -53,6 +56,8 @@ const (
 	ToolMutation ToolKind = ""
 	// ToolRead observes and changes nothing.
 	ToolRead ToolKind = "read"
+	// ToolExternal fetches facts from outside the project.
+	ToolExternal ToolKind = "external"
 )
 
 // TurnInfo identifies the turn a tool's Offered / Prompt hook is asked about.
@@ -74,8 +79,11 @@ type MutationInput struct {
 	// ImagesSupported says MutationOutput.Images will reach the model.
 	ImagesSupported bool
 	// QueryResults are this turn's successful query results so far, with
-	// their fetched rows. Read tools only.
+	// their fetched rows. Read and external tools only.
 	QueryResults []TurnQueryResult
+	// Observed is the other text the turn has seen (knowledge passages,
+	// insight descriptions). External tools only.
+	Observed []string
 }
 
 // TurnQueryResult is one successful query_data result of the turn.
@@ -96,10 +104,23 @@ type MutationOutput struct {
 	Output     any
 	Ack        string
 	Images     []gollm.Image
+	// Citations are the outside sources an external tool's result rests on.
+	Citations []Citation
+}
+
+// Citation is one outside source an external tool returned.
+type Citation struct {
+	URL       string
+	Title     string
+	FetchedAt time.Time
+	Excerpt   string
 }
 
 // isRead reports whether t is a read tool.
 func (t MutationTool) isRead() bool { return t.Kind == ToolRead }
+
+// isExternal reports whether t is an external tool.
+func (t MutationTool) isExternal() bool { return t.Kind == ToolExternal }
 
 // deferWrite records that a write TOOL was refused because it was batched with
 // other calls. Keyed by tool NAME (a set, not a counter, and not keyed on args):
@@ -300,4 +321,69 @@ func (r *runner) execRead(ctx context.Context, rt *ProjectRuntime, st *turnState
 		return obs, nil
 	}
 	return obs, out.Images
+}
+
+// execExternal runs one external tool call. Its event never grounds the turn:
+// what it returns is about the outside world, so it must not unlock an answer
+// stated as the project's data. A success still lets the turn answer
+// (externalDone, see canAnswer), and its citations are kept for the turn's
+// sources. The tool receives what the turn has observed so it can refuse
+// outbound text that repeats the project's data.
+func (r *runner) execExternal(ctx context.Context, st *turnState, mt MutationTool, tc gollm.ToolCall) string {
+	ev := commonmodels.ToolEvent{Round: st.round, Name: mt.Name, Args: tc.Input}
+	start := time.Now()
+	out, err := mt.Run(ctx, MutationInput{
+		ProjectID:    st.req.ProjectID,
+		SessionID:    st.req.SessionID,
+		TurnID:       st.req.TurnID,
+		CallerSub:    st.req.CallerSub,
+		Args:         cloneArgs(tc.Input),
+		QueryResults: st.queryRows,
+		Observed:     st.observedTexts(),
+	})
+	ev.LatencyMS = time.Since(start).Milliseconds()
+	if err != nil {
+		ev.Error = err.Error()
+		r.emitTool(ctx, st, ev, false)
+		return fmt.Sprintf("%s failed: %s", mt.Name, err.Error())
+	}
+	ev.Output = out.Output
+	r.emitTool(ctx, st, ev, false)
+	st.externalDone++
+	st.citations = append(st.citations, out.Citations...)
+
+	obs := ""
+	switch v := out.Output.(type) {
+	case nil:
+	case string:
+		obs = v
+	default:
+		if raw, err := json.Marshal(v); err == nil {
+			obs = string(raw)
+		}
+	}
+	if obs == "" {
+		obs = mt.Name + " completed with no output."
+	}
+	return obs
+}
+
+// observedTexts is the text the turn has seen outside its query results:
+// knowledge passages and insight descriptions. External tools check outbound
+// text against it.
+func (st *turnState) observedTexts() []string {
+	out := make([]string, 0, len(st.knowledgeHits)+len(st.insightHits))
+	for _, k := range st.knowledgeHits {
+		if k.Text != "" {
+			out = append(out, k.Text)
+		}
+	}
+	for _, h := range st.insightHits {
+		for _, s := range []string{h.Name, h.Description} {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }

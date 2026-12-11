@@ -185,16 +185,26 @@ const (
 	AskOriginAlert    = "alert"
 )
 
-// AskSessionSource is a reference to an insight or recommendation used as context.
+// AskSourceTypeWeb is the AskSessionSource type of an outside source: a web
+// page an external tool read or found. It is never the project's own data.
+const AskSourceTypeWeb = "web"
+
+// AskSessionSource is a reference to what an answer rests on: an insight or
+// recommendation, a knowledge-base passage ("source_chunk"), or an outside web
+// page ("web").
 type AskSessionSource struct {
 	ID           string  `bson:"id" json:"id"`
-	Type         string  `bson:"type" json:"type"` // "insight" or "recommendation"
+	Type         string  `bson:"type" json:"type"` // "insight", "recommendation", "source_chunk" or "web"
 	Name         string  `bson:"name" json:"name"`
 	Score        float64 `bson:"score" json:"score"`
 	Severity     string  `bson:"severity,omitempty" json:"severity,omitempty"`
 	AnalysisArea string  `bson:"analysis_area,omitempty" json:"analysis_area,omitempty"`
 	Description  string  `bson:"description,omitempty" json:"description,omitempty"`
 	DiscoveryID  string  `bson:"discovery_id" json:"discovery_id"`
+	// URL and FetchedAt are set on a "web" source: the page and when it was
+	// read, so the citation says where an outside fact came from and when.
+	URL       string     `bson:"url,omitempty" json:"url,omitempty"`
+	FetchedAt *time.Time `bson:"fetched_at,omitempty" json:"fetched_at,omitempty"`
 }
 
 // ToolEvent is one entry in the agentic-Ask transcript: a tool call the

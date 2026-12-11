@@ -7,6 +7,7 @@ import { MantineProvider } from '@mantine/core';
 import CitationsFooter, {
   numberSources,
   sourceHref,
+  webCitationMeta,
 } from '@/components/citations/CitationsFooter';
 import type { SearchResultItem } from '@/lib/api';
 
@@ -231,5 +232,35 @@ describe('CitationsFooter rendering', () => {
     const items = screen.getAllByTestId('citations-footer-item');
     expect(items[0]).toHaveTextContent('[1] Low score');
     expect(items[1]).toHaveTextContent('[2] High score');
+  });
+});
+
+describe('web citations', () => {
+  test('a web source links out in a new tab with its site and read date', () => {
+    mount({
+      projectId: 'p-1',
+      sources: [
+        makeSource({
+          id: 'https://www.example.org/retail',
+          type: 'web',
+          name: 'Retail trade',
+          url: 'https://www.example.org/retail',
+          fetched_at: '2026-12-11T09:00:00Z',
+          severity: undefined,
+        }),
+      ],
+    });
+    const link = screen.getByTestId('citations-footer-item');
+    expect(link).toHaveAttribute('href', 'https://www.example.org/retail');
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(link).toHaveTextContent('[1] Retail trade');
+    expect(link).toHaveTextContent('example.org');
+    expect(link).not.toHaveTextContent('%');
+  });
+
+  test('webCitationMeta tolerates a missing url or date', () => {
+    expect(webCitationMeta(makeSource({ type: 'web', url: undefined, fetched_at: undefined }))).toBe('');
+    expect(webCitationMeta(makeSource({ type: 'web', url: 'not a url', fetched_at: undefined }))).toBe('');
   });
 });

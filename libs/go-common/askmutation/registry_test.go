@@ -73,3 +73,13 @@ func TestRegisterTool_ReadKindAccepted(t *testing.T) {
 		t.Fatalf("Tools() = %+v", got)
 	}
 }
+
+func TestRegisterTool_ExternalKindAccepted(t *testing.T) {
+	ResetForTest()
+	t.Cleanup(ResetForTest)
+	RegisterTool(Tool{Name: "web_search", Run: okExec, Kind: KindExternal})
+	got := Tools()
+	if len(got) != 1 || got[0].Kind != KindExternal {
+		t.Fatalf("Tools() = %+v", got)
+	}
+}

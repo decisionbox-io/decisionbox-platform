@@ -134,7 +134,7 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 // pluginPrompts are their own prompt blocks, appended last.
 func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, plugin []MutationTool, seed *SeedContext, profile, memory string, pluginPrompts []string) string {
 	var b strings.Builder
-	var mutations, reads []MutationTool
+	var mutations, reads, externals []MutationTool
 	for _, mt := range plugin {
 		// mutationDefs drops reserved (built-in-shadowing) names from the
 		// offered tool set; skip them here too so the prompt only describes
@@ -142,9 +142,12 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 		if reservedToolName(mt.Name) {
 			continue
 		}
-		if mt.isRead() {
+		switch {
+		case mt.isRead():
 			reads = append(reads, mt)
-		} else {
+		case mt.isExternal():
+			externals = append(externals, mt)
+		default:
 			mutations = append(mutations, mt)
 		}
 	}
@@ -208,6 +211,9 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 	for _, mt := range reads {
 		fmt.Fprintf(&b, "- %s: %s\n", mt.Name, mt.Description)
 	}
+	for _, mt := range externals {
+		fmt.Fprintf(&b, "- %s: %s\n", mt.Name, mt.Description)
+	}
 	if mutationsAvailable {
 		for _, mt := range mutations {
 			fmt.Fprintf(&b, "- %s: %s\n", mt.Name, mt.Description)
@@ -259,6 +265,17 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 	}
 	if rt.KnowledgeProvider != nil {
 		b.WriteString("For questions answerable from the project's documents or notes (definitions, business rules, policies), a search_knowledge result is sufficient grounding on its own.\n")
+	}
+	if len(externals) > 0 {
+		names := make([]string, len(externals))
+		for i, mt := range externals {
+			names[i] = mt.Name
+		}
+		// An outside-world question (a market, a rate, the weather on a date)
+		// has no warehouse answer; an external result is enough to answer it.
+		// What it returns is never the project's data, and the answer must say
+		// where it came from.
+		fmt.Fprintf(&b, "OUTSIDE SOURCES: %s reach outside the project. For a question about the outside world, their result is enough to answer on its own. An outside fact is NEVER the project's data: say which source it came from, never present it as a figure from the warehouse, and never combine it with warehouse figures into one number that looks like the project's own.\n", orList(names))
 	}
 	if mutationsAvailable {
 		// The grounding requirement is about DATA claims. A write (e.g. save_note) is

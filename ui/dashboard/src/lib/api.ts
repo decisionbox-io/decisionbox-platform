@@ -2083,7 +2083,9 @@ export interface SearchResultItem {
   // discovery_id, and links to the project's knowledge sources instead
   // of an insight or recommendation — callers switching on this field
   // must handle it rather than defaulting it to a recommendation.
-  type: 'insight' | 'recommendation' | 'source_chunk';
+  // 'web' is an outside page an answer rests on (enterprise web tools): it
+  // carries url and fetched_at and links out, never into the project.
+  type: 'insight' | 'recommendation' | 'source_chunk' | 'web';
   score: number;
   name: string;
   title?: string;
@@ -2092,6 +2094,9 @@ export interface SearchResultItem {
   analysis_area?: string;
   discovery_id: string;
   discovered_at: string;
+  /** The page a 'web' citation rests on, and when it was read. */
+  url?: string;
+  fetched_at?: string;
   project_id?: string;
   project_name?: string;
   validation?: InsightValidation;
@@ -2196,6 +2201,9 @@ export interface AskSessionSource {
   analysis_area?: string;
   description?: string;
   discovery_id: string;
+  /** Set on a 'web' source: the page, and when it was read. */
+  url?: string;
+  fetched_at?: string;
 }
 
 export interface StandaloneInsight {

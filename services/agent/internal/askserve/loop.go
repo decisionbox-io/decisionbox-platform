@@ -152,6 +152,13 @@ type turnState struct {
 	// writeNudges bounds how many times the loop re-prompts a model that tries to
 	// answer with an outstanding requested-but-uncompleted write.
 	writeNudges int
+	// externalDone counts external-tool calls that succeeded (web search, page
+	// reads). They let the turn answer a question about the outside world but
+	// are never evidence about the project's data, so they are kept apart from
+	// groundedEvents. citations are the outside sources those calls returned.
+	externalDone int
+	citations    []Citation
+
 	// mutationAck is the acknowledgement supplied by the most recent write tool
 	// that offered one (askmutation.Result.Ack). It replaces the generic
 	// no-proposal wording on an ungrounded finish, because the loop cannot know
@@ -187,13 +194,21 @@ func (st *turnState) pendingWriteNudge() string {
 	return ""
 }
 
-// canAnswer reports whether the model may finish the turn with an answer: either
-// it gathered evidence (groundedEvents) or it performed a write the user asked
-// for (mutationsDone) and needs to confirm it. Keeping mutationsDone separate
-// from groundedEvents means a write can acknowledge itself without unlocking a
+// canAnswer reports whether the model may finish the turn with an answer: it
+// gathered evidence (groundedEvents), it looked something up outside the
+// project (externalDone), or it performed a write the user asked for
+// (mutationsDone) and needs to confirm it. Keeping mutationsDone separate from
+// groundedEvents means a write can acknowledge itself without unlocking a
 // fabricated DATA answer.
 func (st *turnState) canAnswer() bool {
-	return st.groundedEvents > 0 || st.mutationsDone > 0
+	return st.groundedEvents > 0 || st.externalDone > 0 || st.mutationsDone > 0
+}
+
+// evidenced reports whether the turn gathered anything an answer can stand on:
+// the project's data or an outside source. A turn without either that still
+// finishes did so on a write alone.
+func (st *turnState) evidenced() bool {
+	return st.groundedEvents > 0 || st.externalDone > 0
 }
 
 // Ask roles. Write (mutation) tools are gated to member/admin, mirroring the
@@ -229,7 +244,7 @@ func (st *turnState) mayUse(mt MutationTool) bool {
 		}
 		return false
 	}
-	if mt.isRead() || mt.Personal {
+	if mt.isRead() || mt.isExternal() || mt.Personal {
 		return true
 	}
 	return st.mayMutate()
@@ -272,7 +287,7 @@ func (st *turnState) offerTools(ctx context.Context, rt *ProjectRuntime) {
 			continue
 		}
 		st.offered = append(st.offered, mt)
-		if mt.isRead() {
+		if mt.isRead() || mt.isExternal() {
 			st.keepRows = true
 		}
 		if mt.Prompt != nil {
@@ -863,6 +878,17 @@ func (r *runner) runWithTools(ctx context.Context, rt *ProjectRuntime, st *turnS
 					results = append(results, gollm.ToolResult{CallID: tc.ID, Content: "This tool is not available in this conversation.", IsError: true})
 					continue
 				}
+				// An external tool is batched freely too, but it is never
+				// evidence about the project's data.
+				if mt.isExternal() {
+					obs := r.execExternal(ctx, st, mt, tc)
+					if ctx.Err() != nil {
+						r.finishTimeout(ctx, st)
+						return
+					}
+					results = append(results, gollm.ToolResult{CallID: tc.ID, Content: obs})
+					continue
+				}
 				// A read tool runs like a query: batched freely, and evidence.
 				if mt.isRead() {
 					obs, images := r.execRead(ctx, rt, st, mt, tc)
@@ -1376,8 +1402,10 @@ func (r *runner) finishTerminal(ctx context.Context, st *turnState, act *turnAct
 	// no-op / already-exists). This holds for EVERY terminal the model may pick
 	// after a write unlocks canAnswer — answer, decline, or clarify — so all three
 	// report it via the same deterministic ack rather than the model's free text
-	// (which, ungrounded, could fabricate a figure) or a misleading decline.
-	mutatedUngrounded := st.mutationsDone > 0 && st.groundedEvents == 0
+	// (which, ungrounded, could fabricate a figure) or a misleading decline. An
+	// outside source is something to stand on too, so a turn that looked one up
+	// keeps its own wording.
+	mutatedUngrounded := st.mutationsDone > 0 && !st.evidenced()
 	switch act.Kind {
 	case actClarify:
 		disposition = commonmodels.AskTurnDispositionClarify
@@ -1397,10 +1425,10 @@ func (r *runner) finishTerminal(ctx context.Context, st *turnState, act *turnAct
 			disposition = commonmodels.AskTurnDispositionDecline
 		}
 	case actAnswer:
-		// An ungrounded answer here always follows a completed write (canAnswer
-		// requires grounding OR a mutation), so report the write outcome
+		// An unevidenced answer here always follows a completed write (canAnswer
+		// requires evidence OR a mutation), so report the write outcome
 		// deterministically — never the model's (potentially fabricated) free text.
-		if st.groundedEvents == 0 {
+		if !st.evidenced() {
 			answer = mutationAck(st)
 		}
 	}
@@ -1603,6 +1631,26 @@ func (st *turnState) insightSources() []commonmodels.AskSessionSource {
 			Score:       c.Score,
 			Description: previewText(c.Text, knowledgeTextPreviewCap),
 		})
+	}
+	// Outside sources (web pages) cited by URL, with when they were read, so
+	// the reader can tell an outside fact from the project's own data.
+	for _, c := range st.citations {
+		if c.URL == "" || seen[c.URL] {
+			continue
+		}
+		seen[c.URL] = true
+		src := commonmodels.AskSessionSource{
+			ID:          c.URL,
+			Type:        commonmodels.AskSourceTypeWeb,
+			Name:        c.Title,
+			URL:         c.URL,
+			Description: previewText(c.Excerpt, knowledgeTextPreviewCap),
+		}
+		if !c.FetchedAt.IsZero() {
+			t := c.FetchedAt
+			src.FetchedAt = &t
+		}
+		out = append(out, src)
 	}
 	if len(out) == 0 {
 		return nil
