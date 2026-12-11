@@ -600,6 +600,7 @@ func (w figureWriter) attachRecommendationFigureVerdicts(recs []models.Recommend
 		if len(rec.Figures) == 0 {
 			continue
 		}
+		adoptReferencedUnits(rec, ix)
 		rec.FigureVerdicts = w.EvaluateRecommendationFigures(rec.Figures, ix)
 		settled += len(rec.FigureVerdicts)
 		adopted += w.adoptResolvedFigureValues(rec, ix)
@@ -691,4 +692,70 @@ func citeResolvedInsights(rec *models.Recommendation) {
 			rec.RelatedInsightIDs = append(rec.RelatedInsightIDs, r.Insight)
 		}
 	}
+}
+
+// adoptReferencedUnits gives a recommendation figure the notation of the insight figure it
+// restates, before anything evaluates or renders it.
+//
+// The unit comes across with the number for the reason the currency symbol does: the
+// insight is where the figure was declared and checked, and a `ref` restates that one
+// figure. The schema leaves the unit optional and calls it notation, and a constrained
+// grammar emits it anyway -- Qwen 3.8 wrote `plain` on every reference, over percentages,
+// counts, multiples and amounts alike. The evaluator then refused each one ("a
+// restatement cannot change the unit"), nothing resolved, the prose's references rendered
+// to nothing, and every recommendation of the run was dropped: zero recommendations from
+// six eligible insights.
+//
+// Adopting is not converting. The value is the source's printed value either way; only
+// the notation it renders in changes, and it changes to the one the number was checked
+// in -- which is exactly what the refusal was protecting. A `sum` takes its operands'
+// notation only when it declared none of its own (empty or plain) and the operands all
+// agree; a sum across notations stays refused.
+func adoptReferencedUnits(rec *models.Recommendation, ix figureRefIndex) {
+	for i := range rec.Figures {
+		f := &rec.Figures[i]
+		unit, ok := referencedUnit(f.Refs, ix)
+		if !ok || sameNotation(f.Unit, unit) {
+			continue
+		}
+		switch f.Kind {
+		case models.FigureRefKind:
+			if len(f.Refs) != 1 {
+				continue
+			}
+		case models.FigureSum:
+			if notationName(f.Unit) != models.UnitPlain {
+				continue
+			}
+		default:
+			continue
+		}
+		applog.WithFields(applog.Fields{
+			"recommendation": rec.Title,
+			"figure":         f.ID,
+			"declared_unit":  notationName(f.Unit),
+			"adopted_unit":   notationName(unit),
+		}).Info("Recommendation figure takes the unit of the insight figure it restates")
+		f.Unit = unit
+	}
+}
+
+// referencedUnit returns the one notation every resolvable reference shares, or false
+// when none resolves or they disagree.
+func referencedUnit(refs []models.FigureRef, ix figureRefIndex) (string, bool) {
+	unit, have := "", false
+	for _, r := range refs {
+		rv, found := ix[r.Insight][r.Figure]
+		if !found || !rv.found {
+			continue
+		}
+		if !have {
+			unit, have = rv.unit, true
+			continue
+		}
+		if !sameNotation(unit, rv.unit) {
+			return "", false
+		}
+	}
+	return unit, have
 }
