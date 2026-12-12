@@ -187,7 +187,7 @@ type Insight struct {
 	// three pages at the standalone endpoints, which would also have had to
 	// rebuild their per-run grouping and would not have covered the run detail
 	// page at all, since that page IS the record of one run's output.
-	DuplicateOf     string  `bson:"duplicate_of,omitempty" json:"duplicate_of,omitempty"`
+	DuplicateOf string `bson:"duplicate_of,omitempty" json:"duplicate_of,omitempty"`
 	// StandsOnAdjudication marks a finding the consolidation adjudicator
 	// decided must not be folded: it asked for the survivor's description to
 	// be rewritten to carry this finding's figure, segment or caveat, and
@@ -203,8 +203,8 @@ type Insight struct {
 	// gone because they only ever lived in memory. This travels with the
 	// insight, through the area draft and the checkpoint, so none of those
 	// reach it.
-	StandsOnAdjudication bool `bson:"stands_on_adjudication,omitempty" json:"stands_on_adjudication,omitempty"`
-	SimilarityScore float64 `bson:"similarity_score,omitempty" json:"similarity_score,omitempty"`
+	StandsOnAdjudication bool    `bson:"stands_on_adjudication,omitempty" json:"stands_on_adjudication,omitempty"`
+	SimilarityScore      float64 `bson:"similarity_score,omitempty" json:"similarity_score,omitempty"`
 
 	// Flexible domain-specific metrics
 	Metrics    map[string]interface{} `bson:"metrics,omitempty" json:"metrics,omitempty"`
@@ -215,6 +215,12 @@ type Insight struct {
 	// Source exploration steps that this insight is based on.
 	// Set by the LLM during analysis — cites which exploration queries it used.
 	SourceSteps []int `bson:"source_steps,omitempty" json:"source_steps,omitempty"`
+
+	// ExternalSources are the outside web pages among the cited steps (a
+	// web_search or web_fetch step). Derived from SourceSteps like Quality,
+	// never authored: a finding resting on the web says so wherever it is
+	// shown, and a web page is never counted as the project's data.
+	ExternalSources []gomodels.WebSource `bson:"external_sources,omitempty" json:"external_sources,omitempty"`
 
 	// Quality is the union of the caveats carried by the steps this insight
 	// was drawn from — what the sources said about how faithful that evidence
@@ -712,6 +718,14 @@ type ExplorationStep struct {
 	Action       string `bson:"action" json:"action"` // query_data, lookup_schema, search_tables, complete, complete_rejected
 	Thinking     string `bson:"thinking" json:"thinking"`
 	QueryPurpose string `bson:"query_purpose,omitempty" json:"query_purpose,omitempty"`
+
+	// Outside-world step (action = web_search or web_fetch): what the model
+	// asked the web, what it was shown, and the pages that came back. Never
+	// the project's data — kept apart from Query and QueryResult so nothing
+	// that checks a finding against the warehouse ever reads it as such.
+	WebInput   string               `bson:"web_input,omitempty" json:"web_input,omitempty"`
+	WebResult  string               `bson:"web_result,omitempty" json:"web_result,omitempty"`
+	WebSources []gomodels.WebSource `bson:"web_sources,omitempty" json:"web_sources,omitempty"`
 
 	// Query execution (if action = query_data)
 	//

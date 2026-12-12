@@ -10,7 +10,10 @@
 // to members and admins (or by its Permission), run alone, never evidence. A
 // read tool observes something the caller may see: offered to every caller (or
 // by its Permission), may be batched with other reads, and a successful call is
-// evidence an answer can stand on.
+// evidence an answer can stand on. An external tool reaches outside the
+// project (the public web): offered and batched like a read tool, and a
+// successful call lets the turn answer, but it is never evidence about the
+// project's own data — what it returns is cited as an outside source.
 //
 // The community build registers nothing, so the loop offers no mutation tools
 // and its behaviour is unchanged. The enterprise agent binary blank-imports a
@@ -24,6 +27,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"go.mongodb.org/mongo-driver/mongo"
 
@@ -39,6 +43,10 @@ const (
 	KindMutation Kind = ""
 	// KindRead observes and changes nothing.
 	KindRead Kind = "read"
+	// KindExternal fetches facts from outside the project. Its result can
+	// carry an answer about the outside world, never one about the project's
+	// data, and it reaches the transcript as Citations.
+	KindExternal Kind = "external"
 )
 
 // Turn identifies the turn a tool's Offered and Prompt hooks are asked about.
@@ -88,8 +96,23 @@ type Request struct {
 	// ImagesSupported says the turn's model can be shown Result.Images.
 	ImagesSupported bool
 	// QueryResults are the turn's successful query results so far, in order.
-	// Set for read tools only.
+	// Set for read and external tools only. An external tool uses them to
+	// refuse outbound text that repeats the project's data.
 	QueryResults []QueryResult
+	// Observed is the other text the turn has seen so far (knowledge
+	// passages, insight descriptions). Set for external tools only, for the
+	// same check.
+	Observed []string
+}
+
+// Citation is one outside source an external tool's result rests on. The loop
+// records it on the turn as a citation the reader can follow.
+type Citation struct {
+	URL       string
+	Title     string
+	FetchedAt time.Time
+	// Excerpt is a short passage shown with the citation. Optional.
+	Excerpt string
 }
 
 // Result is what a tool returns. A tool that produced an approvable
@@ -114,6 +137,9 @@ type Result struct {
 	// when Request.ImagesSupported). They are never persisted on the
 	// transcript, so Output should say what was shown.
 	Images []llm.Image
+	// Citations are the outside sources an external tool's result rests on.
+	// External tools only.
+	Citations []Citation
 }
 
 // Executor runs one tool invocation. It MUST honour ctx and return a
@@ -131,9 +157,10 @@ type Tool struct {
 	InputSchema map[string]any
 	// Permission is the permission a caller must hold for the loop to offer
 	// this tool, on a turn that carries the caller's resolved permissions.
-	// Empty: any caller allowed to write may use it (a read tool: any caller).
+	// Empty: any caller allowed to write may use it (a read or external tool:
+	// any caller).
 	Permission string
-	// Kind is a mutation (the default) or a read tool.
+	// Kind is a mutation (the default), a read tool or an external tool.
 	Kind Kind
 	// Personal marks a tool that reads or writes only the CALLER's own data
 	// (their bots' memory, their schedules), never the project's. It is
@@ -170,7 +197,7 @@ func RegisterTool(t Tool) {
 	if t.Run == nil {
 		panic(fmt.Sprintf("askmutation: RegisterTool %q called with nil Run", t.Name))
 	}
-	if t.Kind != KindMutation && t.Kind != KindRead {
+	if t.Kind != KindMutation && t.Kind != KindRead && t.Kind != KindExternal {
 		panic(fmt.Sprintf("askmutation: RegisterTool %q has unknown kind %q", t.Name, t.Kind))
 	}
 	mu.Lock()

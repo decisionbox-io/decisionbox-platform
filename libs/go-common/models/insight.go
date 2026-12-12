@@ -45,6 +45,10 @@ type StandaloneInsight struct {
 	Indicators    []string               `bson:"indicators,omitempty" json:"indicators,omitempty"`
 	TargetSegment string                 `bson:"target_segment,omitempty" json:"target_segment,omitempty"`
 	SourceSteps   []int                  `bson:"source_steps,omitempty" json:"source_steps,omitempty"`
+	// ExternalSources are the outside web pages among the steps the finding
+	// cites, derived from SourceSteps — never written by the model. A finding
+	// that rests on one says so wherever it is shown.
+	ExternalSources []WebSource `bson:"external_sources,omitempty" json:"external_sources,omitempty"`
 	SQLMetadata   *InsightSQLMetadata    `bson:"sql_metadata,omitempty" json:"sql_metadata,omitempty"`
 	Validation    *InsightValidation     `bson:"validation,omitempty" json:"validation,omitempty"`
 

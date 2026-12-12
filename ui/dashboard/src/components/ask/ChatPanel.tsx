@@ -403,6 +403,10 @@ function AnswerContent({ answer, sources, projectId }: { answer: string; sources
         components={{
           p: ({ children }) => <p style={{ margin: '0 0 12px', lineHeight: 1.7 }}>{processChildren(children, sources, projectId)}</p>,
           li: ({ children }) => <li style={{ marginBottom: 4, lineHeight: 1.6 }}>{processChildren(children, sources, projectId)}</li>,
+          // An answer's image is shown as its alt text, never loaded: loading it
+          // would send whatever its URL carries, unasked, to a site chosen by
+          // whatever text the agent read.
+          img: ({ alt }) => (alt ? <span>{alt}</span> : null),
           h1: ({ children }) => <h3 style={{ fontSize: 16, fontWeight: 600, margin: '16px 0 8px', color: 'var(--db-text-primary)' }}>{children}</h3>,
           h2: ({ children }) => <h3 style={{ fontSize: 15, fontWeight: 600, margin: '14px 0 6px', color: 'var(--db-text-primary)' }}>{children}</h3>,
           h3: ({ children }) => <h4 style={{ fontSize: 14, fontWeight: 600, margin: '12px 0 6px', color: 'var(--db-text-primary)' }}>{children}</h4>,
