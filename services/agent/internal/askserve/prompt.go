@@ -275,7 +275,7 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 		// has no warehouse answer; an external result is enough to answer it.
 		// What it returns is never the project's data, and the answer must say
 		// where it came from.
-		fmt.Fprintf(&b, "OUTSIDE SOURCES: %s reach outside the project. For a question about the outside world, their result is enough to answer on its own; a question about the project's own figures still needs the project's data, so query it — an outside result does not answer it. An outside fact is NEVER the project's data: say which source it came from, never present it as a figure from the warehouse, and never combine it with warehouse figures into one number that looks like the project's own.\n", orList(names))
+		fmt.Fprintf(&b, "OUTSIDE SOURCES: %s reach outside the project. Only a question purely about the outside world (a rate, a holiday, a news item) is answered from them alone. When the question involves the project's own business — its stores, sales, customers, a change in its figures — use the project's data as well, even if the question asks for an outside fact: check what the data shows, look up the outside fact, then say how the two relate. Never take the user's description of the project's figures as given when the data can confirm it. An outside fact is NEVER the project's data: say which source it came from, never present it as a figure from the warehouse, and never combine it with warehouse figures into one number that looks like the project's own.\n", orList(names))
 	}
 	if mutationsAvailable {
 		// The grounding requirement is about DATA claims. A write (e.g. save_note) is
