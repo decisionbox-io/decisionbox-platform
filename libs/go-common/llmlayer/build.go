@@ -135,6 +135,38 @@ func (s LayerSpec) ClampOutput(configured int) int {
 	return configured
 }
 
+// ThinkingHeadroom is the output a thinking model gets on top of what a
+// call's answer needs.
+//
+// A model that thinks before it answers bills that thinking inside the same
+// max_tokens as the answer. Budgets sized for a model that answers directly
+// (1,500 for a knowledge summary, 3,000 for a bot's next interview question)
+// are spent on thinking alone on Qwen 3.8 27B, and the call comes back empty
+// or cut off. 16,000 covers the thinking measured on those calls with room to
+// spare; a model that thinks less stops early and costs nothing extra.
+const ThinkingHeadroom = 16_000
+
+// Thinks reports whether this layer's model thinks before it answers: the
+// layer's reasoning setting, the catalog's flag, or a family that thinks by
+// default whichever route serves it (gollm.ThinksByDefault).
+//
+// It does not look at the "thinking off" setting. Off is a request a model
+// may not be able to honour (Opus 5.5 can only lower its effort), and a
+// budget with room to spare costs nothing when the model stops early.
+func (s LayerSpec) Thinks() bool {
+	return s.Reasoning || gollm.IsReasoningModel(s.Provider, s.Model) || gollm.ThinksByDefault(s.Model)
+}
+
+// AnswerBudget is the max_tokens for a call whose answer needs answer
+// tokens: the answer alone for a model that answers directly, plus
+// ThinkingHeadroom for one that thinks first, clamped to the layer's ceiling.
+func (s LayerSpec) AnswerBudget(answer int) int {
+	if s.Thinks() {
+		answer += ThinkingHeadroom
+	}
+	return s.ClampOutput(answer)
+}
+
 // ReasoningEffort is the per-request reasoning field for this layer.
 //
 // Reasoning is requested on the REQUEST, not configured on the connection:
@@ -142,7 +174,14 @@ func (s LayerSpec) ClampOutput(configured int) int {
 // the config map. Every place that builds a ChatRequest from a spec has to
 // ask for it, so it is one named call rather than a repeated conditional
 // that is easy to leave out — which it was, repeatedly.
+//
+// The layer's "thinking off" setting (gollm.ThinkingKey) comes first: it is
+// an explicit choice, while Reasoning can also come from a project-level
+// default the user never touched on this layer.
 func (s LayerSpec) ReasoningEffort() string {
+	if gollm.ThinkingSwitchedOff(s.Config) {
+		return gollm.ReasoningEffortOff
+	}
 	if s.Reasoning {
 		return gollm.ReasoningEffortOn
 	}
@@ -348,14 +387,15 @@ func BuildProviderWith(spec LayerSpec, cred Credential, opts BuildOptions) (goll
 func ConfigKey(cfg gollm.ProviderConfig) string {
 	keys := make([]string, 0, len(cfg))
 	for k := range cfg {
-		// `model` is set per call, and reasoning is requested per call
-		// (ai.Client.SetReasoning / ChatRequest.ReasoningEffort) — no
+		// `model` is set per call, and reasoning (on or off) is requested per
+		// call (ai.Client.SetReasoning / SetThinkingOff /
+		// ChatRequest.ReasoningEffort) — no
 		// provider reads either at construction. Including reasoning split
 		// two otherwise identical layers into two HTTP clients, two
 		// credential initialisations and two live model probes, each of
 		// which can take seconds, for a setting the connection does not
 		// carry.
-		if k == "model" || k == gollm.ReasoningEnabledKey || k == gollm.PromptCacheKey {
+		if k == "model" || k == gollm.ReasoningEnabledKey || k == gollm.ThinkingKey || k == gollm.PromptCacheKey {
 			continue
 		}
 		keys = append(keys, k)

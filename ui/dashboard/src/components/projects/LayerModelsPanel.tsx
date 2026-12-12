@@ -229,12 +229,15 @@ export function LayerModelsPanel({
     const entry = entries.find((e) => e.id === entryId);
     const meta = providers.find((p) => p.id === entry?.provider) || null;
 
-    const setConfig = (key: string, raw: string | null) => {
+    const setConfigPatch = (patch: Record<string, string | null>) => {
       const config = { ...(row?.config || {}) };
-      if (raw === null) delete config[key];
-      else config[key] = raw;
+      for (const [key, raw] of Object.entries(patch)) {
+        if (raw === null) delete config[key];
+        else config[key] = raw;
+      }
       setRow(layer.key, { ...effective, config });
     };
+    const setConfig = (key: string, raw: string | null) => setConfigPatch({ [key]: raw });
 
     // A ROW, not a card. Each layer used to be its own bordered box inside
     // the group's bordered box inside the panel — three levels of the same
@@ -332,6 +335,7 @@ export function LayerModelsPanel({
                 usingEndpoint={usingEndpoint(effective)}
                 defaultRowConfig={defaultRow.config}
                 onConfigChange={setConfig}
+                onConfigPatch={setConfigPatch}
               />
               {/*
                 * The entry the STORED row resolves to, not the one this

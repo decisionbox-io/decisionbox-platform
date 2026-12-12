@@ -1067,6 +1067,32 @@ func ReasoningEnabled(cfg ProviderConfig) bool {
 	return false
 }
 
+// ThinkingKey is the model-scoped config key that switches a model's
+// thinking OFF. The only value it takes is ThinkingOffValue; absent means the
+// model's own default, which is what every project ran before it existed.
+//
+// It is the counterpart "Enable reasoning" (ReasoningEnabledKey) never had.
+// That toggle can only ask for thinking: leaving it off sends nothing, and a
+// model that thinks by default (Qwen 3 on any route) thinks anyway, spending
+// its output budget and minutes per call on reasoning the job did not need.
+// Off is sent per request as ReasoningEffortOff, and each wire translates it
+// to the form the model documents (see openaicompat.ApplyThinkingOff and
+// anthropicwire.ThinkingOff); a model with no off switch gets the lowest
+// effort it takes, or nothing.
+const ThinkingKey = "thinking"
+
+// ThinkingOffValue is the ThinkingKey value that switches thinking off.
+const ThinkingOffValue = "off"
+
+// ThinkingSwitchedOff reports whether cfg switches the model's thinking off.
+// Case-insensitive; any other value, an absent key or a nil cfg is false.
+func ThinkingSwitchedOff(cfg ProviderConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(cfg[ThinkingKey]), ThinkingOffValue)
+}
+
 // GetEffectiveInputWindow returns the input-window size budgeting
 // call-sites should respect for a (provider, model, project-config)
 // triple. Resolution order:

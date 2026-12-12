@@ -12,7 +12,7 @@ Respond in {{LANGUAGE}}.
 
 ## Rules
 
-1. **Ground every question in a specific finding, table, column, or code.** Reference the actual thing (e.g. `HESAP_DURUMU_ID = 4`, the `KISITLAMA` column, insight <id>). No generic "tell us about your business" questions.
+1. **Ground every question in a specific finding, table, column, or code.** Reference the actual thing (e.g. `HESAP_DURUMU_ID = 4`, the `KISITLAMA` column, a finding by its title). No generic "tell us about your business" questions. The question is read by a person: never write an insight or recommendation id (a UUID) in its text; the id goes only in `linked_target`.
 2. **Every question needs a one-line rationale** — why we're asking, i.e. the uncertainty it resolves.
 3. **Link every question to its target** via `linked_target`: an `insight`/`recommendation` (copy the UUID verbatim from the digest), a `table` (fully-qualified `dataset.table`), or an `area`.
 4. **Ask only about real uncertainty.** If a finding is well-supported and unambiguous, do not invent a question about it. It is correct and expected to return an **empty** list when nothing is genuinely uncertain.

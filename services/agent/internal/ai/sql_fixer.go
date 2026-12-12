@@ -142,8 +142,14 @@ func (f *SQLFixer) FixSQL(ctx context.Context, query string, errorMsg string, at
 	// models with a known-wide window, so their behaviour is unchanged.
 	maxOutputTokens := f.budgetFixOutput(conversation)
 
+	// A fix is a small mechanical job — the error names what is wrong — so
+	// the model is asked not to think. On a model that thinks by default
+	// this is the difference between seconds and minutes per fix (Qwen 3.8
+	// 27B thought for up to 17 minutes on a wrong column name). The budget
+	// above is left as it was, so a route that ignores the request still has
+	// room for its thinking rather than a new truncation.
 	start := time.Now()
-	response, err := f.client.CreateMessage(ctx, conversation.GetMessages(), conversation.GetSystemPrompt(), maxOutputTokens)
+	response, err := f.client.CreateMessage(WithMinimalThinking(ctx), conversation.GetMessages(), conversation.GetSystemPrompt(), maxOutputTokens)
 	durationMs := time.Since(start).Milliseconds()
 	if err != nil {
 		return queryexec.FixResult{Prompt: renderedPrompt, DurationMs: durationMs}, fmt.Errorf("failed to get SQL fix: %w", err)

@@ -63,12 +63,15 @@ export function DefaultLayerModel({
   // entry is what the API requires on this row.
   const write = (next: LayerModel) => onChange({ ...next, provider_id: entryId });
 
-  const setConfig = (key: string, raw: string | null) => {
+  const setConfigPatch = (patch: Record<string, string | null>) => {
     const config = { ...(row.config || {}) };
-    if (raw === null) delete config[key];
-    else config[key] = raw;
+    for (const [key, raw] of Object.entries(patch)) {
+      if (raw === null) delete config[key];
+      else config[key] = raw;
+    }
     write({ ...row, config });
   };
+  const setConfig = (key: string, raw: string | null) => setConfigPatch({ [key]: raw });
 
   const usingEndpoint = Boolean(
     (row.config?.['endpoint_id'] || entry?.config?.['endpoint_id'] || '').trim(),
@@ -100,6 +103,7 @@ export function DefaultLayerModel({
         // resolves to" is what this row says, by definition.
         defaultRowConfig={row.config}
         onConfigChange={setConfig}
+        onConfigPatch={setConfigPatch}
       />
       {/*
         * The one connection test on this card. It exercises the project's

@@ -79,6 +79,14 @@ func sanitizeLanguage(raw string) (string, error) {
 // parse so providers that don't register options still get syntax
 // validation. Returns a user-facing message on failure, or "" on pass.
 func validateLLMConfig(provider string, cfg map[string]string) string {
+	// thinking takes one value. Anything else would be stored and then
+	// silently ignored by the agent, leaving the model thinking while the
+	// settings say it does not.
+	if t, set := cfg[gollm.ThinkingKey]; set && strings.TrimSpace(t) != "" && !gollm.ThinkingSwitchedOff(cfg) {
+		return fmt.Sprintf("llm.config.%s: %q is not supported; use %q, or leave it unset for the model's own default",
+			gollm.ThinkingKey, t, gollm.ThinkingOffValue)
+	}
+
 	raw, ok := cfg["wire_override"]
 	if !ok || raw == "" {
 		return ""
