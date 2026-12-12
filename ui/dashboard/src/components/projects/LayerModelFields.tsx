@@ -1,8 +1,8 @@
 'use client';
 
 /**
- * One layer's model-scoped settings: the token caps, the wire override and
- * the two toggles.
+ * One layer's model-scoped settings: the token caps, the wire override,
+ * thinking and prompt caching.
  *
  * One block, rendered identically for the DEFAULT pair on the Providers tab
  * and for a layer's own row on the per-layer tab. One block on purpose: a
@@ -11,10 +11,40 @@
  * the token caps and wire_override went missing from settings.
  */
 
-import { Group, Switch, TextInput } from '@mantine/core';
+import { Group, SegmentedControl, Stack, Switch, Text, TextInput } from '@mantine/core';
 import { LayerModel, ProviderMeta } from '@/lib/api';
 
 export const REASONING_KEY = 'reasoning_enabled';
+/** Model-scoped key that switches thinking off; its only value is 'off'. */
+export const THINKING_KEY = 'thinking';
+
+export type ThinkingMode = 'default' | 'on' | 'off';
+
+/**
+ * The three-way thinking setting a row resolves to. Off is the row's own
+ * `thinking` key: the backend reads it from the merged config, so a row that
+ * does not set it does not inherit another row's. On is the reasoning toggle,
+ * which does inherit (see inheritedToggle).
+ */
+export function thinkingModeFrom(
+  config: Record<string, string> | undefined,
+  reasoningOn: boolean,
+): ThinkingMode {
+  if ((config?.[THINKING_KEY] ?? '').trim().toLowerCase() === 'off') return 'off';
+  return reasoningOn ? 'on' : 'default';
+}
+
+/** The config writes that select a thinking mode, as one patch. */
+export function thinkingPatch(mode: ThinkingMode): Record<string, string | null> {
+  switch (mode) {
+    case 'on':
+      return { [REASONING_KEY]: 'true', [THINKING_KEY]: null };
+    case 'off':
+      return { [REASONING_KEY]: 'false', [THINKING_KEY]: 'off' };
+    default:
+      return { [REASONING_KEY]: 'false', [THINKING_KEY]: null };
+  }
+}
 export const PROMPT_CACHE_KEY = 'prompt_cache';
 
 export function boolFrom(
@@ -49,10 +79,17 @@ export interface LayerModelFieldsProps {
    */
   defaultRowConfig?: Record<string, string>;
   onConfigChange: (key: string, raw: string | null) => void;
+  /**
+   * Several keys in one write. The thinking control sets two keys at once,
+   * and two onConfigChange calls in a row would each start from the same
+   * stale row, so the second would undo the first. Falls back to one
+   * onConfigChange per key when absent.
+   */
+  onConfigPatch?: (patch: Record<string, string | null>) => void;
 }
 
 export function LayerModelFields({
-  row, meta, usingEndpoint, defaultRowConfig, onConfigChange,
+  row, meta, usingEndpoint, defaultRowConfig, onConfigChange, onConfigPatch,
 }: LayerModelFieldsProps) {
   // Needed for a customer-named Bedrock / Vertex / Azure deployment whose
   // wire cannot be inferred from the model id. Offered only where the
@@ -68,6 +105,15 @@ export function LayerModelFields({
     if (row.config?.[key] !== undefined) return boolFrom(row.config, key, fallback);
     return boolFrom(defaultRowConfig, key, fallback);
   };
+
+  const applyPatch = (patch: Record<string, string | null>) => {
+    if (onConfigPatch) {
+      onConfigPatch(patch);
+      return;
+    }
+    for (const [key, raw] of Object.entries(patch)) onConfigChange(key, raw);
+  };
+  const thinkingMode = thinkingModeFrom(row.config, inheritedToggle(REASONING_KEY, false));
 
   return (
     <>
@@ -101,13 +147,25 @@ export function LayerModelFields({
           onChange={(e) => onConfigChange('wire_override', e.currentTarget.value || null)}
         />
       )}
-      <Group gap="lg" wrap="wrap">
-        <Switch
+      <Stack gap={4}>
+        <Text size="sm" fw={500}>Thinking</Text>
+        <SegmentedControl
           size="xs"
-          label="Reasoning"
-          checked={inheritedToggle(REASONING_KEY, false)}
-          onChange={(e) => onConfigChange(REASONING_KEY, e.currentTarget.checked ? 'true' : 'false')}
+          maw={320}
+          aria-label="Thinking"
+          data={[
+            { value: 'default', label: 'Model default' },
+            { value: 'on', label: 'On' },
+            { value: 'off', label: 'Off' },
+          ]}
+          value={thinkingMode}
+          onChange={(v) => applyPatch(thinkingPatch(v as ThinkingMode))}
         />
+        <Text size="xs" c="dimmed">
+          Off asks the model to answer without thinking first. Much faster on models that think by default, such as Qwen 3; may lower quality on hard analysis.
+        </Text>
+      </Stack>
+      <Group gap="lg" wrap="wrap">
         <Switch
           size="xs"
           label="Prompt caching"

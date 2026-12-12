@@ -80,9 +80,11 @@ func LoadConfigFromEnv() (Config, RunCaps) {
 	cfg := DefaultConfig()
 	cfg.Verifier.MaxRounds = getEnvInt(EnvVerifierRounds, cfg.Verifier.MaxRounds)
 	cfg.Verifier.TokenCap = getEnvInt(EnvVerifierTokenCap, cfg.Verifier.TokenCap)
+	cfg.Verifier.tokenCapPinned = getEnvInt(EnvVerifierTokenCap, 0) > 0
 	cfg.Verifier.MaxOutputTokens = getEnvInt(EnvVerifierOutput, cfg.Verifier.MaxOutputTokens)
 	cfg.Refuter.MaxRounds = getEnvInt(EnvRefuterRounds, cfg.Refuter.MaxRounds)
 	cfg.Refuter.TokenCap = getEnvInt(EnvRefuterTokenCap, cfg.Refuter.TokenCap)
+	cfg.Refuter.tokenCapPinned = getEnvInt(EnvRefuterTokenCap, 0) > 0
 	cfg.Refuter.MaxOutputTokens = getEnvInt(EnvRefuterOutput, cfg.Refuter.MaxOutputTokens)
 	cfg.Bundle.SampleRows = getEnvInt(EnvBundleSample, cfg.Bundle.SampleRows)
 	cfg.Bundle.CellCharCap = getEnvInt(EnvBundleCellCap, cfg.Bundle.CellCharCap)
@@ -174,6 +176,48 @@ const validationOutputShare = 4
 // able to emit a complete verdict, and it is reserved for separately.
 const minRoundOutputTokens = 512
 
+// Budgets for a mode whose model thinks before it answers.
+//
+// A thinking model's reasoning is generated output: it is billed against the
+// round's max_tokens and against the mode's envelope exactly like the verdict
+// is. The defaults were sized for models that answer directly (and the floor
+// for a 16K-output model), so a thinking model spent them before it wrote the
+// verdict: the forced final was cut off, the check became `unverifiable`, and
+// the insight lost its recommendations. Measured on a Qwen 3.8 27B run: 36 of
+// 102 validation calls stopped at the limit.
+const (
+	// thinkingEnvelopeFactor multiplies a thinking mode's default TokenCap.
+	// The per-round ceiling is a quarter of the envelope (validationOutputShare),
+	// so this also lifts the ceiling to 30K for the verifier and 20K for the
+	// refuter.
+	thinkingEnvelopeFactor = 4
+	// thinkingVerdictFloor is what a thinking mode reserves for, and always
+	// grants, its forced-final verdict: room for the thinking and the JSON.
+	thinkingVerdictFloor = 16384
+)
+
+// ApplyThinking marks the modes whose model thinks before it answers and
+// enlarges their default envelope by thinkingEnvelopeFactor. An envelope the
+// deployment set (VALIDATION_*_TOKEN_CAP) is left exactly as set.
+//
+// Call it before ApplyModelOutputCaps, which derives the per-round ceiling and
+// the verdict floor from the envelope and from Thinking.
+func (c *Config) ApplyThinking(verifierThinks, refuterThinks bool) {
+	c.Verifier = withThinking(c.Verifier, verifierThinks)
+	c.Refuter = withThinking(c.Refuter, refuterThinks)
+}
+
+func withThinking(m ModeConfig, thinks bool) ModeConfig {
+	if !thinks {
+		return m
+	}
+	m.Thinking = true
+	if !m.tokenCapPinned && m.TokenCap > 0 {
+		m.TokenCap *= thinkingEnvelopeFactor
+	}
+	return m
+}
+
 // ApplyModelOutputCaps sizes each mode's per-round output ceiling from the
 // resolved output cap of the model that mode actually runs on (the verifier
 // and the refuter are separate layers and may differ).
@@ -198,8 +242,12 @@ func (c *Config) ApplyModelOutputCaps(verifierModelCap, refuterModelCap int) {
 	// budgeting exactly as it was while the ceiling above grows with the
 	// model. Never above the ceiling — a model that accepts less than the
 	// floor must not be asked for the floor.
-	c.Verifier.MinOutputTokens = minInt(fallbackVerifierOutputTokens, c.Verifier.MaxOutputTokens)
-	c.Refuter.MinOutputTokens = minInt(fallbackRefuterOutputTokens, c.Refuter.MaxOutputTokens)
+	//
+	// A thinking mode reserves more: its verdict comes after its thinking,
+	// and the floor that fitted a direct answer is spent before the verdict
+	// starts.
+	c.Verifier.MinOutputTokens = minInt(verdictFloor(c.Verifier, fallbackVerifierOutputTokens), c.Verifier.MaxOutputTokens)
+	c.Refuter.MinOutputTokens = minInt(verdictFloor(c.Refuter, fallbackRefuterOutputTokens), c.Refuter.MaxOutputTokens)
 	c.Verifier.OutputBound = outputConstraintFor(c.Verifier, verifierModelCap, operatorVerifier)
 	c.Refuter.OutputBound = outputConstraintFor(c.Refuter, refuterModelCap, operatorRefuter)
 	c.outputResolved = true
@@ -247,6 +295,15 @@ func resolveModeOutputTokens(m ModeConfig, modelCap, fallback int) int {
 		out = share
 	}
 	return out
+}
+
+// verdictFloor is the forced-final reservation for a mode: the shipped
+// per-mode budget, or thinkingVerdictFloor for a mode whose model thinks.
+func verdictFloor(m ModeConfig, fallback int) int {
+	if m.Thinking && thinkingVerdictFloor > fallback {
+		return thinkingVerdictFloor
+	}
+	return fallback
 }
 
 // minInt returns the smaller of two ints.

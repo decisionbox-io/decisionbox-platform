@@ -392,10 +392,11 @@ describe('LayerModelsPanel — inherited toggles show what will run', () => {
     // The override's own controls. The default row's live on the Providers
     // tab, so the one set here is the inheriting one — which is the subject.
     const caching = screen.getAllByRole('switch', { name: /Prompt caching/ });
-    const reasoning = screen.getAllByRole('switch', { name: /Reasoning/ });
+    // Reasoning is the "On" position of the three-way thinking control.
+    const thinkingOn = screen.getAllByRole('radio', { name: 'On' });
     expect(caching).toHaveLength(1);
     expect(caching[0]).not.toBeChecked();
-    expect(reasoning[0]).toBeChecked();
+    expect(thinkingOn[0]).toBeChecked();
   });
 
   it('still shows an override that sets its own', async () => {

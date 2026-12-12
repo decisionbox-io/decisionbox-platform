@@ -161,6 +161,14 @@ reasoning — those get the exploration headroom automatically. It exists
 so uncatalogued reasoning models can be opted in without a code
 release.
 
+#### Thinking: model default, on, off (per layer)
+
+Each layer's model settings have a three-way **Thinking** control. **Model default** sends nothing and lets the model decide; **On** is the reasoning opt-in above; **Off** asks the model to answer without thinking first, stored as `thinking: "off"` in the layer's config.
+
+Off matters for models that think on every request unless told not to, such as Qwen 3: without it they spend minutes and most of the output budget thinking on every call. DecisionBox sends each model's own off switch: `chat_template_kwargs.enable_thinking=false` for Qwen 3 through LiteLLM or an OpenAI-compatible endpoint (vLLM, SGLang), Ollama's `think=false`, Anthropic's disabled thinking where the model allows it, and the lowest effort where it does not (Claude Opus 5.5). A model that does not think is unaffected. Off can lower quality on hard analysis; on Qwen 3.8 27B exploration with thinking off often answered with something other than its next action, so try it per layer rather than everywhere.
+
+SQL repair calls (fixing a column name in a failed query) always ask for as little thinking as the model allows, whatever the layer's setting, because the error already says what is wrong.
+
 ### Quality Considerations
 
 Local models are significantly less capable than Claude or GPT-4o for complex data analysis. They work for:

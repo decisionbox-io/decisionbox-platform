@@ -13,6 +13,15 @@ import (
 // JSON action vocabulary the loop parses, the hard safety rules, and the
 // result-summarization behaviour so the model reaches for aggregate SQL instead
 // of expecting full result sets.
+// offTopicRule tells the model to decline a request that is not about the
+// project at all.
+//
+// The grounding gate cannot catch it: any successful evidence call unlocks an
+// answer, so a model that runs search_tables and then writes the poem it was
+// asked for passes. Claude models infer the scope; Qwen 3.8 27B wrote the
+// poem in 2 of 2 runs. Stated once here for both prompt shapes.
+const offTopicRule = "\nSCOPE: decline a request that is not about this project's data, documents or findings — creative writing, general knowledge, chit-chat — even if a tool call you made succeeded.\n"
+
 func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, chartsEnabled bool, seed *SeedContext, profile, memory string) string {
 	var b strings.Builder
 
@@ -105,6 +114,7 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 		b.WriteString("For questions answerable from the project's documents or notes (definitions, business rules, policies), a search_knowledge result is sufficient grounding on its own.\n")
 	}
 
+	b.WriteString(offTopicRule)
 	b.WriteString("\nFinish with an \"answer\", \"clarify\", or \"decline\" action. The answer should be concise, analyst-style prose that directly addresses the question and references the figures you found.")
 
 	return b.String()
@@ -264,6 +274,7 @@ func buildSystemPromptForTools(rt *ProjectRuntime, routing turnRouting, cfg Conf
 		b.WriteString("\n")
 	}
 
+	b.WriteString(offTopicRule)
 	b.WriteString("\nFinish by calling answer (concise, analyst-style prose referencing the figures you found), clarify, or decline.")
 
 	return b.String()

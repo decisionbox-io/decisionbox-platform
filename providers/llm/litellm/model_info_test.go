@@ -165,3 +165,32 @@ func TestListModels_ModelInfoFailureDoesNotBlock(t *testing.T) {
 		t.Fatalf("got %+v, want one row out=4096 in=0", models)
 	}
 }
+
+// LiteLLM's supports_reasoning flag is the only signal that a model behind a
+// proxy alias thinks before it answers; null and false both leave it off.
+func TestResolveModelInfo_SupportsReasoning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/model/info" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+		  {"model_name":"thinker","model_info":{"max_input_tokens":262144,"max_output_tokens":262144,"supports_reasoning":true}},
+		  {"model_name":"direct","model_info":{"max_input_tokens":128000,"max_output_tokens":16384,"supports_reasoning":false}},
+		  {"model_name":"unannotated","model_info":{"max_input_tokens":128000,"max_output_tokens":16384,"supports_reasoning":null}}
+		]}`))
+	}))
+	defer srv.Close()
+	p := NewLiteLLMProvider("k", "thinker", srv.URL+"/v1", nil)
+
+	for model, want := range map[string]bool{"thinker": true, "direct": false, "unannotated": false} {
+		caps, err := p.ResolveModelInfo(context.Background(), model)
+		if err != nil {
+			t.Fatalf("%s: ResolveModelInfo err: %v", model, err)
+		}
+		if caps.Reasoning != want {
+			t.Errorf("%s: Reasoning = %v, want %v", model, caps.Reasoning, want)
+		}
+	}
+}

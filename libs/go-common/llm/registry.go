@@ -768,14 +768,16 @@ func GetMaxOutputTokens(providerName, model string) int {
 //  1. ProviderMeta.MaxInputTokensFor — catalog (ID + aliases) →
 //     ProviderMeta DefaultMaxInputTokens → package DefaultMaxInputTokens.
 //  2. Package DefaultMaxInputTokens fallback (provider not registered).
+//
+// The result is raised to the model family's floor (FloorInputWindow).
 func GetMaxInputTokens(providerName, model string) int {
 	providersMu.RLock()
 	meta, ok := providerMeta[providerName]
 	providersMu.RUnlock()
 	if !ok {
-		return DefaultMaxInputTokens
+		return FloorInputWindow(providerName, model, DefaultMaxInputTokens)
 	}
-	return meta.MaxInputTokensFor(model)
+	return FloorInputWindow(providerName, model, meta.MaxInputTokensFor(model))
 }
 
 // GetEncoding returns the BPE encoding name declared for a
@@ -1065,6 +1067,32 @@ func ReasoningEnabled(cfg ProviderConfig) bool {
 	return false
 }
 
+// ThinkingKey is the model-scoped config key that switches a model's
+// thinking OFF. The only value it takes is ThinkingOffValue; absent means the
+// model's own default, which is what every project ran before it existed.
+//
+// It is the counterpart "Enable reasoning" (ReasoningEnabledKey) never had.
+// That toggle can only ask for thinking: leaving it off sends nothing, and a
+// model that thinks by default (Qwen 3 on any route) thinks anyway, spending
+// its output budget and minutes per call on reasoning the job did not need.
+// Off is sent per request as ReasoningEffortOff, and each wire translates it
+// to the form the model documents (see openaicompat.ApplyThinkingOff and
+// anthropicwire.ThinkingOff); a model with no off switch gets the lowest
+// effort it takes, or nothing.
+const ThinkingKey = "thinking"
+
+// ThinkingOffValue is the ThinkingKey value that switches thinking off.
+const ThinkingOffValue = "off"
+
+// ThinkingSwitchedOff reports whether cfg switches the model's thinking off.
+// Case-insensitive; any other value, an absent key or a nil cfg is false.
+func ThinkingSwitchedOff(cfg ProviderConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(cfg[ThinkingKey]), ThinkingOffValue)
+}
+
 // GetEffectiveInputWindow returns the input-window size budgeting
 // call-sites should respect for a (provider, model, project-config)
 // triple. Resolution order:
@@ -1079,6 +1107,10 @@ func ReasoningEnabled(cfg ProviderConfig) bool {
 // cfg may be nil; providers that don't read cfg ignore it. Callers
 // pass project.LLM.Config when they have one; tests pass nil when
 // they only care about the catalog-driven value.
+//
+// Everything but the operator's override is raised to the model family's
+// floor (FloorInputWindow): an operator who sets a window has said what the
+// endpoint serves, and that stands.
 func GetEffectiveInputWindow(providerName, model string, cfg ProviderConfig) int {
 	if v := parseMaxInputOverride(cfg); v > 0 {
 		return v
@@ -1087,12 +1119,12 @@ func GetEffectiveInputWindow(providerName, model string, cfg ProviderConfig) int
 	meta, ok := providerMeta[providerName]
 	providersMu.RUnlock()
 	if !ok {
-		return DefaultMaxInputTokens
+		return FloorInputWindow(providerName, model, DefaultMaxInputTokens)
 	}
 	if meta.EffectiveInputWindow != nil {
-		return meta.EffectiveInputWindow(model, cfg)
+		return FloorInputWindow(providerName, model, meta.EffectiveInputWindow(model, cfg))
 	}
-	return meta.MaxInputTokensFor(model)
+	return FloorInputWindow(providerName, model, meta.MaxInputTokensFor(model))
 }
 
 // parseMaxInputOverride returns the operator's manual context-window

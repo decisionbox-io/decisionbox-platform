@@ -26,3 +26,14 @@ func TestOrchestrator_EffectiveReasoning(t *testing.T) {
 		t.Errorf("legacy llm.config reasoning_enabled must still be honored")
 	}
 }
+
+// A Qwen 3 model thinks by default whatever route serves it, so a gateway
+// alias the catalog cannot see through still gets thinking-sized budgets.
+func TestOrchestrator_EffectiveReasoning_QwenThinksByDefault(t *testing.T) {
+	if !(&Orchestrator{llmProvider: "litellm", llmModel: "deepinfra/Qwen/Qwen3.8-27B"}).effectiveReasoning() {
+		t.Errorf("a Qwen 3 model behind the gateway must be reasoning-effective")
+	}
+	if (&Orchestrator{llmProvider: "litellm", llmModel: "Qwen/Qwen3-235B-A22B-Instruct-2507"}).effectiveReasoning() {
+		t.Errorf("a non-thinking Qwen 3 Instruct model must not be reasoning-effective")
+	}
+}

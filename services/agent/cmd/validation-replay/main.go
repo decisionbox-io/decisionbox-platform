@@ -106,6 +106,14 @@ func main() {
 	}
 }
 
+// replayThinks reports whether a half's model thinks before it answers, by the
+// same rule as ai.LayerLLM.Thinks: the layer's reasoning setting, widened by
+// what the upstream reported live, the catalog's flag, or a family that thinks
+// by default on every route.
+func replayThinks(spec llmlayer.LayerSpec, live bool) bool {
+	return spec.Reasoning || live || gollm.IsReasoningModel(spec.Provider, spec.Model) || gollm.ThinksByDefault(spec.Model)
+}
+
 func run() error {
 	fl := parseFlags()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
@@ -212,6 +220,11 @@ func run() error {
 	if cfg.RefuterEnabled {
 		refuterModelCap, refuterLiveReasoning = replayModelCaps(ctx, refuterProv, refuterSpec)
 	}
+	// Sized for thinking first, exactly as RunDiscovery sizes it.
+	cfg.ApplyThinking(
+		replayThinks(verifierSpec, verifierLiveReasoning),
+		cfg.RefuterEnabled && replayThinks(refuterSpec, refuterLiveReasoning),
+	)
 	cfg.ApplyModelOutputCaps(verifierModelCap, refuterModelCap)
 	// Live detection only ever widens, exactly as buildLayerSet applies it:
 	// an uncatalogued gateway alias that reports reasoning makes production

@@ -533,6 +533,7 @@ var ModelScopedKeys = []string{
 	"wire_override",
 	gollm.PromptCacheKey,
 	gollm.ReasoningEnabledKey,
+	gollm.ThinkingKey,
 }
 
 // ModelConfig returns the model-scoped half of a config map, or nil when

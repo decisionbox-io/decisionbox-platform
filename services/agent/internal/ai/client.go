@@ -55,6 +55,12 @@ type Client struct {
 	// carries ReasoningEffortDefault, which every provider ignores, so big
 	// models are byte-identical.
 	reasoning bool
+
+	// thinkingOff, when true, sends ReasoningEffortOff on every request: the
+	// layer's "thinking off" setting (gollm.ThinkingKey). It wins over
+	// reasoning, which may have been widened by live detection rather than
+	// chosen. Set by SetThinkingOff.
+	thinkingOff bool
 }
 
 // New creates a new AI client backed by an llm.Provider.
@@ -205,7 +211,14 @@ func (c *Client) createMessage(ctx context.Context, messages []gollm.Message, sy
 	// process and the gateway applied its own default instead. A named level
 	// travels.
 	reasoningEffort := gollm.ReasoningEffortDefault
-	if c.reasoning {
+	switch {
+	case c.thinkingOff || minimalThinking(ctx):
+		// The layer switched thinking off, or the caller marked this call as
+		// a small mechanical job (WithMinimalThinking). Each wire turns the
+		// sentinel into the model's own off switch or its lowest effort, and
+		// drops it for a model that has neither.
+		reasoningEffort = gollm.ReasoningEffortOff
+	case c.reasoning:
 		reasoningEffort = gollm.ResolveReasoningEffort(gollm.ReasoningEffortOn)
 	}
 
@@ -446,6 +459,33 @@ func (c *Client) SetDebugLogger(dl *debug.Logger) { c.debugLogger = dl }
 // enables native thinking only after confirming the model supports it. Default
 // false = today. Set from the operator's "Enable reasoning" opt-in.
 func (c *Client) SetReasoning(enabled bool) { c.reasoning = enabled }
+
+// SetThinkingOff applies the layer's "thinking off" setting
+// (gollm.ThinkingSwitchedOff on the layer's merged config): every request
+// asks the model not to think. It takes precedence over SetReasoning.
+func (c *Client) SetThinkingOff(off bool) { c.thinkingOff = off }
+
+// ThinkingOff reports whether the layer switched thinking off.
+func (c *Client) ThinkingOff() bool { return c.thinkingOff }
+
+type minimalThinkingKey struct{}
+
+// WithMinimalThinking marks ctx so every LLM call made under it asks the
+// model for as little thinking as it allows (ReasoningEffortOff).
+//
+// For small mechanical calls — fixing a column name in a failed query,
+// re-emitting an answer as valid JSON — where a model that thinks by default
+// otherwise reasons for minutes: on Qwen 3.8 27B, 48 SQL fixes took 2 h 43 m
+// of an 8 h 52 m discovery run. A model with no way to stop thinking gets its
+// lowest effort; a model that does not think is unaffected.
+func WithMinimalThinking(ctx context.Context) context.Context {
+	return context.WithValue(ctx, minimalThinkingKey{}, true)
+}
+
+func minimalThinking(ctx context.Context) bool {
+	v, _ := ctx.Value(minimalThinkingKey{}).(bool)
+	return v
+}
 
 // SetContextWindowObserver registers a callback invoked with (model, window)
 // whenever a context-overflow 400 reveals the model's true context window.

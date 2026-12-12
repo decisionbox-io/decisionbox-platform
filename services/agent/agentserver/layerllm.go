@@ -268,6 +268,12 @@ func buildLayerSet(ctx context.Context, in layerSetInput) (*layerSet, error) {
 		// so this is the only signal that the model thinks.
 		layerReasoning := spec.Reasoning || b.reasoning
 		client.SetReasoning(layerReasoning)
+		// The layer's "thinking off" setting, from the layer's own resolved
+		// config (a layer without a row resolves to the default row's). Not
+		// from mergedCfg: that is cached per connection, and thinking is not
+		// part of a connection's identity, so another layer's value would leak
+		// in.
+		client.SetThinkingOff(gollm.ThinkingSwitchedOff(spec.Config))
 		// Both of these reached only the single client before per-layer
 		// models. Applying them to one client now would switch the feature
 		// off for every other layer.

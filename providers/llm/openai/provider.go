@@ -181,8 +181,14 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req gollm.ChatRequest) (*goll
 	// effort set by a caller does NOT cross an opaque hop. See
 	// NormalizeReasoningEffort, whose doc explains why, including the two
 	// rounds of trying it the other way.
+	//
+	// "Thinking off" is the exception that has to be read first: it is not a
+	// reasoning_effort value, so normalising would clear it, and a Qwen 3
+	// route is exactly the uncatalogued target it exists for.
+	effort := req.ReasoningEffort
 	req = gollm.NormalizeReasoningEffort(providerName, p.model, req)
 	body := openaicompat.BuildRequestBody(p.model, req)
+	openaicompat.ApplyThinkingOff(&body, p.model, effort)
 
 	jsonBody, err := json.Marshal(body)
 	if err != nil {

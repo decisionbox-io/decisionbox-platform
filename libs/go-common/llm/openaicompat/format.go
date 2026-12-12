@@ -53,6 +53,38 @@ type RequestBody struct {
 	// level. See BuildRequestBody for why an unset effort sends nothing
 	// rather than a default.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+
+	// ChatTemplateKwargs carries arguments for the server's chat template.
+	// Set only by ApplyThinkingOff; omitted otherwise.
+	ChatTemplateKwargs map[string]interface{} `json:"chat_template_kwargs,omitempty"`
+}
+
+// ApplyThinkingOff switches a Qwen 3 model's thinking off when the request
+// asks for ReasoningEffortOff.
+//
+// Qwen 3 thinks before every answer unless its chat template is told not to,
+// and `chat_template_kwargs.enable_thinking=false` is the switch the model
+// documents. vLLM and SGLang read it, and LiteLLM forwards it to the hosted
+// routes that serve Qwen (verified on DeepInfra through LiteLLM: no reasoning
+// returned, and it wins over a reasoning_effort sent alongside it).
+//
+// Called only by providers whose backends are such servers (LiteLLM and an
+// OpenAI-compatible base_url). A managed cloud API (Bedrock, Vertex, Azure)
+// builds the same body but may reject an argument it does not know, so it is
+// not set there. Only for models that think by default (gollm.ThinksByDefault):
+// no other model on this wire documents the argument.
+//
+// effort is the request's ReasoningEffort as the caller set it, read BEFORE
+// gollm.NormalizeReasoningEffort clears it for a model the catalog does not
+// list — which is every gateway route.
+func ApplyThinkingOff(body *RequestBody, model, effort string) {
+	if body == nil || !strings.EqualFold(strings.TrimSpace(effort), gollm.ReasoningEffortOff) || !gollm.ThinksByDefault(model) {
+		return
+	}
+	if body.ChatTemplateKwargs == nil {
+		body.ChatTemplateKwargs = map[string]interface{}{}
+	}
+	body.ChatTemplateKwargs["enable_thinking"] = false
 }
 
 // ResponseFormat is the OpenAI `response_format` object. Only the

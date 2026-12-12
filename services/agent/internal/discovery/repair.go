@@ -65,6 +65,11 @@ const (
 	// comes back, not an area's worth, so the area's budget is far more than it
 	// needs and a smaller ask is a cheaper and faster one.
 	repairOutputCap = 4096
+
+	// repairThinkingOutputCap replaces repairOutputCap when the analysis model
+	// thinks before it answers: its thinking is output too, and 4K is spent
+	// on it before the rewritten insight starts.
+	repairThinkingOutputCap = 32768
 )
 
 // repairTally is what one area's repair pass did, for the AnalysisStep counters.
@@ -351,9 +356,13 @@ func (o *Orchestrator) rewriteInsight(
 	failed := refutedVerdicts(ins.QuantifierVerdicts)
 	prompt := buildInsightRepairPrompt(ins, failed, refutedSteps(failed, stepByID))
 
+	outCap := repairOutputCap
+	if o.effectiveReasoningFor(llmlayer.LayerAnalysis) {
+		outCap = repairThinkingOutputCap
+	}
 	budget := maxTokens
-	if budget <= 0 || budget > repairOutputCap {
-		budget = repairOutputCap
+	if budget <= 0 || budget > outCap {
+		budget = outCap
 	}
 	// The repair format, not the analysis one: repair rewrites prose that already carries
 	// rendered numbers, so it must not be offered a `figures` array that nothing downstream
