@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`github.com/klauspost/compress` 1.20.0 → 1.20.2 in every Go module (GHSA-fpmh-frq8-7rj8).** The zstd decoder could panic on a crafted two-block frame. It is indirect everywhere. zstd is reached only through MongoDB wire compression, which is off unless the connection string turns it on, and through Arrow decoding of query results from the configured warehouse. `go mod tidy` also corrected a stale `go.sum` entry for the OpenTelemetry trace exporter in `services/api`.
+
 ## [0.47.0] - 2026-12-13
 
 ### Added
