@@ -80,8 +80,11 @@ type Insight struct {
 	Indicators    []string               `bson:"indicators,omitempty" json:"indicators,omitempty"`
 	TargetSegment string                 `bson:"target_segment,omitempty" json:"target_segment,omitempty"`
 	SourceSteps   []int                  `bson:"source_steps,omitempty" json:"source_steps,omitempty"`
-	Validation    *InsightValidation     `bson:"validation,omitempty" json:"validation,omitempty"`
-	DiscoveredAt  time.Time              `bson:"discovered_at" json:"discovered_at"`
+	// ExternalSources are the outside web pages the finding rests on,
+	// derived by the agent from SourceSteps.
+	ExternalSources []gomodels.WebSource `bson:"external_sources,omitempty" json:"external_sources,omitempty"`
+	Validation      *InsightValidation   `bson:"validation,omitempty" json:"validation,omitempty"`
+	DiscoveredAt    time.Time            `bson:"discovered_at" json:"discovered_at"`
 
 	// The evidence trail the agent derives while checking an insight against the
 	// rows it cited. Mirrored here because this struct -- not the agent's -- is
@@ -206,6 +209,11 @@ type ExplorationStep struct {
 	ExecutionMs   int64  `bson:"execution_time_ms,omitempty" json:"execution_time_ms,omitempty"`
 	Error         string `bson:"error,omitempty" json:"error,omitempty"`
 	Fixed         bool   `bson:"fixed,omitempty" json:"fixed,omitempty"`
+	// WebInput / WebSources mirror the agent's outside-world step (action
+	// web_search / web_fetch): what was asked of the web and the pages that
+	// came back, so the step reads as a web lookup rather than an empty query.
+	WebInput   string               `bson:"web_input,omitempty" json:"web_input,omitempty"`
+	WebSources []gomodels.WebSource `bson:"web_sources,omitempty" json:"web_sources,omitempty"`
 }
 
 // EffectiveQuery is the statement that produced this step's rows: the repaired one

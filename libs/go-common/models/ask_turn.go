@@ -73,6 +73,11 @@ type AskTurn struct {
 	InputTokens  int    `bson:"input_tokens,omitempty" json:"input_tokens,omitempty"`
 	OutputTokens int    `bson:"output_tokens,omitempty" json:"output_tokens,omitempty"`
 
+	// Sources are what the answer cites (insights, knowledge passages, web
+	// pages), the same list the session message carries. Kept on the turn so
+	// the poll that delivers the answer can deliver its citations with it.
+	Sources []AskSessionSource `bson:"sources,omitempty" json:"sources,omitempty"`
+
 	// Routing telemetry (multi-warehouse). RoutedDatasourceIDs are the
 	// datasource (warehouse) ids the turn actually queried, in first-touched
 	// order — the ground truth of where the answer's evidence came from.

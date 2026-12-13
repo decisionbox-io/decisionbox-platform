@@ -22,6 +22,7 @@ import { PriorityCell } from '@/components/scoring/PriorityCell';
 import { ScoringBreakdown } from '@/components/scoring/ScoringBreakdown';
 import { RiskFlagChips } from '@/components/scoring/RiskFlagChips';
 import { DatasourceBadge } from '@/components/common/UIComponents';
+import OutsideSources from '@/components/citations/OutsideSources';
 import { markRead } from '@/lib/readState';
 import QuestionsDrawer from '@/components/common/QuestionsDrawer';
 import { api, DiscoveryResult, DiscoveryQuestion, Insight, Project, SearchResultItem, ExplorationStep, AnalysisLogStep, ValidationLogEntry, TargetFeedback } from '@/lib/api';
@@ -337,6 +338,10 @@ export default function InsightDetailPage() {
           </Card>
         )}
 
+        {/* Outside sources: web pages the finding rests on. Shown as such,
+            never as the project's data. */}
+        <OutsideSources sources={insight.external_sources} />
+
         {/* Key Indicators — plain-language bullets supporting the claim. */}
         {insight.indicators && insight.indicators.length > 0 && (
           <Card withBorder p="lg">
@@ -480,6 +485,11 @@ export default function InsightDetailPage() {
                         </Group>
                       </Group>
                       {step.thinking && <Text size="xs" c="dimmed" mb={4}>{step.thinking}</Text>}
+                      {step.web_input && (
+                        <Text size="xs" mb={4} data-testid="web-step">
+                          {step.action === 'web_fetch' ? 'Read a web page' : 'Searched the web'}: {step.web_input}
+                        </Text>
+                      )}
                       {step.query && (
                         <Code block style={{ fontSize: '10px', maxHeight: 120, overflow: 'auto' }}>
                           {step.query}

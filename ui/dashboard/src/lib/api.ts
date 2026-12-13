@@ -717,6 +717,8 @@ export interface Insight {
   indicators: string[];
   target_segment: string;
   source_steps?: number[];
+  /** Outside web pages among the cited steps, derived by the agent. */
+  external_sources?: WebSource[];
   validation?: InsightValidation;
   // The derived grade. Absent on a document written before the scorer
   // existed, which is what marks `confidence` above as legacy.
@@ -1014,6 +1016,17 @@ export interface ExplorationStep {
   // warehouse_id is the datasource this step's query ran against on a
   // multi-warehouse project (empty/absent on a single-warehouse project).
   warehouse_id?: string;
+  // Set on an outside-world step (action web_search / web_fetch): what was
+  // asked of the web and the pages that came back. Never the project's data.
+  web_input?: string;
+  web_sources?: WebSource[];
+}
+
+/** An outside web page a finding or answer rests on (enterprise web tools). */
+export interface WebSource {
+  url: string;
+  title?: string;
+  fetched_at: string;
 }
 
 export interface AnalysisLogStep {
@@ -2083,7 +2096,9 @@ export interface SearchResultItem {
   // discovery_id, and links to the project's knowledge sources instead
   // of an insight or recommendation — callers switching on this field
   // must handle it rather than defaulting it to a recommendation.
-  type: 'insight' | 'recommendation' | 'source_chunk';
+  // 'web' is an outside page an answer rests on (enterprise web tools): it
+  // carries url and fetched_at and links out, never into the project.
+  type: 'insight' | 'recommendation' | 'source_chunk' | 'web';
   score: number;
   name: string;
   title?: string;
@@ -2092,6 +2107,9 @@ export interface SearchResultItem {
   analysis_area?: string;
   discovery_id: string;
   discovered_at: string;
+  /** The page a 'web' citation rests on, and when it was read. */
+  url?: string;
+  fetched_at?: string;
   project_id?: string;
   project_name?: string;
   validation?: InsightValidation;
@@ -2196,6 +2214,9 @@ export interface AskSessionSource {
   analysis_area?: string;
   description?: string;
   discovery_id: string;
+  /** Set on a 'web' source: the page, and when it was read. */
+  url?: string;
+  fetched_at?: string;
 }
 
 export interface StandaloneInsight {
@@ -2215,6 +2236,8 @@ export interface StandaloneInsight {
   indicators: string[];
   target_segment: string;
   source_steps?: number[];
+  /** Outside web pages among the cited steps, derived by the agent. */
+  external_sources?: WebSource[];
   validation?: InsightValidation;
   evidence_scoring?: Scoring;
   embedding_text?: string;

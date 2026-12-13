@@ -454,11 +454,12 @@ func buildMutationTools(db *mongo.Database) []askserve.MutationTool {
 					Mongo:           db,
 					ImagesSupported: in.ImagesSupported,
 					QueryResults:    queryResultsOf(in.QueryResults),
+					Observed:        in.Observed,
 				})
 				if err != nil {
 					return askserve.MutationOutput{}, err
 				}
-				return askserve.MutationOutput{ProposalID: res.ProposalID, Output: res.Output, Ack: res.Ack, Images: res.Images}, nil
+				return askserve.MutationOutput{ProposalID: res.ProposalID, Output: res.Output, Ack: res.Ack, Images: res.Images, Citations: citationsOf(res.Citations)}, nil
 			},
 		}
 		if t.Offered != nil {
@@ -483,6 +484,18 @@ func turnOf(ti askserve.TurnInfo, db *mongo.Database) gomutation.Turn {
 		ImagesSupported: ti.ImagesSupported,
 		Mongo:           db,
 	}
+}
+
+// citationsOf converts an external tool's citations to the loop's shape.
+func citationsOf(in []gomutation.Citation) []askserve.Citation {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]askserve.Citation, len(in))
+	for i, c := range in {
+		out[i] = askserve.Citation{URL: c.URL, Title: c.Title, FetchedAt: c.FetchedAt, Excerpt: c.Excerpt}
+	}
+	return out
 }
 
 // queryResultsOf converts the turn's query results to the registry's shape.

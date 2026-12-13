@@ -3,6 +3,7 @@ package agentserver
 import (
 	"context"
 	"testing"
+	"time"
 
 	gomutation "github.com/decisionbox-io/decisionbox/libs/go-common/askmutation"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
@@ -72,5 +73,43 @@ func TestBuildMutationTools_ReadToolRoundTrip(t *testing.T) {
 	}
 	if queryResultsOf(nil) != nil {
 		t.Fatal("no results is nil")
+	}
+}
+
+// A registered external tool reaches the loop as an external tool; a call
+// carries the turn's query rows and observed text to it, and its citations
+// come back.
+func TestBuildMutationTools_ExternalToolRoundTrip(t *testing.T) {
+	gomutation.ResetForTest()
+	t.Cleanup(gomutation.ResetForTest)
+
+	fetched := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
+	var gotReq gomutation.Request
+	gomutation.RegisterTool(gomutation.Tool{
+		Name: "web_search",
+		Kind: gomutation.KindExternal,
+		Run: func(_ context.Context, r gomutation.Request) (gomutation.Result, error) {
+			gotReq = r
+			return gomutation.Result{Output: "results", Citations: []gomutation.Citation{{URL: "https://example.org/a", Title: "A", FetchedAt: fetched, Excerpt: "e"}}}, nil
+		},
+	})
+
+	tools := buildMutationTools(nil)
+	if len(tools) != 1 || tools[0].Kind != askserve.ToolExternal {
+		t.Fatalf("tools = %+v", tools)
+	}
+	out, err := tools[0].Run(context.Background(), askserve.MutationInput{
+		ProjectID:    "p",
+		QueryResults: []askserve.TurnQueryResult{{Step: "q1", Columns: []string{"c"}, Rows: []map[string]any{{"c": 1}}}},
+		Observed:     []string{"a passage"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotReq.QueryResults) != 1 || gotReq.QueryResults[0].Step != "q1" || len(gotReq.Observed) != 1 || gotReq.Observed[0] != "a passage" {
+		t.Fatalf("request = %+v", gotReq)
+	}
+	if len(out.Citations) != 1 || out.Citations[0].URL != "https://example.org/a" || !out.Citations[0].FetchedAt.Equal(fetched) || out.Citations[0].Excerpt != "e" {
+		t.Fatalf("citations = %+v", out.Citations)
 	}
 }

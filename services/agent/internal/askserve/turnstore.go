@@ -292,6 +292,9 @@ func finalizeUpdate(fin TurnFinal, now time.Time) bson.M {
 	if fin.OutputTokens > 0 {
 		set["output_tokens"] = fin.OutputTokens
 	}
+	if len(fin.Sources) > 0 {
+		set["sources"] = fin.Sources
+	}
 	if len(fin.RoutedDatasourceIDs) > 0 {
 		set["routed_datasource_ids"] = fin.RoutedDatasourceIDs
 	}

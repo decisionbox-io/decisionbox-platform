@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { IconBulb, IconStarFilled } from '@tabler/icons-react';
+import { IconBulb, IconStarFilled, IconWorld } from '@tabler/icons-react';
 import { SeverityBadge } from '@/components/common/UIComponents';
 import type { SearchResultItem } from '@/lib/api';
 
@@ -85,7 +85,9 @@ export default function CitationsFooter({
         {heading}
       </h4>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-        {numbered.map(({ src, number }, j) => (
+        {numbered.map(({ src, number }, j) => src.type === 'web' ? (
+          <WebCitation key={`${src.type}-${src.id}`} src={src} number={number} striped={j % 2 === 0} />
+        ) : (
           <Link
             key={`${src.type}-${src.id}`}
             href={sourceHref(projectId, src)}
@@ -128,6 +130,61 @@ export default function CitationsFooter({
       </div>
     </div>
   );
+}
+
+/**
+ * WebCitation is an outside page an answer rests on. It links out, in a new
+ * tab, and says which site and when it was read — so an outside fact never
+ * reads as one of the project's own findings.
+ */
+export function WebCitation({ src, number, striped }: { src: SearchResultItem; number: number; striped: boolean }) {
+  return (
+    <a
+      href={src.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        fontSize: 12,
+        color: 'var(--db-text-link)',
+        textDecoration: 'none',
+        padding: '3px 6px',
+        borderRadius: 4,
+        background: striped ? 'var(--db-bg-muted)' : 'transparent',
+      }}
+      data-testid="citations-footer-item"
+    >
+      <IconWorld size={12} color="var(--db-text-tertiary)" />
+      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        [{number}] {src.name || src.title || src.url}
+      </span>
+      <span style={{ fontSize: 10, color: 'var(--db-text-tertiary)' }}>{webCitationMeta(src)}</span>
+    </a>
+  );
+}
+
+/**
+ * webCitationMeta is the site and read date shown beside a web citation:
+ * "example.org · read 11 Dec 2026". Either half is left out when unknown.
+ */
+export function webCitationMeta(src: SearchResultItem): string {
+  const parts: string[] = [];
+  if (src.url) {
+    try {
+      parts.push(new URL(src.url).hostname.replace(/^www\./, ''));
+    } catch {
+      // Not a URL we can parse: show the date alone.
+    }
+  }
+  if (src.fetched_at) {
+    const d = new Date(src.fetched_at);
+    if (!Number.isNaN(d.getTime())) {
+      parts.push(`read ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`);
+    }
+  }
+  return parts.join(' · ');
 }
 
 interface NumberedSource {

@@ -117,7 +117,10 @@ func (o *Orchestrator) denormalizeInsights(result *models.DiscoveryResult) []*co
 			Indicators:    ins.Indicators,
 			TargetSegment: ins.TargetSegment,
 			SourceSteps:   ins.SourceSteps,
-			Validation:    ins.Validation,
+			// Outside pages travel with the finding, so the list page and
+			// Ask can say a finding rests on the web.
+			ExternalSources: ins.ExternalSources,
+			Validation:      ins.Validation,
 			// The derived grade travels with the document. Without it the
 			// collection the insights list page and Ask read would show a
 			// scored insight as legacy, and its band would exist only on the

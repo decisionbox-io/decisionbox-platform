@@ -91,6 +91,33 @@ var agentForwardedEnvKeys = []string{
 	// while the API reports Knowledge Sources as enabled — a silent
 	// downgrade rather than a visible failure.
 	"SOURCES_ENABLED",
+	// Web tools (enterprise): a discovery agent reads these itself to decide
+	// whether the run may reach the web, which backend to call and within
+	// which limits. Forwarded only when set, so a build or deployment without
+	// web tools passes nothing.
+	"WEB_TOOLS_ENABLED",
+	"WEB_SEARCH_PROVIDER",
+	"WEB_SEARCH_API_KEY",
+	"WEB_SEARCH_BASE_URL",
+	"WEB_SEARCH_MODE",
+	"WEB_SEARCH_TLS_CA_FILE",
+	"WEB_SEARCH_TLS_SKIP_VERIFY",
+	"WEB_FETCH_MODE",
+	"WEB_MAX_SEARCHES_PER_RUN",
+	"WEB_MAX_FETCHES_PER_RUN",
+	"WEB_MAX_RESULTS",
+	"WEB_MAX_SNIPPET_CHARS",
+	"WEB_MAX_PAGE_BYTES",
+	"WEB_MAX_PAGE_CHARS",
+	"WEB_MAX_QUERY_CHARS",
+	"WEB_CHECK_COPY_WORDS",
+	"WEB_CHECK_IDENTIFYING_COLUMNS",
+	"WEB_CHECK_PLACE_COLUMNS",
+	"WEB_SEARCH_TIMEOUT_SECONDS",
+	"WEB_FETCH_TIMEOUT_SECONDS",
+	"WEB_DOMAIN_ALLOWLIST",
+	"WEB_DOMAIN_DENYLIST",
+	"WEB_ACTIVITY_TTL_DAYS",
 	// VALIDATION_* knobs for the LLM-native verifier+refuter pipeline.
 	// All consumed by the agent via verifier.LoadConfigFromEnv during
 	// both full-discovery validation and manual --mode=validate-doc runs.

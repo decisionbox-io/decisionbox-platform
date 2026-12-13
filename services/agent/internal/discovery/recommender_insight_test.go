@@ -35,6 +35,9 @@ var recommenderDroppedInsightFields = map[string]string{
 	"source_steps":   "exploration step numbers; the steps themselves are not in this prompt",
 	"sql_metadata":   "the recommender does not reason over SQL",
 	"discovered_at":  "a timestamp",
+	// Outside pages stay on the finding, where they are shown with it; a
+	// recommendation is reasoned from the finding's own text.
+	"external_sources": "outside web pages the finding cites; shown on the finding, not reasoned over by the recommender",
 
 	// Phase 9 writes these, and Phase 9 runs AFTER the recommender — so at the
 	// moment this prompt is built they are empty on every insight, and sending

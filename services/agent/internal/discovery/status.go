@@ -348,6 +348,10 @@ func classifyExplorationStep(action string, stepNum int, thinking, reason string
 		return "search_tables", fmt.Sprintf("Step %d (search_tables)%s", stepNum, suffix)
 	case "get_correlations":
 		return "get_correlations", fmt.Sprintf("Step %d (get_correlations)%s", stepNum, suffix)
+	case "web_search":
+		return "web_search", fmt.Sprintf("Step %d (web search)%s", stepNum, suffix)
+	case "web_fetch":
+		return "web_fetch", fmt.Sprintf("Step %d (web page)%s", stepNum, suffix)
 	default:
 		// "query_data" and any unknown action render as a query step;
 		// counter bumps are routed by the explicit switch in
