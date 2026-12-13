@@ -94,8 +94,11 @@ var agentForwardedEnvKeys = []string{
 	// Web tools (enterprise): a discovery agent reads these itself to decide
 	// whether the run may reach the web, which backend to call and within
 	// which limits. Forwarded only when set, so a build or deployment without
-	// web tools passes nothing.
+	// web tools passes nothing. WEB_TOOLS_PROJECT_DEFAULT_ON is the switch of a
+	// project whose admin has not set it: without it a containerised agent
+	// would treat such a project as off while Ask treats it as on.
 	"WEB_TOOLS_ENABLED",
+	"WEB_TOOLS_PROJECT_DEFAULT_ON",
 	"WEB_SEARCH_PROVIDER",
 	"WEB_SEARCH_API_KEY",
 	"WEB_SEARCH_BASE_URL",

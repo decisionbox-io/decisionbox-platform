@@ -342,3 +342,27 @@ func TestForwardedEnv_PromptCompositionBudgetsAbsentWhenUnset(t *testing.T) {
 		}
 	}
 }
+
+// TestForwardedEnv_WebTools pins that the web-tools switches reach
+// container-spawned agents. The project default above all: a discovery run on
+// Docker or Kubernetes reads it itself, so if it stopped at the API a project
+// that Ask treats as on would run discovery as off, with nothing to say why.
+func TestForwardedEnv_WebTools(t *testing.T) {
+	knobs := map[string]string{
+		"WEB_TOOLS_ENABLED":            "true",
+		"WEB_TOOLS_PROJECT_DEFAULT_ON": "true",
+	}
+	for k, v := range knobs {
+		t.Setenv(k, v)
+	}
+
+	found := map[string]string{}
+	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys) {
+		found[kv.Key] = kv.Value
+	}
+	for k, want := range knobs {
+		if found[k] != want {
+			t.Errorf("%s not forwarded to every runner: got %q, want %q", k, found[k], want)
+		}
+	}
+}
