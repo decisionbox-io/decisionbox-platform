@@ -31,6 +31,7 @@ import QuestionsDrawer from '@/components/common/QuestionsDrawer';
 import { useReadSet } from '@/lib/readState';
 import { api, ApiError, DiscoveryResult, Insight, Recommendation, ExplorationStep, AnalysisLogStep, ValidationLogEntry, DiscoveryQuestion, TargetFeedback } from '@/lib/api';
 import { recommendationEmptyReason } from '@/lib/recommendationEmptyReason';
+import { formatDurationNs } from '@/lib/formatDuration';
 import { restatedToggleLabel, splitRestated } from '@/lib/restated';
 
 // tierChips are the filter chips: the four tiers, by the words a reader acts
@@ -221,7 +222,6 @@ export default function DiscoveryDetailPage() {
     : 0;
   const avgConfidence = normalizeConfidence(avgConfidenceRaw);
 
-  const durationSec = discovery.duration ? (discovery.duration / 1000000000).toFixed(2) : '—';
 
   const breadcrumb = [
     { label: 'Projects', href: '/' },
@@ -264,7 +264,7 @@ export default function DiscoveryDetailPage() {
             }}>{a}</span>
           ))}
           <span style={{ fontSize: 12, color: 'var(--db-text-tertiary)' }}>
-            {discovery.total_steps} queries · completed in {durationSec}s
+            {discovery.total_steps} queries · completed in {formatDurationNs(discovery.duration)}
           </span>
         </div>
         {/* What this run found, by what to do about it. Computed here rather
