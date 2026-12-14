@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Gemini on Vertex AI calls tools, so Ask, file ingestion and bots work on it.** The Vertex Gemini wire refused any request carrying tools, so a project on Gemini could run discovery but not Ask (refused, or the weaker text-only loop) or file ingestion. Tools now go out as function declarations (each tool's JSON Schema as `parametersJsonSchema`), `ToolChoice` maps to `functionCallingConfig`, the model's calls come back as tool calls, and results return as function responses in the order of the calls, with images nested inside them on Gemini 3 and later. Gemini 3 and later reject a replayed call that lost its thought signature, so a call now carries it (`ToolCall.Signature`) and every tool loop already hands it back by copying the calls verbatim. Claude on Vertex gets the same tool plumbing Bedrock uses, and the provider now advertises tools and structured output. [Details](docs/guides/configuring-llm.md#tools-structured-output-and-thinking-on-vertex-ai).
+- **Gemini 4 in the Vertex catalog:** `gemini-4-carbon`, `gemini-4-neon` and `gemini-4-hydrogen`, with their window, output caps (Carbon 32,768 per non-streaming request, the others 65,536), list prices including the cache-read rate, and image input on tool results.
+- **Structured output and thinking control on Gemini.** A `ResponseFormat` on a tool-free request becomes `responseMimeType: application/json` with the schema as `responseJsonSchema`. A layer's thinking setting reaches Gemini 3 and later as `thinkingConfig.thinkingLevel`; their thinking cannot be switched off, so **Off** sends the lowest level.
+
+### Fixed
+
+- **Gemini thinking is counted in usage and cost.** Output tokens were the visible answer only, while Google bills thinking as output, so a Gemini run's cost was under-reported by most of its output.
+- **A Gemini answer cut off at the output limit is recognised as cut off.** Gemini's `MAX_TOKENS` was passed through in capitals, which none of the truncation checks (they look for `max_tokens` or `length`) matched. Gemini stop reasons are now lower-cased, and `tool_use` when the model called a tool, as on the other wires.
+- **The system prompt reaches Gemini as `systemInstruction`**, instead of a user turn followed by an invented model reply, which Gemini 4 rejects as a prefilled model turn.
+- **A Gemini reply withheld by a content filter is a refusal, not an empty answer** (`SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII`, or a blocked prompt), so callers stop instead of retrying the same request.
+- **Gemini and Claude on Vertex send the quota-project header with user credentials**, as the MaaS path already did, so a `gcloud auth application-default login` user without a configured quota project is no longer refused.
+
 ## [0.47.0] - 2026-12-13
 
 ### Added

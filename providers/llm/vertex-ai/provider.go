@@ -116,15 +116,24 @@ func init() {
 		FamilyInferrer:         inferVertexWire,
 		EffectiveInputWindow:   vertexEffectiveInputWindow,
 		ImageInput:             vertexImageInput,
+		// All three wires carry tools: Gemini as function declarations,
+		// Claude as Messages API tool blocks, MaaS models as OpenAI
+		// function calling.
+		SupportsTools: true,
+		// Gemini constrains output natively (responseJsonSchema) and Claude
+		// through a forced tool. The MaaS wire drops ResponseFormat, as on
+		// Bedrock: callers parse those replies tolerantly either way.
+		SupportsStructuredOutput: true,
 	})
 }
 
 // vertexImageInput is the ProviderMeta.ImageInput hook. Images travel on a
-// tool result, and the Vertex Claude and Gemini paths reject tool results
-// (no tool use there yet), so only the OpenAI-compatible wire can carry
-// them — and only to a catalogued model whose row says it takes them. A
-// user-deployed endpoint serves a model the catalog cannot name, so it is
-// left to the operator's image_input override.
+// tool result. Claude takes them on every Anthropic-wire row, as on
+// Bedrock; Gemini and the OpenAI-compatible wire take them where the
+// catalog row says so (Gemini 3 and later accept images inside a function
+// response, earlier Gemini does not). A user-deployed endpoint serves a
+// model the catalog cannot name, so it is left to the operator's
+// image_input override.
 func vertexImageInput(model string, cfg gollm.ProviderConfig) bool {
 	if strings.TrimSpace(cfg["endpoint_id"]) != "" {
 		return false
@@ -134,7 +143,16 @@ func vertexImageInput(model string, cfg gollm.ProviderConfig) bool {
 		return false
 	}
 	wire, err := meta.ResolveWire(model, gollm.ParseWire(cfg["wire_override"]))
-	return err == nil && wire == gollm.WireOpenAICompat && meta.ImageInputFor(model)
+	if err != nil {
+		return false
+	}
+	switch wire {
+	case gollm.WireAnthropic:
+		return true
+	case gollm.WireGoogleNative, gollm.WireOpenAICompat:
+		return meta.ImageInputFor(model)
+	}
+	return false
 }
 
 // vertexEffectiveInputWindow is the ProviderMeta.EffectiveInputWindow

@@ -49,6 +49,8 @@ All common commands are available via `make`. Run `make help` to see the full li
 export INTEGRATION_TEST_ANTHROPIC_API_KEY=sk-ant-...    # Claude
 export INTEGRATION_TEST_OPENAI_API_KEY=sk-...           # OpenAI
 export INTEGRATION_TEST_VERTEX_PROJECT_ID=my-gcp-proj   # Vertex AI (+ GCP ADC)
+export INTEGRATION_TEST_VERTEX_CREDENTIALS_JSON="$(cat sa.json)"  # Vertex AI service-account key instead of ADC (Gemini tool tests)
+export INTEGRATION_TEST_VERTEX_TOOLS_MODEL=gemini-4-hydrogen      # Gemini model for the tool, structured-output and thinking tests
 export INTEGRATION_TEST_BEDROCK_REGION=us-east-1        # Bedrock (+ AWS creds)
 export INTEGRATION_TEST_AZURE_FOUNDRY_ENDPOINT=https://<resource>.openai.azure.com  # Azure Foundry
 export INTEGRATION_TEST_AZURE_FOUNDRY_API_KEY=<key>     # Azure Foundry

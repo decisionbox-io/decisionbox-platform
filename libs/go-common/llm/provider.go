@@ -204,6 +204,15 @@ type ToolCall struct {
 	ID    string
 	Name  string
 	Input map[string]interface{}
+
+	// Signature is an opaque token some providers attach to a call and
+	// require back, unchanged, when the call is replayed in the next
+	// request's history: Gemini 3 and later reject a turn whose function
+	// call lost its thought signature. Callers never read it; copying
+	// ChatResponse.ToolCalls into Message.ToolCalls verbatim (which every
+	// tool loop already does) is all it takes. Empty on providers that
+	// have no such token.
+	Signature string
 }
 
 // ToolResult carries the output of executing a tool. Content is a plain
