@@ -32,7 +32,8 @@ import (
 //     Gemini requires for parallel calls. Images travel as inlineData parts
 //     nested in the function response.
 //   - ResponseFormat (only when the caller sent no tools) →
-//     responseMimeType application/json plus responseJsonSchema.
+//     responseMimeType application/json plus responseJsonSchema, or, for a
+//     Prose format, JSON mode with the schema in the system instruction.
 //   - ReasoningEffort → thinkingConfig.thinkingLevel on the catalogued
 //     models that take a level (geminiTakesThinkingLevel).
 func (p *VertexAIProvider) chatGoogleNative(ctx context.Context, req gollm.ChatRequest) (*gollm.ChatResponse, error) {
@@ -66,7 +67,22 @@ func (p *VertexAIProvider) chatGoogleNative(ctx context.Context, req gollm.ChatR
 		// The caller's tools win over a ResponseFormat (ChatRequest
 		// contract), so a schema is only attached to a tool-free request.
 		body.GenerationConfig.ResponseMimeType = "application/json"
-		body.GenerationConfig.ResponseJSONSchema = rf.Schema
+		if rf.Prose {
+			// Gemini enforces responseJsonSchema while decoding, and under it
+			// Carbon flattened multi-line Markdown descriptions into one
+			// paragraph. JSON mode with the schema as instructions keeps the
+			// field rules and the formatting (gollm.ResponseFormat.Prose).
+			hint, err := geminiSchemaInstruction(rf.Schema)
+			if err != nil {
+				return nil, fmt.Errorf("vertex-ai/google-native: %w", err)
+			}
+			if body.SystemInstruction == nil {
+				body.SystemInstruction = &geminiContent{}
+			}
+			body.SystemInstruction.Parts = append(body.SystemInstruction.Parts, geminiPart{Text: hint})
+		} else {
+			body.GenerationConfig.ResponseJSONSchema = rf.Schema
+		}
 	}
 	if level := geminiThinkingLevel(req.Model, req.ReasoningEffort); level != "" {
 		body.GenerationConfig.ThinkingConfig = &geminiThinkingConfig{ThinkingLevel: level}
@@ -468,6 +484,17 @@ func geminiToolChoice(choice string) *geminiToolConfig {
 			Mode: "ANY", AllowedFunctionNames: []string{choice},
 		}}
 	}
+}
+
+// geminiSchemaInstruction renders a Prose format's schema as a system
+// instruction part: the field descriptions carry rules the model must still
+// see when the schema is not enforced.
+func geminiSchemaInstruction(schema map[string]interface{}) (string, error) {
+	b, err := json.Marshal(schema)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal response schema: %w", err)
+	}
+	return "Respond with one JSON object that conforms to this JSON Schema. Its field descriptions are part of your instructions.\n" + string(b), nil
 }
 
 // geminiThinkingLevel is the thinkingConfig.thinkingLevel to send, or "" to

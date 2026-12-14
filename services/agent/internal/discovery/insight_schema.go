@@ -66,6 +66,8 @@ func insightResponseFormat() *gollm.ResponseFormat {
 		Name:   insightResponseFormatName,
 		Schema: insightResponseSchema(),
 		Strict: false,
+		// The description is multi-line Markdown: see gollm.ResponseFormat.Prose.
+		Prose: true,
 	}
 }
 
@@ -350,6 +352,7 @@ func insightRepairResponseFormat() *gollm.ResponseFormat {
 			"required": []interface{}{"insights"},
 		},
 		Strict: false,
+		Prose:  true,
 	}
 }
 

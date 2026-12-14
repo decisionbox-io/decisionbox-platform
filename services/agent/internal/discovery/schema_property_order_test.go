@@ -431,3 +431,18 @@ func TestAStringifiedNestedArrayIsStillRecoveredInsideAnInsight(t *testing.T) {
 			got.QuantifierClaims)
 	}
 }
+
+// The formats whose descriptions are multi-line Markdown say so, so a provider
+// that enforces schemas while decoding (Gemini) can keep the formatting; the
+// others stay enforced.
+func TestProseFormats(t *testing.T) {
+	for name, rf := range map[string]*gollm.ResponseFormat{
+		"insights":        insightResponseFormat(),
+		"insights repair": insightRepairResponseFormat(),
+		"recommendations": recommendationResponseFormat(),
+	} {
+		if !rf.Prose {
+			t.Errorf("%s: Prose = false, want true", name)
+		}
+	}
+}

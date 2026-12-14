@@ -40,6 +40,8 @@ func recommendationResponseFormat() *gollm.ResponseFormat {
 		Name:   recommendationResponseFormatName,
 		Schema: recommendationResponseSchema(),
 		Strict: false,
+		// The description is multi-line Markdown: see gollm.ResponseFormat.Prose.
+		Prose: true,
 	}
 }
 

@@ -333,6 +333,39 @@ func TestGemini_StructuredOutputOnlyWithoutTools(t *testing.T) {
 	}
 }
 
+// A Prose format (multi-line Markdown in its strings) is not enforced: JSON
+// mode, with the schema appended to the system instruction so its field rules
+// still reach the model.
+func TestGemini_ProseFormatIsJSONModeWithSchemaInstruction(t *testing.T) {
+	schema := map[string]interface{}{"type": "object", "properties": map[string]interface{}{
+		"description": map[string]interface{}{"type": "string", "description": "Markdown; name every figure"}}}
+
+	for _, system := range []string{"", "You are an analyst."} {
+		srv, cap := geminiServer(t, geminiStopReply)
+		p := newTestProviderWithURL(srv.URL, "gemini-4-carbon")
+		if _, err := p.Chat(context.Background(), gollm.ChatRequest{SystemPrompt: system,
+			Messages:       []gollm.Message{{Role: "user", Content: "x"}},
+			ResponseFormat: &gollm.ResponseFormat{Name: "insights", Schema: schema, Prose: true}}); err != nil {
+			t.Fatal(err)
+		}
+		gc := get(t, cap.body, "generationConfig").(map[string]interface{})
+		if gc["responseMimeType"] != "application/json" {
+			t.Errorf("system %q: a Prose format still asks for JSON: %#v", system, gc)
+		}
+		if _, has := gc["responseJsonSchema"]; has {
+			t.Errorf("system %q: a Prose format must not be enforced: %#v", system, gc)
+		}
+		parts := get(t, cap.body, "systemInstruction", "parts").([]interface{})
+		last := parts[len(parts)-1].(map[string]interface{})["text"].(string)
+		if !strings.Contains(last, "Markdown; name every figure") || !strings.Contains(last, "JSON Schema") {
+			t.Errorf("system %q: the schema must reach the model as instructions: %q", system, last)
+		}
+		if system != "" && parts[0].(map[string]interface{})["text"] != system {
+			t.Errorf("the caller's system prompt comes first: %#v", parts)
+		}
+	}
+}
+
 func TestGemini_ThinkingLevel(t *testing.T) {
 	cases := []struct {
 		model, effort, want string

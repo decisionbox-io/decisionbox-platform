@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The system prompt reaches Gemini as `systemInstruction`**, instead of a user turn followed by an invented model reply, which Gemini 4 rejects as a prefilled model turn.
 - **A Gemini reply withheld by a content filter is a refusal, not an empty answer** (`SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII`, or a blocked prompt), so callers stop instead of retrying the same request.
 - **Gemini and Claude on Vertex send the quota-project header with user credentials**, as the MaaS path already did, so a `gcloud auth application-default login` user without a configured quota project is no longer refused.
+- **Discovery findings and recommendations on Gemini keep their formatting.** Under Gemini's enforced `responseJsonSchema`, Gemini 4 Carbon wrote every insight and recommendation description as one paragraph, without the headings, lists and tables the prompt asks for (0 of 2 analysis calls formatted, against 2 of 2 in JSON mode). A format whose strings are multi-line Markdown is now marked `Prose` (insights, the insight repair pass, recommendations), and Gemini receives it as JSON mode with the schema in the system instruction, so the field rules still reach the model. Every other structured-output call stays enforced.
 
 ## [0.47.0] - 2026-12-13
 

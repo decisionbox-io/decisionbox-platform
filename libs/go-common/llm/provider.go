@@ -112,6 +112,16 @@ type ResponseFormat struct {
 	// false and every key required). Providers that cannot honour strict
 	// simply treat it as best-effort.
 	Strict bool
+
+	// Prose marks a format whose string fields carry long, multi-line
+	// Markdown (discovery insight and recommendation descriptions). A
+	// provider whose schema mode is enforced decoding sends JSON mode with
+	// the schema as instructions instead: under Gemini's enforced
+	// responseJsonSchema, Gemini 4 Carbon wrote those descriptions as one
+	// paragraph with no line breaks, while JSON mode with the same schema
+	// in the system instruction kept the headings, lists and tables the
+	// prompt asks for. Providers without enforced decoding ignore it.
+	Prose bool
 }
 
 // ReasoningEffort* are the documented values for
