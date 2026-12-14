@@ -439,3 +439,19 @@ func TestVertexMeta_DeclaresToolsAndStructuredOutput(t *testing.T) {
 		t.Errorf("carbon output cap = %d, want 32768 (non-streaming)", got)
 	}
 }
+
+func TestVertexNativeActions_GeminiWireOnly(t *testing.T) {
+	cases := map[string]bool{
+		"gemini-4-neon":                    true,
+		"gemini-4-carbon":                  true,
+		"gemini-2.5-pro":                   true,
+		"gemini-9-preview":                 true, // uncatalogued, still the Gemini wire
+		"claude-sonnet-4-6":                false,
+		"meta/llama-3.3-70b-instruct-maas": false,
+	}
+	for model, want := range cases {
+		if got := gollm.PrefersNativeActions(providerName, model); got != want {
+			t.Errorf("PrefersNativeActions(vertex-ai, %q) = %v, want %v", model, got, want)
+		}
+	}
+}

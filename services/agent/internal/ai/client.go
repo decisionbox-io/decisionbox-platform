@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -156,6 +157,54 @@ func (c *Client) Chat(ctx context.Context, userPrompt string, systemPrompt strin
 // CreateMessage sends a message to the LLM and returns the full response.
 func (c *Client) CreateMessage(ctx context.Context, messages []gollm.Message, systemPrompt string, maxTokens int) (*gollm.ChatResponse, error) {
 	return c.CreateMessageWithTools(ctx, messages, systemPrompt, maxTokens, nil, "")
+}
+
+// CreateActionMessage is CreateMessage for an agent loop that reads one JSON
+// action from the reply (discovery exploration). actions describes those
+// actions as tools, their parameters named exactly as the JSON keys.
+//
+// On a model that prefers them (gollm.PrefersNativeActions) the actions are
+// offered as tools and one must be called; the call then comes back as the
+// reply's Content, the JSON action the loop already parses, and ToolCalls is
+// cleared. The conversation therefore stays plain text on every provider,
+// and the loop's parser, repair nudge and history are untouched. Everywhere
+// else this is CreateMessage.
+func (c *Client) CreateActionMessage(ctx context.Context, messages []gollm.Message, systemPrompt string, maxTokens int, actions []gollm.ToolDefinition) (*gollm.ChatResponse, error) {
+	if len(actions) == 0 || !gollm.PrefersNativeActions(c.providerName, c.model) {
+		return c.CreateMessage(ctx, messages, systemPrompt, maxTokens)
+	}
+	resp, err := c.CreateMessageWithTools(ctx, messages, systemPrompt, maxTokens, actions, "any")
+	if err != nil {
+		return nil, err
+	}
+	foldActionCall(resp)
+	return resp, nil
+}
+
+// ActionDoneName is the action tool that ends a loop. Its call folds to
+// {"done": true, ...}, the text protocol's shape for it.
+const ActionDoneName = "done"
+
+// foldActionCall turns the first tool call of resp into its JSON action text:
+// the call's arguments, keyed as the text protocol keys them, plus
+// "done": true for the done action. Further calls are dropped — a loop takes
+// one action per turn.
+func foldActionCall(resp *gollm.ChatResponse) {
+	if resp == nil || len(resp.ToolCalls) == 0 {
+		return
+	}
+	call := resp.ToolCalls[0]
+	obj := make(map[string]interface{}, len(call.Input)+1)
+	for k, v := range call.Input {
+		obj[k] = v
+	}
+	if call.Name == ActionDoneName {
+		obj["done"] = true
+	}
+	if b, err := json.Marshal(obj); err == nil {
+		resp.Content = string(b)
+	}
+	resp.ToolCalls = nil
 }
 
 // CreateMessageWithTools is CreateMessage with native tool-calling: tools is the

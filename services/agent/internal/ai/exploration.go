@@ -1101,11 +1101,15 @@ func (e *ExplorationEngine) runStepWithRetry(ctx context.Context, conversation *
 
 	for attempt := 0; attempt <= maxParseRetries; attempt++ {
 		llmStart := time.Now()
-		response, err := e.client.CreateMessage(
+		// A model that calls functions whether or not it is offered any
+		// (Gemini) gets the actions as tools; its call comes back as the same
+		// JSON text. Every other model writes the JSON itself, as before.
+		response, err := e.client.CreateActionMessage(
 			ctx,
 			conversation.GetMessages(),
 			conversation.GetSystemPrompt(),
 			maxTokens,
+			explorationActionTools(e.correlationsOffered(), e.menuSource()),
 		)
 		if err != nil {
 			logger.WithFields(logger.Fields{
@@ -1723,6 +1727,82 @@ func explorationActionMenu(withCorrelations bool, src actionMenuSource) (menu, c
 	}
 	b.WriteString(`  {"done": true, "summary": "..."}                   — only when exploration is truly finished.`)
 	return b.String(), carried
+}
+
+// explorationActionTools states the action menu as tools, for a model offered
+// its actions that way (ai.Client.CreateActionMessage). Each tool's
+// parameters are named exactly as the JSON action's keys, so a call folds
+// back into the text the parser reads; it offers what explorationActionMenu
+// offers, on the same switches.
+func explorationActionTools(withCorrelations bool, src actionMenuSource) []gollm.ToolDefinition {
+	str := func(desc string) map[string]interface{} {
+		return map[string]interface{}{"type": "string", "description": desc}
+	}
+	object := func(props map[string]interface{}, required ...string) map[string]interface{} {
+		req := make([]interface{}, len(required))
+		for i, r := range required {
+			req[i] = r
+		}
+		return map[string]interface{}{"type": "object", "properties": props, "required": req}
+	}
+	rationale := str("One sentence: why this step.")
+	withDatasource := func(props map[string]interface{}) map[string]interface{} {
+		if src.multi {
+			props["datasource_id"] = str("The datasource this step runs against.")
+		}
+		return props
+	}
+
+	queryDesc := "Run one read-only SQL query."
+	switch {
+	case src.multi:
+		queryDesc = "Run one read-only query against one datasource, in that datasource's query language."
+	case src.nonSQL != "":
+		queryDesc = "Run one read-only request, written in " + src.nonSQL + " (not SQL)."
+	}
+	tools := []gollm.ToolDefinition{{
+		Name:        "query_data",
+		Description: queryDesc,
+		InputSchema: object(withDatasource(map[string]interface{}{"rationale": rationale, "query": str("The query.")}), "rationale", "query"),
+	}}
+	if !src.cube || src.multi {
+		tools = append(tools, gollm.ToolDefinition{
+			Name:        "lookup_schema",
+			Description: "Inspect table schemas.",
+			InputSchema: object(withDatasource(map[string]interface{}{
+				"rationale":     rationale,
+				"lookup_schema": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "Tables, as dataset.table."},
+			}), "rationale", "lookup_schema"),
+		})
+	}
+	tools = append(tools, gollm.ToolDefinition{
+		Name:        "search_tables",
+		Description: "Find relevant tables.",
+		InputSchema: object(map[string]interface{}{"rationale": rationale, "search_tables": str("What to look for.")}, "rationale", "search_tables"),
+	})
+	if withCorrelations {
+		tools = append(tools, gollm.ToolDefinition{
+			Name:        "get_correlations",
+			Description: "Check the reviewed join keys for a pair of datasources.",
+			InputSchema: object(map[string]interface{}{
+				"rationale":        rationale,
+				"get_correlations": object(map[string]interface{}{"a": str("A datasource id."), "b": str("The other datasource id.")}, "a", "b"),
+			}, "rationale", "get_correlations"),
+		})
+	}
+	if src.web {
+		tools = append(tools,
+			gollm.ToolDefinition{Name: "web_search", Description: "Search the public web for an outside fact.",
+				InputSchema: object(map[string]interface{}{"rationale": rationale, "web_search": str("The search.")}, "rationale", "web_search")},
+			gollm.ToolDefinition{Name: "web_fetch", Description: "Read a page a web_search returned.",
+				InputSchema: object(map[string]interface{}{"rationale": rationale, "web_fetch": str("The page address.")}, "rationale", "web_fetch")},
+		)
+	}
+	return append(tools, gollm.ToolDefinition{
+		Name:        ActionDoneName,
+		Description: "Finish exploring — only when exploration is truly finished.",
+		InputSchema: object(map[string]interface{}{"summary": str("What the exploration found.")}, "summary"),
+	})
 }
 
 // legacyActionKey matches the pre-rename exploration action key used as a

@@ -124,7 +124,22 @@ func init() {
 		// through a forced tool. The MaaS wire drops ResponseFormat, as on
 		// Bedrock: callers parse those replies tolerantly either way.
 		SupportsStructuredOutput: true,
+		// Gemini is offered an agent loop's actions as tools: offered none,
+		// Gemini 4 Neon calls invented functions in exploration instead of
+		// writing the JSON action.
+		NativeActions: vertexNativeActions,
 	})
+}
+
+// vertexNativeActions is the ProviderMeta.NativeActions hook: every model on
+// the Gemini wire.
+func vertexNativeActions(model string) bool {
+	meta, ok := gollm.GetProviderMeta(providerName)
+	if !ok {
+		return false
+	}
+	wire, err := meta.ResolveWire(model, gollm.WireUnknown)
+	return err == nil && wire == gollm.WireGoogleNative
 }
 
 // vertexImageInput is the ProviderMeta.ImageInput hook. Images travel on a

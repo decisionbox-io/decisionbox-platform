@@ -381,6 +381,29 @@ type ProviderMeta struct {
 	// images on a tool result (ToolResult.Images) under the project's
 	// provider config. Callers use SupportsImages. Nil means never.
 	ImageInput func(model string, cfg ProviderConfig) bool `json:"-"`
+
+	// NativeActions, when non-nil, reports whether a model should be offered
+	// an agent loop's text actions (discovery exploration: query,
+	// lookup_schema, search_tables, done) as tools rather than asked to write
+	// them as JSON text. Set for models that, offered no tools, call
+	// functions anyway: Gemini 4 Neon answers a multi-turn exploration with
+	// invented function calls (MALFORMED_FUNCTION_CALL) most of the time, and
+	// offered the same actions as tools calls them cleanly. Callers use
+	// PrefersNativeActions. Nil means never.
+	NativeActions func(model string) bool `json:"-"`
+}
+
+// PrefersNativeActions reports whether (provider, model) should be offered an
+// agent loop's actions as tools (see ProviderMeta.NativeActions). False when
+// the provider is not registered, has no hook, or cannot carry tools.
+func PrefersNativeActions(providerName, model string) bool {
+	providersMu.RLock()
+	meta, ok := providerMeta[providerName]
+	providersMu.RUnlock()
+	if !ok || !meta.SupportsTools || meta.NativeActions == nil {
+		return false
+	}
+	return meta.NativeActions(model)
 }
 
 // FindModel returns the catalog entry whose ID or alias matches the
