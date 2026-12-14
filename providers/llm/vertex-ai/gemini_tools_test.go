@@ -342,7 +342,8 @@ func TestGemini_ThinkingLevel(t *testing.T) {
 		{"gemini-4-neon", gollm.ReasoningEffortMedium, "MEDIUM"},
 		{"gemini-4-hydrogen", gollm.ReasoningEffortHigh, "HIGH"},
 		{"gemini-4-hydrogen", gollm.ReasoningEffortOn, "HIGH"},
-		{"gemini-4-neon", "", "HIGH"},                      // the named deployment default
+		{"gemini-4-neon", "", ""},                          // no preference: the model's own default
+		{"gemini-4-carbon", "", ""},                        // (Carbon MEDIUM; HIGH outran its output on analysis)
 		{"gemini-2.5-pro", gollm.ReasoningEffortHigh, ""},  // takes a budget, not a level
 		{"gemini-9-preview", gollm.ReasoningEffortLow, ""}, // uncatalogued: nothing guessed
 	}
@@ -362,6 +363,19 @@ func TestGemini_ThinkingLevel(t *testing.T) {
 		if get(t, tc, "thinkingLevel") != c.want {
 			t.Errorf("%s/%q: thinkingLevel = %#v, want %s", c.model, c.effort, tc, c.want)
 		}
+	}
+}
+
+// An operator's LLM_REASONING_EFFORT still reaches a request that expresses
+// no preference.
+func TestGemini_ThinkingLevelHonoursTheDeploymentEffort(t *testing.T) {
+	t.Setenv(gollm.ReasoningEffortEnvVar, "low")
+	if got := geminiThinkingLevel("gemini-4-carbon", ""); got != "LOW" {
+		t.Errorf("level = %q, want LOW from %s", got, gollm.ReasoningEffortEnvVar)
+	}
+	t.Setenv(gollm.ReasoningEffortEnvVar, "")
+	if got := geminiThinkingLevel("gemini-4-carbon", ""); got != "" {
+		t.Errorf("level = %q, want the model default", got)
 	}
 }
 
@@ -435,8 +449,8 @@ func TestVertexMeta_DeclaresToolsAndStructuredOutput(t *testing.T) {
 			t.Errorf("%s: catalog row = %+v", id, e)
 		}
 	}
-	if got := meta.MaxOutputTokensFor("gemini-4-carbon"); got != 32768 {
-		t.Errorf("carbon output cap = %d, want 32768 (non-streaming)", got)
+	if got := meta.MaxOutputTokensFor("gemini-4-carbon"); got != 65536 {
+		t.Errorf("carbon output cap = %d, want 65536 (streamed)", got)
 	}
 }
 
@@ -453,5 +467,53 @@ func TestVertexNativeActions_GeminiWireOnly(t *testing.T) {
 		if got := gollm.PrefersNativeActions(providerName, model); got != want {
 			t.Errorf("PrefersNativeActions(vertex-ai, %q) = %v, want %v", model, got, want)
 		}
+	}
+}
+
+func TestGemini_StreamedReplyIsReassembled(t *testing.T) {
+	sse := "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"thinking...\",\"thought\":true}]}}]}\r\n\r\n" +
+		"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello \"}]}}],\"usageMetadata\":{\"promptTokenCount\":5}}\r\n\r\n" +
+		"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world\"},{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"Oslo\"}},\"thoughtSignature\":\"SIG\"}]}}]}\r\n\r\n" +
+		"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":7,\"thoughtsTokenCount\":3}}\r\n\r\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("alt") != "sse" || !strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+			t.Errorf("url = %s, want the streamed endpoint with alt=sse", r.URL)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(sse))
+	}))
+	t.Cleanup(srv.Close)
+	resp, err := newTestProviderWithURL(srv.URL, "gemini-4-carbon").Chat(context.Background(), gollm.ChatRequest{
+		Messages: []gollm.Message{{Role: "user", Content: "x"}}, Tools: []gollm.ToolDefinition{testWeatherTool},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "Hello world" {
+		t.Errorf("content = %q, want the text pieces joined without the thought", resp.Content)
+	}
+	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Signature != "SIG" || resp.ToolCalls[0].Input["city"] != "Oslo" {
+		t.Errorf("calls = %+v", resp.ToolCalls)
+	}
+	if resp.StopReason != "tool_use" {
+		t.Errorf("stop = %q", resp.StopReason)
+	}
+	if want := (gollm.Usage{InputTokens: 10, OutputTokens: 10, ReasoningTokens: 3}); resp.Usage != want {
+		t.Errorf("usage = %+v, want the last chunk's %+v", resp.Usage, want)
+	}
+}
+
+func TestGemini_StreamForms(t *testing.T) {
+	arr := `[{"candidates":[{"content":{"parts":[{"text":"a"}]}}]},{"candidates":[{"content":{"parts":[{"text":"b"}]},"finishReason":"MAX_TOKENS"}]}]`
+	r, err := geminiStreamResponse([]byte(arr))
+	if err != nil || len(r.Candidates) != 1 || len(r.Candidates[0].Content.Parts) != 2 || r.Candidates[0].FinishReason != "MAX_TOKENS" {
+		t.Errorf("array form: %+v, %v", r, err)
+	}
+	if _, err := geminiStreamResponse([]byte("data: {\"candidates\":[]}\n\ndata: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"quota\"}}\n\n")); err == nil || !strings.Contains(err.Error(), "RESOURCE_EXHAUSTED") {
+		t.Errorf("an error chunk must fail the reply: %v", err)
+	}
+	r, err = geminiStreamResponse(nil)
+	if err != nil || len(r.Candidates) != 0 {
+		t.Errorf("empty body: %+v, %v", r, err)
 	}
 }

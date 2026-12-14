@@ -1005,7 +1005,9 @@ func TestVertexAI_GeminiEndpointURL(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	expectedPath := "/v1/projects/test-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+	// The streamed endpoint (alt=sse): Gemini 4 Carbon caps a non-streaming
+	// request at 32,768 output tokens.
+	expectedPath := "/v1/projects/test-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent"
 	if capturedPath != expectedPath {
 		t.Errorf("path = %q, want %q", capturedPath, expectedPath)
 	}

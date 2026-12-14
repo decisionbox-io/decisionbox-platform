@@ -80,11 +80,11 @@ const (
 	haiku4Max  = 64000
 	geminiMax  = 65536
 
-	// Gemini 4 returns up to 65,536 tokens per request; Carbon stops at
-	// 32,768 on a non-streaming request, which is how this provider calls
-	// it (longer output needs the v1beta1 continuation token).
-	gemini4Max       = 65536
-	gemini4CarbonMax = 32768
+	// Gemini 4 returns up to 65,536 tokens per streamed request, thinking
+	// included, which is how this provider calls it (Carbon stops at 32,768
+	// on a non-streaming one; longer output needs the v1beta1 continuation
+	// token).
+	gemini4Max = 65536
 )
 
 // Context-window caps. Claude on Vertex inherits Anthropic's 200K
@@ -138,7 +138,7 @@ func buildVertexCatalog() []gollm.ModelEntry {
 			ID:               "gemini-4-carbon",
 			DisplayName:      "Gemini 4 Carbon (Vertex)",
 			Wire:             gollm.WireGoogleNative,
-			MaxOutputTokens:  gemini4CarbonMax,
+			MaxOutputTokens:  gemini4Max,
 			MaxInputTokens:   gemini4InputWindow,
 			Pricing:          gollm.TokenPricing{InputPerMillion: 4.0, OutputPerMillion: 20.0, CacheReadPerMillion: 0.20},
 			Reasoning:        true,

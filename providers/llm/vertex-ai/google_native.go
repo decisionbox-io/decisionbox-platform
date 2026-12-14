@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
@@ -67,10 +68,8 @@ func (p *VertexAIProvider) chatGoogleNative(ctx context.Context, req gollm.ChatR
 		body.GenerationConfig.ResponseMimeType = "application/json"
 		body.GenerationConfig.ResponseJSONSchema = rf.Schema
 	}
-	if geminiTakesThinkingLevel(req.Model) {
-		body.GenerationConfig.ThinkingConfig = &geminiThinkingConfig{
-			ThinkingLevel: strings.ToUpper(gollm.ResolveReasoningEffort(req.ReasoningEffort)),
-		}
+	if level := geminiThinkingLevel(req.Model, req.ReasoningEffort); level != "" {
+		body.GenerationConfig.ThinkingConfig = &geminiThinkingConfig{ThinkingLevel: level}
 	}
 
 	reqBody, err := json.Marshal(body)
@@ -87,8 +86,13 @@ func (p *VertexAIProvider) chatGoogleNative(ctx context.Context, req gollm.ChatR
 	} else {
 		host = fmt.Sprintf("%s-aiplatform.googleapis.com", p.location)
 	}
+	// The streaming endpoint, read to the end: Gemini 4 Carbon stops a
+	// non-streaming request at 32,768 output tokens, thinking included, which
+	// a large analysis prompt spends on thinking alone; streamed, every
+	// Gemini 4 model gets 65,536. The reply is the same response split into
+	// chunks (geminiStreamResponse puts them back together).
 	endpoint := fmt.Sprintf(
-		"https://%s/v1/projects/%s/locations/%s/publishers/google/models/%s:generateContent",
+		"https://%s/v1/projects/%s/locations/%s/publishers/google/models/%s:streamGenerateContent?alt=sse",
 		host, p.projectID, p.location, req.Model,
 	)
 
@@ -125,11 +129,84 @@ func (p *VertexAIProvider) chatGoogleNative(ctx context.Context, req gollm.ChatR
 		return nil, fmt.Errorf("vertex-ai/google-native: API error (status %d): %s", httpResp.StatusCode, string(respBody))
 	}
 
-	var geminiResp geminiResponse
-	if err := json.Unmarshal(respBody, &geminiResp); err != nil {
+	geminiResp, err := geminiStreamResponse(respBody)
+	if err != nil {
 		return nil, fmt.Errorf("vertex-ai/google-native: failed to parse response: %w", err)
 	}
-	return parseGeminiResponse(req, &geminiResp)
+	return parseGeminiResponse(req, geminiResp)
+}
+
+// geminiStreamResponse reassembles a streamGenerateContent reply into one
+// response. It takes the server-sent-events form (one `data: {…}` line per
+// chunk, what alt=sse returns), a JSON array of chunks, or a single response
+// object. Each chunk carries the next parts of the one candidate: text in
+// pieces, a function call whole with its thought signature on the same part.
+// The finish reason and the usage come with the last chunk; a later value
+// always wins. A chunk carrying an error object fails the whole reply.
+func geminiStreamResponse(body []byte) (*geminiResponse, error) {
+	var chunks []json.RawMessage
+	trimmed := bytes.TrimSpace(body)
+	switch {
+	case len(trimmed) == 0:
+		return &geminiResponse{}, nil
+	case trimmed[0] == '[':
+		if err := json.Unmarshal(trimmed, &chunks); err != nil {
+			return nil, err
+		}
+	case trimmed[0] == '{':
+		chunks = []json.RawMessage{trimmed}
+	default:
+		for _, line := range bytes.Split(trimmed, []byte("\n")) {
+			line = bytes.TrimSpace(line)
+			if !bytes.HasPrefix(line, []byte("data:")) {
+				continue
+			}
+			data := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+			if len(data) == 0 || string(data) == "[DONE]" {
+				continue
+			}
+			chunks = append(chunks, json.RawMessage(data))
+		}
+	}
+
+	out := &geminiResponse{}
+	for _, raw := range chunks {
+		var chunk struct {
+			geminiResponse
+			Error *struct {
+				Code    int    `json:"code"`
+				Status  string `json:"status"`
+				Message string `json:"message"`
+			} `json:"error,omitempty"`
+		}
+		if err := json.Unmarshal(raw, &chunk); err != nil {
+			return nil, err
+		}
+		if chunk.Error != nil {
+			return nil, fmt.Errorf("stream error (%d %s): %s", chunk.Error.Code, chunk.Error.Status, chunk.Error.Message)
+		}
+		if chunk.PromptFeedback != nil && chunk.PromptFeedback.BlockReason != "" {
+			out.PromptFeedback = chunk.PromptFeedback
+		}
+		if len(chunk.Candidates) > 0 {
+			c := chunk.Candidates[0]
+			if len(out.Candidates) == 0 {
+				out.Candidates = []geminiCandidate{{}}
+			}
+			acc := &out.Candidates[0]
+			acc.Content.Parts = append(acc.Content.Parts, c.Content.Parts...)
+			if c.Content.Role != "" {
+				acc.Content.Role = c.Content.Role
+			}
+			if c.FinishReason != "" {
+				acc.FinishReason = c.FinishReason
+			}
+		}
+		if chunk.UsageMetadata != (geminiUsage{}) {
+			out.UsageMetadata = chunk.UsageMetadata
+		}
+	}
+	return out, nil
 }
 
 // parseGeminiResponse turns a generateContent reply into the neutral
@@ -391,6 +468,26 @@ func geminiToolChoice(choice string) *geminiToolConfig {
 			Mode: "ANY", AllowedFunctionNames: []string{choice},
 		}}
 	}
+}
+
+// geminiThinkingLevel is the thinkingConfig.thinkingLevel to send, or "" to
+// leave the model at its own default.
+//
+// A request that expresses no preference sends nothing, unless the operator
+// set LLM_REASONING_EFFORT: the models' own defaults are sound (Carbon
+// MEDIUM, Neon and Hydrogen HIGH), and forcing HIGH on Carbon is not — on a
+// large analysis prompt it thought for 63,000 tokens and ran out of its
+// 65,536-token output before answering. "on" takes the deployment effort, a
+// named level is sent as is, and "off" is the lowest level, because thinking
+// cannot be switched off on these models.
+func geminiThinkingLevel(model, effort string) string {
+	if !geminiTakesThinkingLevel(model) {
+		return ""
+	}
+	if strings.TrimSpace(effort) == gollm.ReasoningEffortDefault && strings.TrimSpace(os.Getenv(gollm.ReasoningEffortEnvVar)) == "" {
+		return ""
+	}
+	return strings.ToUpper(gollm.ResolveReasoningEffort(effort))
 }
 
 // geminiTakesThinkingLevel reports whether the request should carry
