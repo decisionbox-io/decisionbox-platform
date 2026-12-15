@@ -188,4 +188,18 @@ describe('askErrorMessage', () => {
     const msg = askErrorMessage(e);
     expect(msg).toContain('could not answer');
   });
+
+  // The `/api/*` proxy answers its own failures in the API's shape
+  // (lib/proxyError.ts), and `proxy_upstream_unreachable` means no answer came
+  // back at all. It must not fall through to the generic copy: Ask records the
+  // turn in the session before it answers, so "try again" on a lost response
+  // is a duplicated question.
+  it('tells an Ask caller to check the conversation before re-asking when the proxy got no answer', () => {
+    const message = askErrorMessage(
+      new ApiError('no answer', 502, 'proxy_upstream_unreachable'),
+    );
+
+    expect(message).toContain('Check the conversation');
+    expect(message).not.toContain('Try again');
+  });
 });

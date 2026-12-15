@@ -1172,20 +1172,23 @@ func TestProjectsHandler_Delete_CompletesThroughAClientDisconnect(t *testing.T) 
 	secretsProv := &fakeProjectDeleterSecretProvider{}
 	h := NewProjectsHandler(repo, nil).WithDeleteCascadeDeps(dropper, secretsProv, nil)
 
-	// The client is already gone: exactly what net/http hands the handler
-	// after a disconnect.
-	gone, disconnect := context.WithCancel(context.Background())
-	disconnect()
-	req := httptest.NewRequest("DELETE", "/api/v1/projects/"+p.ID, nil).WithContext(gone)
+	// The client leaves DURING the delete, once the preflight has passed:
+	// the lookup and the indexing check run on the request's own context by
+	// design, so cancelling before them would test nothing but the preflight.
+	live, disconnect := context.WithCancel(context.Background())
+	defer disconnect()
+	dropper.onCall = disconnect
+	req := httptest.NewRequest("DELETE", "/api/v1/projects/"+p.ID, nil).WithContext(live)
 	req.SetPathValue("id", p.ID)
 	w := httptest.NewRecorder()
 	h.Delete(w, req)
 
 	if len(dropper.calls) != 1 {
-		t.Errorf("index drop ran %d times, want 1 — a disconnect must not skip it", len(dropper.calls))
+		t.Errorf("index drop ran %d times, want 1", len(dropper.calls))
 	}
+	// Both of these run after the client vanished.
 	if len(secretsProv.deleteCalled) != 1 {
-		t.Errorf("secret sweep ran %d times, want 1", len(secretsProv.deleteCalled))
+		t.Errorf("secret sweep ran %d times, want 1 — skipped by the disconnect", len(secretsProv.deleteCalled))
 	}
 	// The one that matters: without this the project row outlives the
 	// credentials and index that were just destroyed.

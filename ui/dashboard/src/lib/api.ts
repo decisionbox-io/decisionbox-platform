@@ -57,7 +57,11 @@ export type AskErrorCode =
   | 'llm_not_configured'
   | 'context_overflow'
   | 'llm_upstream'
-  | 'llm_synthesis_failed';
+  | 'llm_synthesis_failed'
+  // Not from the API: the `/api/*` proxy's own code for "no answer came back"
+  // (lib/proxyError.ts). Listed because Ask must not answer it with the
+  // generic "try again" — see the switch below.
+  | 'proxy_upstream_unreachable';
 
 /**
  * Maps an /ask error (typed ApiError or unknown) to the user-facing
@@ -94,6 +98,12 @@ export function askErrorMessage(err: unknown): string {
       return 'The LLM provider rejected the request. Try again in a moment; if it keeps happening, check your provider credentials and quota.';
     case 'llm_synthesis_failed':
       return 'The LLM provider failed to answer this question. Try again, or start a new chat.';
+    case 'proxy_upstream_unreachable':
+      // The one code here the API never sends: the proxy could not get an
+      // answer at all. It must not fall through to the generic copy, which
+      // says to try again — Ask records the turn in the session before it
+      // answers, so a lost response plus a retry is a duplicated question.
+      return 'The dashboard got no answer from the DecisionBox API, so this question may still have been recorded. Check the conversation above before asking it again.';
     default:
       return generic;
   }

@@ -108,11 +108,19 @@ type mockDropper struct {
 	// bounds the call rather than waiting it out. The context still wins:
 	// that is what is being asserted.
 	block time.Duration
+	// onCall fires as the drop begins, so a test can disconnect the client
+	// mid-delete rather than before it — the handler's preflight runs on the
+	// request's own context by design, so a request cancelled before it would
+	// never reach the destructive phase at all.
+	onCall func()
 }
 
 func (m *mockDropper) DropCollection(ctx context.Context, projectID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if m.onCall != nil {
+		m.onCall()
 	}
 	m.calls = append(m.calls, projectID)
 	if m.block > 0 {
