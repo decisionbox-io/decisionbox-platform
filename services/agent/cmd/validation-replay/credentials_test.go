@@ -242,7 +242,7 @@ func TestReplayOutputBudget_FollowsWhatTheEndpointReports(t *testing.T) {
 	budget := func(p *countingProvider, sp llmlayer.LayerSpec, configured int) int {
 		cfg := verifier.DefaultConfig()
 		cfg.Verifier.MaxOutputTokens = configured
-		cap, _ := replayModelCaps(context.Background(), p, sp)
+		cap, _, _ := replayModelCaps(context.Background(), p, sp)
 		cfg.ApplyModelOutputCaps(cap, 0)
 		return cfg.Verifier.MaxOutputTokens
 	}
@@ -303,14 +303,14 @@ func TestReplayModelCaps_CarriesLiveReasoning(t *testing.T) {
 
 	t.Run("a reporting endpoint's reasoning flag is carried", func(t *testing.T) {
 		p := &countingProvider{Provider: reportingProvider{out: 64000, reasoning: true}}
-		if _, reasoning := replayModelCaps(context.Background(), p, spec); !reasoning {
+		if _, reasoning, _ := replayModelCaps(context.Background(), p, spec); !reasoning {
 			t.Error("live reasoning was not carried through")
 		}
 	})
 
 	t.Run("an endpoint that cannot say reports nothing", func(t *testing.T) {
 		p := &countingProvider{Provider: stubProvider{}}
-		if _, reasoning := replayModelCaps(context.Background(), p, spec); reasoning {
+		if _, reasoning, _ := replayModelCaps(context.Background(), p, spec); reasoning {
 			t.Error("reasoning claimed for a provider that cannot answer")
 		}
 	})
@@ -328,14 +328,94 @@ func TestReplayModelCaps_ClampsTheOverrideToTheCatalogue(t *testing.T) {
 		Model:  "mistral.mistral-large-2407-v1:0",
 		Config: map[string]string{"max_output_tokens": "8000"},
 	}
-	catalogCap := gollm.GetMaxOutputTokens(spec.Provider, spec.Model)
-	if catalogCap <= 0 || catalogCap >= 8000 {
-		t.Skipf("premise: need a catalogued cap below the 8000 override, got %d", catalogCap)
+	// GetMaxOutputTokens answers with a provider- or package-level fallback
+	// for a model it has never heard of, so a positive result does not mean
+	// the fixture is catalogued — the premise has to be checked against the
+	// catalog entry itself, and a missing fixture is a failure rather than a
+	// skip.
+	meta, ok := gollm.GetProviderMeta(spec.Provider)
+	if !ok {
+		t.Fatalf("premise: provider %q is not registered", spec.Provider)
+	}
+	entry, found := meta.FindModel(spec.Model)
+	if !found || entry.MaxOutputTokens <= 0 {
+		t.Fatalf("premise: %q has no catalogued output cap; pick a fixture that does", spec.Model)
+	}
+	catalogCap := entry.MaxOutputTokens
+	if catalogCap >= 8000 {
+		t.Fatalf("premise: %q's cap is %d, which the 8000 override does not exceed; pick a smaller fixture", spec.Model, catalogCap)
 	}
 	// No live metadata (Bedrock does not report any), so the catalogue answers.
 	p := &countingProvider{Provider: stubProvider{}}
-	got, _ := replayModelCaps(context.Background(), p, spec)
+	got, _, source := replayModelCaps(context.Background(), p, spec)
 	if got != catalogCap {
 		t.Errorf("cap = %d, want the catalogue's %d — production would not ask for the 8000 override", got, catalogCap)
 	}
+	// The override did not lower this one (it is higher than the catalogue),
+	// so the catalogue is what set it and must be what is reported.
+	if source != capSourceCatalog {
+		t.Errorf("source = %q, want %q", source, capSourceCatalog)
+	}
+}
+
+// Where a cap came from is reported, not assumed. A guess from the registry's
+// generic default and a figure the endpoint actually stated are different
+// facts, and an operator reading a ceiling needs to know which one they have —
+// so this asserts the source out of replayModelCaps itself. The report tests
+// pass the string in, which would pass even if this function returned
+// `catalog` for everything.
+func TestReplayModelCaps_ReportsWhereTheCapCameFrom(t *testing.T) {
+	const catalogued = "mistral.mistral-large-2407-v1:0"
+	// Checked against the catalog ENTRY, not GetMaxOutputTokens, which
+	// answers with a fallback for a model it has never heard of — so a
+	// positive result proves nothing about the fixture. Same reason the
+	// clamp test above does it this way, and the repository's guide
+	// disallows skipping a unit test regardless.
+	meta, ok := gollm.GetProviderMeta("bedrock")
+	if !ok {
+		t.Fatal("premise: the bedrock provider is not registered")
+	}
+	entry, found := meta.FindModel(catalogued)
+	if !found || entry.MaxOutputTokens <= 0 {
+		t.Fatalf("premise: %q has no catalogued output cap; pick a fixture that does", catalogued)
+	}
+	catalogCap := entry.MaxOutputTokens
+
+	t.Run("a live reading wins and is named", func(t *testing.T) {
+		p := &countingProvider{Provider: reportingProvider{out: 9999}}
+		got, _, source := replayModelCaps(context.Background(), p,
+			llmlayer.LayerSpec{Provider: "bedrock", Model: catalogued})
+		if got != 9999 || source != capSourceLive {
+			t.Errorf("cap/source = %d/%q, want 9999/%q", got, source, capSourceLive)
+		}
+	})
+
+	t.Run("the catalogue answers when the endpoint cannot", func(t *testing.T) {
+		p := &countingProvider{Provider: stubProvider{}}
+		got, _, source := replayModelCaps(context.Background(), p,
+			llmlayer.LayerSpec{Provider: "bedrock", Model: catalogued})
+		if got != catalogCap || source != capSourceCatalog {
+			t.Errorf("cap/source = %d/%q, want %d/%q", got, source, catalogCap, capSourceCatalog)
+		}
+	})
+
+	t.Run("an uncatalogued model is a generic guess, and says so", func(t *testing.T) {
+		p := &countingProvider{Provider: stubProvider{}}
+		got, _, source := replayModelCaps(context.Background(), p,
+			llmlayer.LayerSpec{Provider: "bedrock", Model: "nobody-catalogued-this-alias"})
+		if source != capSourceGenericDefault {
+			t.Errorf("source = %q for an uncatalogued model, want %q (cap was %d)", source, capSourceGenericDefault, got)
+		}
+	})
+
+	t.Run("an override that lowers the cap is what binds", func(t *testing.T) {
+		p := &countingProvider{Provider: reportingProvider{out: 9999}}
+		got, _, source := replayModelCaps(context.Background(), p, llmlayer.LayerSpec{
+			Provider: "bedrock", Model: catalogued,
+			Config: map[string]string{"max_output_tokens": "1024"},
+		})
+		if got != 1024 || source != capSourceLayerOverride {
+			t.Errorf("cap/source = %d/%q, want 1024/%q", got, source, capSourceLayerOverride)
+		}
+	})
 }

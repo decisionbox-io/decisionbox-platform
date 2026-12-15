@@ -624,3 +624,26 @@ func TestForcedFinalIsNeverSqueezedBelowTheVerdictFloor(t *testing.T) {
 			forced, cfg.Refuter.MinOutputTokens, llm.maxSeen)
 	}
 }
+
+// OutputConstraint.String feeds a diagnostic that tells an operator which of
+// three settings to move, so a wrong or empty name costs them a deploy.
+func TestOutputConstraintString(t *testing.T) {
+	for _, c := range []struct {
+		in   OutputConstraint
+		want string
+	}{
+		{OutputBoundByOperator, "operator"},
+		{OutputBoundByEnvelope, "envelope"},
+		{OutputBoundByModel, "model"},
+	} {
+		if got := c.in.String(); got != c.want {
+			t.Errorf("OutputConstraint(%d).String() = %q, want %q", c.in, got, c.want)
+		}
+	}
+	// A value outside the set must not borrow one of the three names: a
+	// report that confidently blames the model for an unknown constraint is
+	// worse than one that admits it does not know.
+	if got := OutputConstraint(42).String(); got != "unknown(42)" {
+		t.Errorf("an out-of-range constraint rendered as %q", got)
+	}
+}
