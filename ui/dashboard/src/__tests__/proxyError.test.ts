@@ -12,7 +12,6 @@ import { NextRequest } from 'next/server';
 import { proxyApiRequest } from '@/lib/apiProxy';
 import { isDecodedTransferCoding, logSafe } from '@/lib/proxyRequest';
 import {
-  PROXY_ERROR_CODE_CLIENT_DISCONNECTED,
   PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING,
   PROXY_ERROR_CODE_INCOMPLETE_BODY,
   PROXY_ERROR_CODE_REQUEST_TOO_LARGE,
@@ -75,54 +74,6 @@ function startApi(): Promise<TestServer> {
   });
 }
 
-/**
- * An upstream that never answers, so a test can abandon a request while it is
- * still in flight. `received` resolves once the request has reached it;
- * `closedUnfinished` resolves true if that request's response closed before it
- * was written — which is what cancellation reaching the API looks like.
- */
-function startSlowApi(): Promise<
-  TestServer & { received: Promise<void>; closedUnfinished: Promise<boolean> }
-> {
-  return new Promise((resolve) => {
-    let markReceived: () => void = () => undefined;
-    const received = new Promise<void>((r) => {
-      markReceived = r;
-    });
-    let markClosed: (unfinished: boolean) => void = () => undefined;
-    const closedUnfinished = new Promise<boolean>((r) => {
-      markClosed = r;
-    });
-
-    const server = http.createServer((req, res) => {
-      req.on('error', () => undefined);
-      res.on('close', () => markClosed(!res.writableFinished));
-      markReceived();
-      // Never answers; the test cancels before any timeout would.
-    });
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      if (!addr || typeof addr === 'string') {
-        throw new Error('failed to start slow test API');
-      }
-      const started = {
-        port: addr.port,
-        bodyBytes: () => 0,
-        requestCount: () => 0,
-        received,
-        closedUnfinished,
-        close: () =>
-          new Promise<void>((done) => {
-            server.closeAllConnections();
-            server.close(() => done());
-          }),
-      };
-      openServers.push(started);
-      resolve(started);
-    });
-  });
-}
-
 /** A free port with nothing listening on it — a refused connection. */
 function closedPort(): Promise<number> {
   return new Promise((resolve) => {
@@ -164,14 +115,12 @@ function truncatedUpload(declaredLength: number, actual: Uint8Array): NextReques
 
 const originalApiUrl = process.env.API_URL;
 let consoleError: jest.SpyInstance;
-let consoleWarn: jest.SpyInstance;
 
 beforeEach(() => {
   // The middleware logs the cause of every proxy failure; silence it here so
   // the deliberate failures below don't bury the test output, and assert on
   // the spy where the log itself is the contract.
   consoleError = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-  consoleWarn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 
 afterEach(async () => {
@@ -179,7 +128,6 @@ afterEach(async () => {
     await openServers.pop()!.close();
   }
   consoleError.mockRestore();
-  consoleWarn.mockRestore();
   if (originalApiUrl === undefined) {
     delete process.env.API_URL;
   } else {
@@ -315,34 +263,6 @@ describe('the /api/* proxy', () => {
     expect(raw).not.toContain('127.0.0.1');
     expect(raw).not.toContain('fetch failed');
   });
-
-  it('cancels the upstream request when the client disconnects, and says so', async () => {
-    // Without the signal, a call the client abandoned ran to completion
-    // upstream with nobody left to read it. The hang-up must also not be
-    // logged as an API outage — that is the noise a real outage hides behind.
-    const api = await startSlowApi();
-    process.env.API_URL = `http://127.0.0.1:${api.port}`;
-
-    const client = new AbortController();
-    const pending = proxyApiRequest(
-      new NextRequest('http://dashboard.test/api/v1/slow', { signal: client.signal }),
-    );
-    await api.received;
-    client.abort();
-    const response = await pending;
-    const body = await response.json();
-
-    expect(response.status).toBe(499);
-    expect(body.code).toBe(PROXY_ERROR_CODE_CLIENT_DISCONNECTED);
-    // A disconnect is not a failure: console.error stays clean.
-    expect(consoleError).not.toHaveBeenCalled();
-    expect(consoleWarn).toHaveBeenCalledWith(
-      expect.stringContaining('the client disconnected'),
-    );
-    // The cancellation reached the API: its response closed before it was
-    // written, rather than the call running on with nobody to read it.
-    await expect(api.closedUnfinished).resolves.toBe(true);
-  }, 20_000);
 
   it('still proxies a successful request unchanged', async () => {
     const api = await startApi();

@@ -1756,10 +1756,11 @@ The dashboard serves `/api/*` by proxying it to the API ([Architecture](../conce
 | `413` | `proxy_request_too_large` | The request declared a `Content-Length` over the dashboard's [request body ceiling](configuration.md#dashboard). Refused by the proxy; the API was not contacted. |
 | `413` | `proxy_incomplete_body` | The request body did not reach the API in full: it declared a length it then did not deliver, or the client stopped sending part-way. |
 | `502` | `proxy_upstream_unreachable` | The proxy got no answer from the API — connection refused, DNS failure, a reset socket, or nothing within its 20-minute response timeout. |
-| `501` | `proxy_unsupported_transfer_coding` | The request's `Transfer-Encoding` names a coding the proxy cannot forward. Only `chunked` is supported; use `Content-Encoding` to compress a body. |
-| `499` | `proxy_client_disconnected` | The client went away before the API answered, so the proxy cancelled the upstream request. Not an IANA status; it is nginx's convention for this, and by definition no client receives it. |
+| `501` | `proxy_unsupported_transfer_coding` | The request's `Transfer-Encoding` names a coding the proxy cannot forward. Only `chunked` is supported — send the body uncompressed; nothing between the proxy and the API decompresses a request body, `Content-Encoding` included. |
 
 `details`, where present, carries the transport error code (`ECONNREFUSED`, `UND_ERR_SOCKET`, …) and never the underlying message, which can name the API's cluster-internal address.
+
+The proxy does not cancel an upstream request when the client disconnects ([#655](https://github.com/decisionbox-io/decisionbox-platform/issues/655)), so a request abandoned mid-flight still reaches the API in full and is carried out.
 
 A `502` does **not** mean the request was never carried out. A socket that drops after the API has committed a write is indistinguishable from one that never delivered the request, and the API writes before it answers — so a client that retries on a `502` can repeat a mutation the API already applied. Treat the outcome as unknown and check before resending a non-idempotent request.
 

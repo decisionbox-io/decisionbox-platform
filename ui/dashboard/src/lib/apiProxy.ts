@@ -6,7 +6,6 @@ import {
   type HeadersInit as UndiciHeadersInit,
 } from 'undici';
 import {
-  clientDisconnectedResponse,
   proxyErrorResponse,
   requestTooLargeResponse,
   unsupportedTransferCodingResponse,
@@ -124,27 +123,19 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
       body: (request.body ?? undefined) as unknown as UndiciBodyInit | undefined,
       duplex: 'half',
       dispatcher: longRunningProxy,
-      // Carry the client's cancellation through to the API. Without it an
-      // upload or a long call the client abandoned ran to completion upstream
-      // with nobody left to read it — measured at 30s on a request the client
-      // dropped after 3. It does not cut a legitimate long response: a 40s
-      // answer still arrives whole, which is what the 20-minute dispatcher
-      // above exists for.
-      signal: request.signal,
+      // The client's cancellation is deliberately NOT forwarded. Doing so
+      // leaves an abandoned upload running upstream with nobody to read it,
+      // which is a real cost — but net/http cancels a handler's context the
+      // moment its client disconnects, and several of this API's mutating
+      // handlers commit in steps that are not safe to interrupt: a re-index
+      // locks the project before its cleanup, a run cancellation kills the
+      // agent before recording it, a project update retires credentials after
+      // saving the configuration that stopped using them. Forwarding
+      // cancellation would make a closed browser tab decide where each of
+      // those stops. The handlers come first; see #655.
     });
   } catch (err) {
     const requestLine = logSafe(`${request.method} ${pathname}`);
-
-    // The client went away, so the signal above cancelled the upstream call
-    // rather than the API failing it. Nobody is left to read this response;
-    // what matters is that a hang-up is not written into the log as an API
-    // outage, which is the noise a real outage would then hide behind. 499 is
-    // nginx's "client closed request" — not an IANA status, but the
-    // conventional label for exactly this, and no client sees it.
-    if (request.signal.aborted) {
-      console.warn(`API proxy ${requestLine} cancelled: the client disconnected`);
-      return NextResponse.json(clientDisconnectedResponse().body, { status: 499 });
-    }
 
     // The client is told a code and nothing more, so this line is the only
     // record of why a proxied request failed. Keep it in the dashboard's logs.

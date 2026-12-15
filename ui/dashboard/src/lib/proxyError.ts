@@ -60,6 +60,10 @@ export const PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING =
  * tolerates a decode error would act on its defaults instead of failing.
  * Refused rather than mis-described. `501` is what RFC 9110 §15.6.2 gives a
  * recipient that does not implement a coding it was sent.
+ *
+ * The message says to send the body uncompressed, not to move the compression
+ * to `Content-Encoding`: nothing between here and the API decompresses a
+ * request body either, so that advice would only move the failure.
  */
 export function unsupportedTransferCodingResponse(): ProxyErrorResponse {
   return {
@@ -67,28 +71,8 @@ export function unsupportedTransferCodingResponse(): ProxyErrorResponse {
     body: {
       error:
         'This request uses a transfer coding the dashboard cannot forward. Only ' +
-        'chunked is supported; compress the body with Content-Encoding instead.',
+        'chunked is supported; send the body uncompressed.',
       code: PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING,
-    },
-  };
-}
-
-/** The client went away, so the request to the API was cancelled. */
-export const PROXY_ERROR_CODE_CLIENT_DISCONNECTED = 'proxy_client_disconnected';
-
-/**
- * The answer to a request the client abandoned.
- *
- * Carried for the shape's sake rather than for a reader: by the time this is
- * built the socket it would travel on is gone. It exists so the one path that
- * is nobody's fault is not logged and counted as an API that failed.
- */
-export function clientDisconnectedResponse(): ProxyErrorResponse {
-  return {
-    status: 499,
-    body: {
-      error: 'The client disconnected before the DecisionBox API answered.',
-      code: PROXY_ERROR_CODE_CLIENT_DISCONNECTED,
     },
   };
 }

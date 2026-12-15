@@ -1197,21 +1197,24 @@ func TestProjectsHandler_Delete_CompletesThroughAClientDisconnect(t *testing.T) 
 	}
 }
 
-// The detached phase is bounded: a backend that never answers must not pin the
-// goroutine, and the deadline is what the caller sees instead.
-func TestProjectsHandler_Delete_DetachedPhaseIsBounded(t *testing.T) {
+// Each step is bounded on its OWN deadline: a best-effort step that hangs must
+// not pin the goroutine, and must not spend the budget the mandatory Mongo
+// cascade needs. A shared deadline looked fine by elapsed time while leaving
+// the project row behind — which is the whole failure this detaching exists to
+// prevent.
+func TestProjectsHandler_Delete_ABestEffortStepCannotStarveTheCascade(t *testing.T) {
 	repo := newMockProjectRepo()
 	p := &models.Project{Name: "T", Domain: "gaming", Category: "match3"}
 	_ = repo.Create(context.Background(), p)
 
-	original := projectDeleteTimeout
-	projectDeleteTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { projectDeleteTimeout = original })
+	originalDrop := projectDropTimeout
+	projectDropTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { projectDropTimeout = originalDrop })
 
-	// A dropper that outlives the deadline: the handler must come back on
-	// the context's expiry rather than waiting it out.
+	// A dropper that outlives its own deadline by two orders of magnitude.
 	dropper := &mockDropper{block: 5 * time.Second}
-	h := NewProjectsHandler(repo, nil).WithDeleteCascadeDeps(dropper, nil, nil)
+	secretsProv := &fakeProjectDeleterSecretProvider{}
+	h := NewProjectsHandler(repo, nil).WithDeleteCascadeDeps(dropper, secretsProv, nil)
 
 	req := httptest.NewRequest("DELETE", "/api/v1/projects/"+p.ID, nil)
 	req.SetPathValue("id", p.ID)
@@ -1222,7 +1225,18 @@ func TestProjectsHandler_Delete_DetachedPhaseIsBounded(t *testing.T) {
 	elapsed := time.Since(start)
 
 	if elapsed > 2*time.Second {
-		t.Errorf("Delete took %s — the detached context is not bounded", elapsed)
+		t.Errorf("Delete took %s — the drop is not bounded", elapsed)
+	}
+	// The point of the test: everything after the hung step still ran on a
+	// usable context, so the project is actually gone.
+	if len(secretsProv.deleteCalled) != 1 {
+		t.Errorf("secret sweep ran %d times, want 1 — starved by the hung drop", len(secretsProv.deleteCalled))
+	}
+	if len(repo.cascadeCalls) != 1 || repo.cascadeCalls[0] != p.ID {
+		t.Errorf("DeleteCascade called with %v, want [%s] — the project row would be left behind", repo.cascadeCalls, p.ID)
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
 	}
 }
 
