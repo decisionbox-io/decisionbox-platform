@@ -53,6 +53,15 @@ export async function middleware(request: NextRequest) {
   const headers = new Headers(request.headers);
   // Remove host header (will be set by fetch to the target)
   headers.delete('host');
+  // `Expect: 100-continue` is an agreement between the client and whoever
+  // reads its body — here, this dashboard, whose HTTP server has already
+  // answered the continue and buffered the body. Forwarding the expectation
+  // asks the API to negotiate a handshake for a body that is about to be sent
+  // unconditionally, and undici refuses to send such a request at all
+  // (`UND_ERR_NOT_SUPPORTED`), so any client that negotiates 100-continue —
+  // curl does for a body over 1 MB, as do several SDKs — could not upload
+  // through the proxy whatever the size cap allowed.
+  headers.delete('expect');
 
   // undici's HeadersInit / BodyInit types are nominally distinct
   // from the global lib.dom equivalents even though they accept the

@@ -209,6 +209,26 @@ describe('the /api/* proxy on an upstream failure', () => {
     expect(forwarded).toBe(payload.length);
   });
 
+  it('proxies a client that negotiated 100-continue instead of refusing it', async () => {
+    const api = await startApi();
+    process.env.API_URL = `http://127.0.0.1:${api.port}`;
+
+    // `Expect: 100-continue` is settled with this dashboard before the
+    // middleware runs. Forwarded to the API it makes undici refuse the request
+    // outright (UND_ERR_NOT_SUPPORTED), which took out every upload from a
+    // client that negotiates one — curl does so for a body over 1 MB.
+    const upload = truncatedUpload(32, new Uint8Array(32));
+    upload.headers.set('expect', '100-continue');
+
+    const response = await middleware(upload);
+    const body = await response.json();
+
+    expect(consoleError).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(body).toEqual({ data: { ok: true } });
+    expect(api.bodyBytes()).toBe(32);
+  });
+
   it('leaves non-/api/ routes to the rest of the dashboard', async () => {
     process.env.API_URL = `http://127.0.0.1:${await closedPort()}`;
 
