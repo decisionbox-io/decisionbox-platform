@@ -9,7 +9,7 @@
 
 import http from 'node:http';
 import { NextRequest } from 'next/server';
-import { middleware } from '@/middleware';
+import { proxyApiRequest } from '@/lib/apiProxy';
 import {
   PROXY_ERROR_CODE_INCOMPLETE_BODY,
   PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
@@ -127,11 +127,11 @@ afterEach(async () => {
   }
 });
 
-describe('the /api/* proxy on an upstream failure', () => {
+describe('the /api/* proxy', () => {
   it('answers JSON, not Next.js’s plain-text 500, when the API is unreachable', async () => {
     process.env.API_URL = `http://127.0.0.1:${await closedPort()}`;
 
-    const response = await middleware(
+    const response = await proxyApiRequest(
       new NextRequest('http://dashboard.test/api/v1/projects'),
     );
 
@@ -153,7 +153,7 @@ describe('the /api/* proxy on an upstream failure', () => {
     // 64 bytes promised, 8 sent: undici aborts the upstream request with
     // UND_ERR_REQ_CONTENT_LENGTH_MISMATCH, which is what the dashboard logged
     // on every upload past the proxy's buffer cap.
-    const response = await middleware(
+    const response = await proxyApiRequest(
       truncatedUpload(64, new Uint8Array(8)),
     );
 
@@ -168,7 +168,7 @@ describe('the /api/* proxy on an upstream failure', () => {
     const port = await closedPort();
     process.env.API_URL = `http://127.0.0.1:${port}`;
 
-    const response = await middleware(
+    const response = await proxyApiRequest(
       new NextRequest('http://dashboard.test/api/v1/projects'),
     );
     const raw = await response.text();
@@ -185,7 +185,7 @@ describe('the /api/* proxy on an upstream failure', () => {
     const api = await startApi();
     process.env.API_URL = `http://127.0.0.1:${api.port}`;
 
-    const response = await middleware(
+    const response = await proxyApiRequest(
       new NextRequest('http://dashboard.test/api/v1/projects'),
     );
     const body = await response.json();
@@ -200,7 +200,7 @@ describe('the /api/* proxy on an upstream failure', () => {
     process.env.API_URL = `http://127.0.0.1:${api.port}`;
 
     const payload = new Uint8Array(4096).fill(7);
-    const response = await middleware(truncatedUpload(payload.length, payload));
+    const response = await proxyApiRequest(truncatedUpload(payload.length, payload));
     await response.text();
     const forwarded = api.bodyBytes();
 
@@ -220,24 +220,13 @@ describe('the /api/* proxy on an upstream failure', () => {
     const upload = truncatedUpload(32, new Uint8Array(32));
     upload.headers.set('expect', '100-continue');
 
-    const response = await middleware(upload);
+    const response = await proxyApiRequest(upload);
     const body = await response.json();
 
     expect(consoleError).not.toHaveBeenCalled();
     expect(response.status).toBe(200);
     expect(body).toEqual({ data: { ok: true } });
     expect(api.bodyBytes()).toBe(32);
-  });
-
-  it('leaves non-/api/ routes to the rest of the dashboard', async () => {
-    process.env.API_URL = `http://127.0.0.1:${await closedPort()}`;
-
-    const response = await middleware(new NextRequest('http://dashboard.test/health'));
-
-    // NextResponse.next() — the request is not proxied, so an unreachable API
-    // cannot turn a page route into a 502.
-    expect(response.status).toBe(200);
-    expect(response.headers.get('x-middleware-next')).toBe('1');
   });
 });
 

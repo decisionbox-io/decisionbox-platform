@@ -1,7 +1,7 @@
 /**
  * Error shaping for the dashboard's `/api/*` proxy.
  *
- * `src/middleware.ts` forwards every dashboard request to the API with undici.
+ * `lib/apiProxy.ts` forwards every dashboard request to the API with undici.
  * When that call rejects — the API is unreachable, the connection drops
  * mid-request, or the forwarded body did not match its declared
  * `Content-Length` — the rejection escapes the middleware and Next.js answers
@@ -10,10 +10,9 @@
  * (`services/api/internal/handler/response.go`), so a plain-text body reaches
  * the user as a bare "API error: 500" with nothing to act on.
  *
- * This module maps a thrown proxy error onto that same shape. It lives in
- * `lib/` rather than inside the middleware because a deployment may replace
- * `middleware.ts` with its own copy while still inheriting `lib/` — one
- * implementation, so the proxy answers the same way wherever it runs.
+ * This module maps a thrown proxy error onto that same shape. It is kept
+ * apart from the forwarding itself so a deployment that ships its own proxy
+ * can still answer in one voice — and so the mapping is testable on its own.
  */
 
 /** The API's error response shape, as `lib/api.ts` reads it back. */
