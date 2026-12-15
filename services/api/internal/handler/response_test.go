@@ -175,6 +175,22 @@ func TestDecodeOptionalJSON(t *testing.T) {
 			wantCode: http.StatusRequestEntityTooLarge,
 			wantBody: "exceeds the limit",
 		},
+		{
+			// The limit can also be met AFTER a complete value, where the
+			// trailing-value check does the reading. Same body, same answer:
+			// reporting it as "multiple JSON objects" would be wrong, and a
+			// different status from the same bytes with the padding in front.
+			name:     "the limit is still the limit when it is met past the value",
+			body:     `{}` + strings.Repeat(" ", optionalJSONBodyLimit),
+			wantCode: http.StatusRequestEntityTooLarge,
+			wantBody: "exceeds the limit",
+		},
+		{
+			name:   "trailing whitespace within the limit is not a second value",
+			body:   `{"slot":"llm"}` + strings.Repeat(" ", 16),
+			wantOK: true,
+			want:   selector{Slot: "llm"},
+		},
 	}
 
 	for _, tc := range cases {

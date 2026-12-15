@@ -104,13 +104,22 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, v interface{}) b
 	}
 
 	// Anything after the first value means the first was a prefix of something
-	// else, not the request the caller meant to send.
-	if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+	// else, not the request the caller meant to send. But "not io.EOF" is not
+	// the same as "there is another value": this read can fail on the body
+	// limit or the transport too, and reporting 65 KB of trailing whitespace
+	// as "multiple JSON objects" would be both wrong and a different status
+	// from the same body with the whitespace in front of it.
+	switch err := dec.Decode(new(json.RawMessage)); {
+	case errors.Is(err, io.EOF):
+		return true
+	case err == nil:
 		writeError(w, http.StatusBadRequest,
 			"invalid JSON: expected a single JSON object and nothing after it")
 		return false
+	default:
+		writeBodyError(w, err)
+		return false
 	}
-	return true
 }
 
 // writeBodyError answers a request whose body could not be read or parsed,

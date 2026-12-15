@@ -142,9 +142,24 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
         output_tokens: m.output_tokens,
         timestamp: m.created_at,
       })));
-    } catch {
-      startNewChat();
-      handleAsk(session.title);
+    } catch (err) {
+      // Opening a saved conversation is a READ. This used to fall through to
+      // `handleAsk(session.title)`, which asked the model the session's title
+      // as a brand-new question — a billable call nobody requested, from a
+      // click that meant "show me what I already asked". It is also the exact
+      // duplicate the proxy's unknown-outcome message sends people here to
+      // avoid: after a lost response, following that advice on a connection
+      // that is still intermittent would ask the question again.
+      //
+      // Say it did not load, and leave re-asking to the person.
+      setSessionId(null);
+      setMessages([{
+        question: session.title,
+        answer: askErrorMessage(err),
+        sources: [],
+        model: '',
+        timestamp: new Date().toISOString(),
+      }]);
     }
   };
 

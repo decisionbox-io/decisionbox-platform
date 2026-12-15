@@ -1201,6 +1201,39 @@ func TestProjectsHandler_Delete_CompletesThroughAClientDisconnect(t *testing.T) 
 	}
 }
 
+// The destructive phase is detached so a disconnect mid-delete cannot leave a
+// project half-removed — but a client that left BEFORE destruction began asked
+// for nothing to happen, and that is the answer it gets. A lookup can return
+// successfully on a context cancelled while it was decoding, so the boundary is
+// checked rather than inferred.
+func TestProjectsHandler_Delete_AbandonedBeforeItBeginsDestroysNothing(t *testing.T) {
+	repo := newMockProjectRepo()
+	p := &models.Project{Name: "T", Domain: "gaming", Category: "match3"}
+	_ = repo.Create(context.Background(), p)
+
+	dropper := &mockDropper{}
+	secretsProv := &fakeProjectDeleterSecretProvider{}
+	h := NewProjectsHandler(repo, nil).WithDeleteCascadeDeps(dropper, secretsProv, nil)
+
+	gone, disconnect := context.WithCancel(context.Background())
+	disconnect()
+	req := httptest.NewRequest("DELETE", "/api/v1/projects/"+p.ID, nil).WithContext(gone)
+	req.SetPathValue("id", p.ID)
+	w := httptest.NewRecorder()
+
+	h.Delete(w, req)
+
+	if len(dropper.calls) != 0 {
+		t.Errorf("index drop ran %d times, want 0 — destruction began for a client that had left", len(dropper.calls))
+	}
+	if len(secretsProv.deleteCalled) != 0 {
+		t.Errorf("secret sweep ran %d times, want 0", len(secretsProv.deleteCalled))
+	}
+	if len(repo.cascadeCalls) != 0 {
+		t.Errorf("DeleteCascade ran %d times, want 0", len(repo.cascadeCalls))
+	}
+}
+
 // Each step is bounded on its OWN deadline: a best-effort step that hangs must
 // not pin the goroutine, and must not spend the budget the mandatory Mongo
 // cascade needs. A shared deadline looked fine by elapsed time while leaving

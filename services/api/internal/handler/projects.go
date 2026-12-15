@@ -958,8 +958,16 @@ func (h *ProjectsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	// deadline so a wedged backend can neither pin the goroutine nor spend
 	// the budget a later step needs.
 	//
-	// The ordering check above deliberately stays on the request context:
-	// refusing to start is the right answer for a client that has left.
+	// The checks above deliberately stay on the request context: refusing to
+	// start is the right answer for a client that has left. Enforced here
+	// rather than trusted to them, because a lookup can return successfully on
+	// a context cancelled while it was decoding the document — so without this
+	// the boundary between "never started" and "finish what you started"
+	// depends on where in the driver the disconnect landed.
+	if err := r.Context().Err(); err != nil {
+		apilog.WithField("project_id", id).Info("Project delete abandoned before it began: client disconnected")
+		return
+	}
 	detached := context.WithoutCancel(r.Context())
 
 	// Drop Qdrant collection (best-effort). On failure we log and
