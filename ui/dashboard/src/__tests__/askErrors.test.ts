@@ -194,12 +194,15 @@ describe('askErrorMessage', () => {
   // back at all. It must not fall through to the generic copy: Ask records the
   // turn in the session before it answers, so "try again" on a lost response
   // is a duplicated question.
-  it('tells an Ask caller to check the conversation before re-asking when the proxy got no answer', () => {
+  it('sends an Ask caller to the saved history, not a retry, when the proxy got no answer', () => {
     const message = askErrorMessage(
       new ApiError('no answer', 502, 'proxy_upstream_unreachable'),
     );
 
-    expect(message).toContain('Check the conversation');
-    expect(message).not.toContain('Try again');
+    // The saved conversation, not the transcript on screen: a failed turn is
+    // appended locally and refreshes nothing, so the screen looks the same
+    // whether or not the question was recorded.
+    expect(message).toContain('Ask history');
+    expect(message).not.toMatch(/try again/i);
   });
 });

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/auth"
-	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -195,10 +194,9 @@ func (h *DiscoveriesHandler) TriggerDiscovery(w http.ResponseWriter, r *http.Req
 	// not the same as no body at all. Discarding the error silently dropped
 	// `areas`, `effort` and the step budget and started a full default
 	// discovery instead — a longer and more expensive run than the caller
-	// asked for, reported as a success. io.EOF is the decoder's absent-body
-	// signal and is the only error an optional body may produce.
-	if err := decodeJSON(r, &body); err != nil && !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	// asked for, reported as a success. See decodeOptionalJSON for what
+	// "optional" has to mean to be safe here.
+	if !decodeOptionalJSON(w, r, &body) {
 		return
 	}
 

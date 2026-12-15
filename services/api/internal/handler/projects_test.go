@@ -1096,6 +1096,7 @@ func (m *fakeProjectDeleterSecretProvider) Set(_ context.Context, _, _, _ string
 func (m *fakeProjectDeleterSecretProvider) List(_ context.Context, _ string) ([]secretsapi.SecretEntry, error) {
 	return nil, nil
 }
+
 // Honours cancellation the way a real secret store does; see the note on
 // mockProjectRepo.DeleteCascade.
 func (m *fakeProjectDeleterSecretProvider) DeleteAllForProject(ctx context.Context, projectID string) error {

@@ -103,7 +103,12 @@ export function askErrorMessage(err: unknown): string {
       // answer at all. It must not fall through to the generic copy, which
       // says to try again — Ask records the turn in the session before it
       // answers, so a lost response plus a retry is a duplicated question.
-      return 'The dashboard got no answer from the DecisionBox API, so this question may still have been recorded. Check the conversation above before asking it again.';
+      //
+      // It points at the saved history rather than the transcript on screen:
+      // ChatPanel appends a failed turn locally and refreshes nothing, so what
+      // the user is looking at reads identically whether the write landed or
+      // not. Only the stored conversation can answer that.
+      return 'The dashboard got no answer from the DecisionBox API, so this question may still have been recorded. Reopen this conversation from Ask history once the connection is back, rather than asking again now.';
     default:
       return generic;
   }
