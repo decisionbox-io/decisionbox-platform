@@ -1232,6 +1232,15 @@ func TestProjectsHandler_Delete_AbandonedBeforeItBeginsDestroysNothing(t *testin
 	if len(repo.cascadeCalls) != 0 {
 		t.Errorf("DeleteCascade ran %d times, want 0", len(repo.cascadeCalls))
 	}
+	// And it must not read as a success: a bare return leaves net/http to send
+	// 200, which a half-closed client would still read, and which the request
+	// log would record as a completed delete.
+	if w.Code == http.StatusOK {
+		t.Errorf("status = 200 — nothing was deleted, so this must not report success")
+	}
+	if w.Code != 499 {
+		t.Errorf("status = %d, want 499 (body=%s)", w.Code, w.Body.String())
+	}
 }
 
 // Each step is bounded on its OWN deadline: a best-effort step that hangs must

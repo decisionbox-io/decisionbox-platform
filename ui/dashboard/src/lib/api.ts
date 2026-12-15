@@ -114,6 +114,23 @@ export function askErrorMessage(err: unknown): string {
   }
 }
 
+/**
+ * The sentence shown when a SAVED conversation will not open.
+ *
+ * Separate from `askErrorMessage` because that one answers "your question
+ * could not be answered": it offers to try again, and for the proxy's
+ * `proxy_upstream_unreachable` it says the question may already have been
+ * recorded. Neither is true of a click that submitted nothing — a `404` here
+ * means the conversation is gone, not that asking again would help — and
+ * saying so would send the reader looking for a turn they never sent.
+ */
+export function askSessionLoadErrorMessage(err: unknown): string {
+  if (err instanceof ApiError && err.status === 404) {
+    return 'This conversation is no longer saved.';
+  }
+  return 'This conversation could not be loaded, and nothing was sent. Try opening it again.';
+}
+
 // A 401 response means this request is no longer authenticated — the session
 // (or its bearer) has expired or been revoked. The dashboard middleware is the
 // single authority on where an unauthenticated user should go (a login page, an

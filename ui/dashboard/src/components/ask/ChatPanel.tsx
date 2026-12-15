@@ -7,7 +7,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import CitationsFooter, { sourceHref } from '@/components/citations/CitationsFooter';
 import { CitationLink } from '@/components/citations/CitationLink';
-import { api, AskSession, SearchResultItem, SeedContext, askErrorMessage } from '@/lib/api';
+import { api, AskSession, SearchResultItem, SeedContext, askErrorMessage, askSessionLoadErrorMessage } from '@/lib/api';
 
 // ChatPanel is the single source of truth for the Ask conversation UI. It is
 // rendered full-bleed by the Ask page (showHistory) and inside the global chat
@@ -155,7 +155,7 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
       setSessionId(null);
       setMessages([{
         question: session.title,
-        answer: askErrorMessage(err),
+        answer: askSessionLoadErrorMessage(err),
         sources: [],
         model: '',
         timestamp: new Date().toISOString(),

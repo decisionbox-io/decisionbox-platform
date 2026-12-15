@@ -966,6 +966,13 @@ func (h *ProjectsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	// depends on where in the driver the disconnect landed.
 	if err := r.Context().Err(); err != nil {
 		apilog.WithField("project_id", id).Info("Project delete abandoned before it began: client disconnected")
+		// Written rather than returned bare: a bare return leaves net/http to
+		// send 200, so a client that only half-closed its write side would read
+		// success for a delete that never happened, and the request log would
+		// record one too. 499 is nginx's "client closed request" — not an IANA
+		// status, but the conventional label, and the one thing this is not is
+		// a success.
+		writeError(w, 499, "client disconnected before the delete began; nothing was deleted")
 		return
 	}
 	detached := context.WithoutCancel(r.Context())
