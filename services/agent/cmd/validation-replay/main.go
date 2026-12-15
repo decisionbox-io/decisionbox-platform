@@ -422,11 +422,15 @@ func replayModelCaps(ctx context.Context, p *countingProvider, spec llmlayer.Lay
 	// model whose catalog cap is 4,096 would have the replay ask for 8,000
 	// where production asks for 4,096, and collect a rejection for a run that
 	// succeeded.
+	//
+	// There is deliberately no "the lookup failed" arm: GetMaxOutputTokens
+	// cannot answer 0, since an unregistered provider, an unknown model and a
+	// provider carrying no default all fall through to the package default.
+	// capSourceNone is therefore only ever the value this function was never
+	// called to produce — a half that did not run and was never looked up.
 	base := gollm.GetMaxOutputTokens(spec.Provider, spec.Model)
 	source = capSourceCatalog
-	if base <= 0 {
-		source = capSourceNone
-	} else if !catalogedModel(spec.Provider, spec.Model) {
+	if !catalogedModel(spec.Provider, spec.Model) {
 		// The registry answers with a generic figure for a model it does not
 		// know, which is a guess and not this model's cap. Saying so is the
 		// difference between "the ceiling is what this model allows" and "the
