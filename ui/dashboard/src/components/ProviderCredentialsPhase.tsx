@@ -44,7 +44,7 @@ import { useRef, useState } from 'react';
 import { Alert, Button, Card, Group, Select, Stack, Text, Textarea } from '@mantine/core';
 import { IconAlertCircle } from '@tabler/icons-react';
 import { DynamicField as CatalogAwareField } from '@/components/common/LLMModelField';
-import { AuthMethod, ConfigField } from '@/lib/api';
+import { AuthMethod, ConfigField, credentialFieldFor } from '@/lib/api';
 
 /**
  * Minimal provider shape this component operates on. Both ProviderMeta
@@ -153,9 +153,10 @@ export function ProviderCredentialsPhase<P extends ProviderLike>({
   const selected = providers.find((p) => p.id === value.provider);
   const authMethods = selected?.auth_methods ?? [];
   const selectedMethod = authMethods.find((m) => m.id === value.authMethod);
-  // Each auth method declares at most one credential field today
-  // (api_key for direct providers, credentials_json for cloud blobs).
-  const credentialField = (selectedMethod?.fields ?? []).find((f) => f.type === 'credential');
+  // The one question, asked in one place: the save gates on the same answer,
+  // and an entry left waiting for a credential its method does not take has
+  // no way to stop waiting. See credentialFieldFor.
+  const credentialField = credentialFieldFor(selected, value.authMethod);
   // Non-credential auth-method fields (role_arn, external_id, …) render
   // alongside the credential input.
   const nonCredentialAuthFields = (selectedMethod?.fields ?? []).filter((f) => f.type !== 'credential');

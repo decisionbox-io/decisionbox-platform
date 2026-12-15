@@ -130,3 +130,37 @@ func TestResolveModelBudget_OutputOverrideCapsLive(t *testing.T) {
 		t.Fatalf("operator output override must cap live: outCap=%d, want 32768", outCap)
 	}
 }
+
+// A gateway route annotated for an older, smaller Qwen deployment must not
+// budget the run below the Qwen floor.
+func TestResolveModelBudget_QwenLiveWindowRaisedToFloor(t *testing.T) {
+	p := &fakeResolverProvider{caps: gollm.ModelCapabilities{MaxInputTokens: 32768, MaxOutputTokens: 8192}}
+	window, _, _ := resolveModelBudget(context.Background(), p, unregistered, "qwen3.5-27b", nil, 0)
+	if window != gollm.QwenMinInputWindow {
+		t.Fatalf("qwen live window must be raised to the floor: window=%d, want %d", window, gollm.QwenMinInputWindow)
+	}
+}
+
+// The floor never overrides what describes the endpoint itself: the
+// operator's number, or a window learned from a real overflow.
+func TestResolveModelBudget_QwenFloorYieldsToOperatorAndCalibration(t *testing.T) {
+	p := &fakeResolverProvider{caps: gollm.ModelCapabilities{MaxInputTokens: 32768}}
+	cfg := gollm.ProviderConfig{gollm.MaxInputTokensKey: "65536"}
+	if window, _, _ := resolveModelBudget(context.Background(), p, unregistered, "qwen3.5-27b", cfg, 0); window != 65536 {
+		t.Fatalf("operator override caps the floor: window=%d, want 65536", window)
+	}
+	if window, _, _ := resolveModelBudget(context.Background(), p, unregistered, "qwen3.5-27b", nil, 40000); window != 40000 {
+		t.Fatalf("persisted calibration caps the floor: window=%d, want 40000", window)
+	}
+	if window, _, _ := resolveModelBudget(context.Background(), plainProvider{}, unregistered, "qwen3.5-27b", gollm.ProviderConfig{gollm.MaxInputTokensKey: "32768"}, 0); window != 32768 {
+		t.Fatalf("operator override stands: window=%d, want 32768", window)
+	}
+}
+
+// Other models are unaffected.
+func TestResolveModelBudget_NonQwenLiveWindowNotFloored(t *testing.T) {
+	p := &fakeResolverProvider{caps: gollm.ModelCapabilities{MaxInputTokens: 32768}}
+	if window, _, _ := resolveModelBudget(context.Background(), p, unregistered, "m", nil, 0); window != 32768 {
+		t.Fatalf("non-qwen live window must stand: window=%d, want 32768", window)
+	}
+}

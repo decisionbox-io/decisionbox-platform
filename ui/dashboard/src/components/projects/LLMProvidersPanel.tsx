@@ -24,18 +24,21 @@
 
 import { useState } from 'react';
 import {
-  ActionIcon, Alert, Badge, Button, Card, Group, Stack, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Badge, Button, Card, Divider, Group, Stack, Text, TextInput,
+  Tooltip,
 } from '@mantine/core';
 import { IconAlertCircle, IconPlus, IconShieldCheck, IconTrash } from '@tabler/icons-react';
 import {
   api, DEFAULT_LLM_PROVIDER_ID, LayerModel, LLMProviderEntry, LiveModel,
   llmEntryDisplayName, llmProviderIdFromName,
-  ProviderMeta, SecretEntryResponse, isValidLLMProviderId, llmProviderSecretKey,
+  ProviderMeta, SecretEntryResponse, credentialFieldFor, isValidLLMProviderId,
+  llmProviderSecretKey,
 } from '@/lib/api';
 import {
   CredentialsPhaseValue, ProviderCredentialsPhase, emptyCredentials,
 } from '@/components/ProviderCredentialsPhase';
-import { TestConnectionButton } from './WarehouseConfigPanel';
+import { DefaultLayerModel } from './DefaultLayerModel';
+import { UseLiveLayerModels } from './useLiveLayerModels';
 
 /**
  * Config keys that describe the MODEL rather than the connection, and so
@@ -182,11 +185,20 @@ export function connectionKeyFor(
   return `${entry.id}\u0000${entry.provider ?? ''}\u0000${stable}`;
 }
 
-/** Secret writes for the entries whose credential the user just typed. */
-export function pendingCredentialWrites(forms: ProviderEntryForm[]): { key: string; value: string }[] {
+/**
+ * Secret writes for the entries whose credential the user just typed.
+ *
+ * Carries the ENTRY id as well as the secret key, because a caller has to
+ * know which connection each write belongs to: one that fails leaves its
+ * connection holding a key that does not match its host, and that is tracked
+ * per entry.
+ */
+export function pendingCredentialWrites(
+  forms: ProviderEntryForm[],
+): { id: string; key: string; value: string }[] {
   return forms
     .filter((f) => f.apiKey)
-    .map((f) => ({ key: llmProviderSecretKey(f.id), value: f.apiKey }));
+    .map((f) => ({ id: f.id, key: llmProviderSecretKey(f.id), value: f.apiKey }));
 }
 
 export interface LLMProvidersPanelProps {
@@ -211,12 +223,44 @@ export interface LLMProvidersPanelProps {
    * connection the server has not been given yet — and cannot offer them for
    * a connection that has since changed again.
    */
-  onModelsDiscovered?: (connectionKey: string, models: LiveModel[]) => void;
+  onModelsDiscovered?: (connectionKey: string, models: LiveModel[], generation?: string) => void;
+  /**
+   * The credential-draft generation to stamp a check with, so a late answer
+   * from a draft the user has since abandoned or replaced is dropped rather
+   * than repopulating the pickers.
+   */
+  credentialGeneration?: string;
+  /**
+   * The DEFAULT pair, edited on the reserved entry's card.
+   *
+   * Passed in rather than owned here because it is a layer ROW, which the
+   * per-layer tab also edits — one state owner, two surfaces, the same
+   * arrangement the entries themselves already have.
+   *
+   * All three together or none: without them the card renders the connection
+   * alone, which is what a host that puts the default model somewhere else
+   * wants.
+   */
+  defaultModel?: LayerModel;
+  onDefaultModelChange?: (next: LayerModel) => void;
+  /** The shared model-list instance — see DefaultLayerModelProps.live. */
+  live?: UseLiveLayerModels;
+  /**
+   * Entry ids whose credential write has not landed.
+   *
+   * Their connection IS stored — so with the credential field empty this
+   * card would otherwise check it through the entry, server-side, with the
+   * credential the server still holds. For a connection that was just
+   * repointed that is the previous host's key, sent to the new host. The
+   * check is withheld until the replacement lands.
+   */
+  credentialsPending?: string[];
 }
 
 export function LLMProvidersPanel({
   projectId, providers, value, onChange, secrets, layersByProviderId, savedIds,
-  savedEntries, onModelsDiscovered,
+  savedEntries, onModelsDiscovered, defaultModel, onDefaultModelChange, live,
+  credentialsPending, credentialGeneration,
 }: LLMProvidersPanelProps) {
   const [liveModels, setLiveModels] = useState<Record<string, LiveModel[] | null>>({});
 
@@ -243,6 +287,14 @@ export function LLMProvidersPanel({
    */
   const setName = (index: number, label: string) => {
     const form = value[index];
+    // A SAVED entry's id never moves: renaming must not take the credential
+    // out from under it, or leave the layer rows pointing at nothing.
+    //
+    // Nothing else needs asking. A reserved id cannot reach this function —
+    // #581 took the name field off the reserved card, and the only other
+    // card carrying a reserved id comes from a stored entry, so it returns
+    // here. And no new entry can hold one: llmProviderIdFromName keeps every
+    // reserved id out of reach however the name is spelled.
     if (!form.isNew) {
       update(index, { label });
       return;
@@ -271,15 +323,31 @@ export function LLMProvidersPanel({
       </Stack>
 
       {value.map((form, index) => {
-        const meta = providers.find((p) => p.id === form.provider) || null;
         const inUseBy = layersByProviderId[form.id] || [];
-        // The RESERVED default entry, which is always one the server sent:
-        // its id is fixed and it cannot be removed. A new card whose id the
-        // user has typed as "default" is not that entry — treating it as one
-        // took away both the id field and the remove button the moment the
-        // word was complete, while duplicate-id validation blocked the save,
-        // leaving a reload as the only way out and every other edit lost.
-        const isDefault = form.id === DEFAULT_LLM_PROVIDER_ID && !form.isNew;
+        // The RESERVED default entry: its id is fixed, so it has no name of
+        // its own to edit and it cannot be removed.
+        //
+        // The id ALONE decides that, and deliberately — a form cannot hold
+        // this id by accident. The only two things that produce one are
+        // entryFormsFrom, for the slot itself, and llmProviderIdFromName,
+        // which keeps every reserved id out of reach however the user spells
+        // it. An earlier reading also required the entry to be SAVED, from
+        // when the id was a field the user typed; once it became derived,
+        // that clause only ever excluded the one entry it was protecting —
+        // the blank slot entryFormsFrom unshifts for a project with no
+        // llm_providers, which is every project arriving at this screen for
+        // the first time. It was handed a name field, so naming it moved its
+        // id off `default`; and a remove button, so deleting it dropped the
+        // slot entirely. Either way the save gate — which requires an entry
+        // whose id is exactly `default` — then refused, and nothing in the
+        // form could put the id back, so the credential just typed was lost
+        // with the reload that was the only way out.
+        const isDefault = form.id === DEFAULT_LLM_PROVIDER_ID;
+        //
+        // #604 gave this card the DEFAULT PAIR as well, so the same clause
+        // was hiding the default-model editor on exactly that blank slot —
+        // and, keyed separately on the remove button, let the slot be
+        // deleted and the editor go with it. One predicate, three controls.
         const secretKey = llmProviderSecretKey(form.id);
         const savedSecret = secrets.find((s) => s.key === secretKey);
         const idInvalid = !isValidLLMProviderId(form.id);
@@ -374,6 +442,15 @@ export function LLMProvidersPanel({
                 </Group>
               )}
 
+              {credentialsPending?.includes(form.id) && (
+                <Alert color="orange" icon={<IconAlertCircle size={16} />}>
+                  This connection is saved but its credential is not. Type it
+                  again and press <b>Save LLM configuration</b> — until it
+                  lands, the connection is not checked and no layer can be
+                  saved against it.
+                </Alert>
+              )}
+
               <ProviderCredentialsPhase<ProviderMeta>
                 providers={providers}
                 label="Provider"
@@ -389,7 +466,10 @@ export function LLMProvidersPanel({
                 // blank here — without this the button stayed disabled and a
                 // saved secondary connection could not be checked at all
                 // without re-entering its secret.
-                hasStoredCredential={Boolean(savedSecret)}
+                // Not while a replacement is pending: the stored credential
+                // is the one this save is replacing, and offering a check
+                // that uses it would send it to the host just stored.
+                hasStoredCredential={Boolean(savedSecret) && !credentialsPending?.includes(form.id)}
                 onLoad={async (cfg) => {
                   // Which endpoint this check actually exercises matters, and
                   // the two routes answer different questions:
@@ -418,21 +498,82 @@ export function LLMProvidersPanel({
                   // against Ollama. It is also the only route that can
                   // reach the new endpoint at all: the stored key belongs
                   // to the provider the user just left, and is not sent.
+                  // Stamped with the draft this check belongs to. The
+                  // request outlives the field: clearing the key drops the
+                  // cached list, but an answer already on its way landed
+                  // afterwards and put it back.
+                  const startedAt = credentialGeneration;
                   const typedCredential = Boolean(cfg['api_key'] || cfg['credentials_json']);
                   const [formEntry] = entriesFrom([form]);
                   const savedEntry = savedEntries?.find((e) => e.id === form.id);
                   const edited = Boolean(formEntry && savedEntry
                     && connectionKeyFor(formEntry) !== connectionKeyFor(savedEntry));
-                  const inFlight = form.isNew || !savedIds.includes(form.id) || typedCredential || edited;
+                  // A pending credential forces the IN-FLIGHT route and, with
+                  // nothing typed, refuses.
+                  //
+                  // Only the stored-entry route is unsafe: it asks the server,
+                  // which uses the credential it HOLDS — on a connection whose
+                  // replacement has not landed, the previous host's key sent to
+                  // the newly stored host. The draft route reads no stored
+                  // credential at all, so blocking it only stranded the
+                  // recovery: an operator switching provider to get out of the
+                  // mess could not discover a model, and Save needs one.
+                  //
+                  // And only where this draft actually TAKES a key. A slot
+                  // whose failed write was followed by a switch to Ollama —
+                  // or to IAM Role — has no credential field to type into,
+                  // and the draft route reads no stored secret, so the check
+                  // it would make is the honest one. Refusing it stranded
+                  // the recovery twice over: switching provider also clears
+                  // the model, and Save needs one.
+                  const pending = Boolean(credentialsPending?.includes(form.id));
+                  const takesKey = Boolean(credentialFieldFor(
+                    providers.find((p) => p.id === form.provider), form.authMethod,
+                  ));
+                  if (pending && takesKey && !typedCredential) {
+                    return {
+                      ok: true,
+                      liveError: 'This connection\u2019s credential has not been saved yet. '
+                        + 'Type it here to check the connection, then press Save LLM configuration.',
+                    };
+                  }
+                  const inFlight = form.isNew || !savedIds.includes(form.id) || typedCredential || edited || pending;
                   try {
-                    const resp = inFlight
-                      ? await api.listLiveLLMModels(form.provider, cfg)
-                      : await api.listLiveLLMModelsForProvider(projectId, { provider_id: form.id });
+                    // The STORED-entry route goes through the shared
+                    // model-list instance, which owns that cache and its own
+                    // staleness guard. Asking the endpoint here instead
+                    // filed the answer as a draft DISCOVERY — and once a
+                    // discovery stopped outranking the stored cache, a
+                    // successful check on a saved connection updated nothing
+                    // the picker reads: a fresh result reported beside a
+                    // stale list.
+                    if (!inFlight && live) {
+                      const answer = await live.reloadModelsFor(form.id);
+                      setLiveModels((prev) => ({ ...prev, [form.id]: answer?.models ?? [] }));
+                      // requestError first: the request failed, which is a
+                      // different thing from the endpoint answering with no
+                      // models, and reporting neither made a failed check
+                      // read as a successful one.
+                      return { ok: true, liveError: answer?.requestError ?? answer?.liveError };
+                    }
+                    if (!inFlight) {
+                      // No shared instance: this card is being rendered on
+                      // its own, so its own state is the only thing reading
+                      // the answer and there is no cache to update.
+                      const stored = await api.listLiveLLMModelsForProvider(
+                        projectId, { provider_id: form.id },
+                      );
+                      setLiveModels((prev) => ({ ...prev, [form.id]: stored.models }));
+                      return { ok: true, liveError: stored.live_error };
+                    }
+                    const resp = await api.listLiveLLMModels(form.provider, cfg);
                     setLiveModels((prev) => ({ ...prev, [form.id]: resp.models }));
                     // Keyed by the connection that was actually checked —
                     // `form` is this render's, so an edit made while the
-                    // request was in flight cannot relabel the answer.
-                    if (formEntry) onModelsDiscovered?.(connectionKeyFor(formEntry), resp.models);
+                    // request was in flight cannot relabel the answer. Only
+                    // the DRAFT route files one: its answer is about the
+                    // form, which is what the server has not got.
+                    if (formEntry) onModelsDiscovered?.(connectionKeyFor(formEntry), resp.models, startedAt);
                     return { ok: true, liveError: resp.live_error };
                   } catch (e: unknown) {
                     setLiveModels((prev) => ({ ...prev, [form.id]: null }));
@@ -442,21 +583,36 @@ export function LLMProvidersPanel({
               >
                 <Text size="xs" c="dimmed">
                   {(liveModels[form.id]?.length ?? 0) > 0
-                    ? `${liveModels[form.id]!.length} models reachable on this connection. Pick which layers use them under Models.`
-                    : 'Models are chosen per layer under Models.'}
+                    ? `${liveModels[form.id]!.length} models reachable on this connection.`
+                    : 'A layer that wants a different model gets one under Per-layer models.'}
                 </Text>
-                {/*
-                  * target="llm" tests the project's DEFAULT layer, which is
-                  * only this card's own connection on the reserved entry. On
-                  * a secondary card it reported the default provider's
-                  * result, so a broken secondary looked healthy. Checking a
-                  * secondary entry is what "Check connection" above does —
-                  * through the entry, by id.
-                  */}
-                {meta && form.id === DEFAULT_LLM_PROVIDER_ID && savedIds.includes(form.id) && (
-                  <TestConnectionButton projectId={projectId} target="llm" />
-                )}
               </ProviderCredentialsPhase>
+
+              {/*
+                * The DEFAULT pair, on the reserved card only. A secondary
+                * entry has no default model: it exists to be named by a
+                * layer's own row, and the API refuses a default row that
+                * points anywhere but the reserved entry.
+                *
+                * Below the credentials phase rather than inside it, so the
+                * model is chosen after the connection has been checked —
+                * which is also the order that makes the discovered list
+                * available to the picker.
+                */}
+              {isDefault && defaultModel && onDefaultModelChange && live && (
+                <>
+                  <Divider />
+                  <DefaultLayerModel
+                    projectId={projectId}
+                    entry={entriesFrom([form])[0]}
+                    providers={providers}
+                    row={defaultModel}
+                    onChange={onDefaultModelChange}
+                    live={live}
+                    entryUnsaved={!savedIds.includes(form.id)}
+                  />
+                </>
+              )}
             </Stack>
           </Card>
         );

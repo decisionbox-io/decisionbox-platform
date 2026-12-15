@@ -217,6 +217,22 @@ type ModelEntry struct {
 	// a short task such as a table description gets a plain, fast answer, so
 	// the blurb generator accepts the model. Meaningful only with Reasoning.
 	AdaptiveThinking bool
+
+	// ThinkingOff is the value of the Anthropic `thinking.type` field that
+	// switches this model's thinking off ("disabled" on Claude Haiku 5.5).
+	// A request asking for ReasoningEffortOff then gets it, instead of the
+	// lowest effort: a short task such as question help in Ask answers in
+	// about a second rather than thinking first. Empty: the model cannot be
+	// told not to think, and "off" is sent as the lowest effort
+	// (ResolveReasoningEffort). The value is per model, not per family —
+	// Sonnet 5.5 rejects "disabled".
+	ThinkingOff string
+
+	// ImageInput declares that the model accepts images in a request.
+	// Read by the ImageInput hook of providers whose wire does not decide
+	// it on its own (the OpenAI-compatible wire, where a text-only model
+	// rejects image parts). Default false: unknown means no.
+	ImageInput bool
 }
 
 // matches reports whether id resolves to this entry. Exact,
@@ -360,6 +376,11 @@ type ProviderMeta struct {
 	// encoding, etc.) resolves at runtime when the saved model matches
 	// an alias of a catalog entry.
 	PreferLiveModelID bool `json:"-"`
+
+	// ImageInput, when non-nil, reports whether a model can be shown
+	// images on a tool result (ToolResult.Images) under the project's
+	// provider config. Callers use SupportsImages. Nil means never.
+	ImageInput func(model string, cfg ProviderConfig) bool `json:"-"`
 }
 
 // FindModel returns the catalog entry whose ID or alias matches the
@@ -461,6 +482,13 @@ func (m ProviderMeta) EncodingFor(model string) string {
 		return e.Encoding
 	}
 	return ""
+}
+
+// ImageInputFor reports the catalog's ImageInput for the given model; false
+// when the model is not catalogued.
+func (m ProviderMeta) ImageInputFor(model string) bool {
+	e, ok := m.FindModel(model)
+	return ok && e.ImageInput
 }
 
 // PricingFor returns the entry's pricing and ok=true when the model
@@ -740,14 +768,16 @@ func GetMaxOutputTokens(providerName, model string) int {
 //  1. ProviderMeta.MaxInputTokensFor — catalog (ID + aliases) →
 //     ProviderMeta DefaultMaxInputTokens → package DefaultMaxInputTokens.
 //  2. Package DefaultMaxInputTokens fallback (provider not registered).
+//
+// The result is raised to the model family's floor (FloorInputWindow).
 func GetMaxInputTokens(providerName, model string) int {
 	providersMu.RLock()
 	meta, ok := providerMeta[providerName]
 	providersMu.RUnlock()
 	if !ok {
-		return DefaultMaxInputTokens
+		return FloorInputWindow(providerName, model, DefaultMaxInputTokens)
 	}
-	return meta.MaxInputTokensFor(model)
+	return FloorInputWindow(providerName, model, meta.MaxInputTokensFor(model))
 }
 
 // GetEncoding returns the BPE encoding name declared for a
@@ -785,6 +815,23 @@ func IsReasoningModel(providerName, model string) bool {
 	return e.Reasoning
 }
 
+// ThinkingOffType returns the `thinking.type` value that switches thinking
+// off for (provider, model), or "" when the model has none or is not
+// catalogued (see ModelEntry.ThinkingOff).
+func ThinkingOffType(providerName, model string) string {
+	providersMu.RLock()
+	meta, ok := providerMeta[providerName]
+	providersMu.RUnlock()
+	if !ok {
+		return ""
+	}
+	e, ok := meta.FindModel(model)
+	if !ok {
+		return ""
+	}
+	return e.ThinkingOff
+}
+
 // IsAdaptiveThinkingModel reports whether the catalog row for (provider,
 // model) declares that the model thinks only when a request needs it. False
 // when the provider is not registered or the model is not catalogued.
@@ -800,6 +847,74 @@ func IsAdaptiveThinkingModel(providerName, model string) bool {
 		return false
 	}
 	return e.AdaptiveThinking
+}
+
+// SupportsImages reports whether (provider, model) can be shown images on a
+// tool result (ToolResult.Images) under cfg, the project's provider config.
+// False when the provider is not registered or does not declare
+// ImageInput, and whenever ImageInput cannot tell: an image sent to a model
+// that cannot take one fails the whole request.
+//
+// cfg[ImageInputKey] overrides the provider's answer for a registered
+// provider: "true" forces on, "false" forces off, anything else defers.
+// It exists for the model DecisionBox cannot classify — a gateway alias or
+// a proxied vision model — where only the operator knows.
+func SupportsImages(providerName, model string, cfg ProviderConfig) bool {
+	providersMu.RLock()
+	meta, ok := providerMeta[providerName]
+	providersMu.RUnlock()
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg[ImageInputKey])) {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	if meta.ImageInput == nil {
+		return false
+	}
+	return meta.ImageInput(model, cfg)
+}
+
+// SupportsImagesReported is SupportsImages for a model whose upstream also
+// reported whether it takes images (a managed gateway's alias, which the
+// catalog cannot see through). The image_input override still decides when
+// set; otherwise either the catalog or the upstream saying yes is enough.
+func SupportsImagesReported(providerName, model string, cfg ProviderConfig, reported bool) bool {
+	switch strings.ToLower(strings.TrimSpace(cfg[ImageInputKey])) {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	return reported || SupportsImages(providerName, model, cfg)
+}
+
+// ImageInputKey is the project-config key that overrides SupportsImages:
+// "true" or "false"; absent or anything else leaves the provider's own
+// answer. Stored in project.LLM.Config.
+const ImageInputKey = "image_input"
+
+// ImageInputConfigFields returns the dashboard config field for the
+// ImageInputKey override. Providers whose models cannot all be classified
+// from the catalog (OpenAI-compatible endpoints, proxies) append it to
+// their ProviderMeta.ConfigFields.
+func ImageInputConfigFields() []ConfigField {
+	return []ConfigField{
+		{
+			Key:         ImageInputKey,
+			Label:       "Image input",
+			Type:        "string",
+			Description: "Whether the model can be shown images (an attached picture, a rendered document page). Leave on auto to use what DecisionBox knows about the model; set it when a custom or proxied model's real capability differs. A model shown an image it cannot read rejects the request.",
+			Options: []ConfigOption{
+				{Value: "", Label: "Auto — use model catalog"},
+				{Value: "true", Label: "Supported"},
+				{Value: "false", Label: "Not supported"},
+			},
+		},
+	}
 }
 
 // RejectsForcedToolChoice reports whether the catalog row for (provider,
@@ -952,6 +1067,32 @@ func ReasoningEnabled(cfg ProviderConfig) bool {
 	return false
 }
 
+// ThinkingKey is the model-scoped config key that switches a model's
+// thinking OFF. The only value it takes is ThinkingOffValue; absent means the
+// model's own default, which is what every project ran before it existed.
+//
+// It is the counterpart "Enable reasoning" (ReasoningEnabledKey) never had.
+// That toggle can only ask for thinking: leaving it off sends nothing, and a
+// model that thinks by default (Qwen 3 on any route) thinks anyway, spending
+// its output budget and minutes per call on reasoning the job did not need.
+// Off is sent per request as ReasoningEffortOff, and each wire translates it
+// to the form the model documents (see openaicompat.ApplyThinkingOff and
+// anthropicwire.ThinkingOff); a model with no off switch gets the lowest
+// effort it takes, or nothing.
+const ThinkingKey = "thinking"
+
+// ThinkingOffValue is the ThinkingKey value that switches thinking off.
+const ThinkingOffValue = "off"
+
+// ThinkingSwitchedOff reports whether cfg switches the model's thinking off.
+// Case-insensitive; any other value, an absent key or a nil cfg is false.
+func ThinkingSwitchedOff(cfg ProviderConfig) bool {
+	if cfg == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(cfg[ThinkingKey]), ThinkingOffValue)
+}
+
 // GetEffectiveInputWindow returns the input-window size budgeting
 // call-sites should respect for a (provider, model, project-config)
 // triple. Resolution order:
@@ -966,6 +1107,10 @@ func ReasoningEnabled(cfg ProviderConfig) bool {
 // cfg may be nil; providers that don't read cfg ignore it. Callers
 // pass project.LLM.Config when they have one; tests pass nil when
 // they only care about the catalog-driven value.
+//
+// Everything but the operator's override is raised to the model family's
+// floor (FloorInputWindow): an operator who sets a window has said what the
+// endpoint serves, and that stands.
 func GetEffectiveInputWindow(providerName, model string, cfg ProviderConfig) int {
 	if v := parseMaxInputOverride(cfg); v > 0 {
 		return v
@@ -974,12 +1119,12 @@ func GetEffectiveInputWindow(providerName, model string, cfg ProviderConfig) int
 	meta, ok := providerMeta[providerName]
 	providersMu.RUnlock()
 	if !ok {
-		return DefaultMaxInputTokens
+		return FloorInputWindow(providerName, model, DefaultMaxInputTokens)
 	}
 	if meta.EffectiveInputWindow != nil {
-		return meta.EffectiveInputWindow(model, cfg)
+		return FloorInputWindow(providerName, model, meta.EffectiveInputWindow(model, cfg))
 	}
-	return meta.MaxInputTokensFor(model)
+	return FloorInputWindow(providerName, model, meta.MaxInputTokensFor(model))
 }
 
 // parseMaxInputOverride returns the operator's manual context-window

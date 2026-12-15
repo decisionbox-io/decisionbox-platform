@@ -79,6 +79,9 @@ func init() {
 		// Claude supports tool_use natively. Enables function-calling on
 		// /ask and any other tool-dependent flow.
 		SupportsTools: true,
+		// Every Claude model reads images, and the Anthropic wire carries
+		// them inside the tool_result block.
+		ImageInput: func(string, gollm.ProviderConfig) bool { return true },
 		// Chat honours ChatRequest.ResponseFormat by forcing a single
 		// tool whose input schema is the requested schema (the Anthropic
 		// wire has no response_format field). Tool input schemas accept
@@ -211,7 +214,11 @@ func (p *ClaudeProvider) Chat(ctx context.Context, req gollm.ChatRequest) (*goll
 	if tc := anthropicwire.ToolChoice(req.ToolChoice, req.DisableParallelToolUse); tc != nil {
 		apiReq.ToolChoice = tc
 	}
-	apiReq.OutputConfig = anthropicwire.OutputConfig(req.ReasoningEffort, gollm.IsReasoningModel("claude", model))
+	if th := anthropicwire.ThinkingOff(req.ReasoningEffort, gollm.ThinkingOffType("claude", model)); th != nil {
+		apiReq.Thinking = th
+	} else {
+		apiReq.OutputConfig = anthropicwire.OutputConfig(req.ReasoningEffort, gollm.IsReasoningModel("claude", model))
+	}
 
 	var lastErr error
 	for attempt := 1; attempt <= p.maxRetries; attempt++ {
@@ -324,7 +331,11 @@ func convertMessagesForClaude(msgs []gollm.Message) ([]claudeMessage, error) {
 				block := claudeContentBlock{
 					Type:      "tool_result",
 					ToolUseID: r.CallID,
-					Content:   r.Content,
+				}
+				// Left nil when empty so the field is still omitted, as it
+				// was when Content was a plain string.
+				if c := anthropicwire.ToolResultContent(r); c != "" {
+					block.Content = c
 				}
 				if r.IsError {
 					t := true
@@ -402,10 +413,11 @@ type claudeContentBlock struct {
 	ID    string                 `json:"id,omitempty"`
 	Name  string                 `json:"name,omitempty"`
 	Input map[string]interface{} `json:"input,omitempty"`
-	// tool_result
-	ToolUseID string `json:"tool_use_id,omitempty"`
-	Content   string `json:"content,omitempty"`
-	IsError   *bool  `json:"is_error,omitempty"`
+	// tool_result. Content is the result text, or a block list when the
+	// result carries images (anthropicwire.ToolResultContent).
+	ToolUseID string      `json:"tool_use_id,omitempty"`
+	Content   interface{} `json:"content,omitempty"`
+	IsError   *bool       `json:"is_error,omitempty"`
 
 	// CacheControl marks a prompt-cache breakpoint on this block.
 	CacheControl map[string]interface{} `json:"cache_control,omitempty"`
@@ -429,6 +441,9 @@ type claudeRequest struct {
 	// OutputConfig carries the reasoning-effort setting on models that take
 	// one (anthropicwire.OutputConfig); nil on every other model.
 	OutputConfig map[string]interface{} `json:"output_config,omitempty"`
+	// Thinking switches thinking off on a model that allows it
+	// (anthropicwire.ThinkingOff); nil otherwise.
+	Thinking map[string]interface{} `json:"thinking,omitempty"`
 }
 
 type claudeResponseContent struct {

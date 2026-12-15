@@ -10,6 +10,8 @@ import {
 import { notifications } from '@mantine/notifications';
 import { IconAlertCircle, IconArrowLeft, IconCheck, IconPlus, IconTrash } from '@tabler/icons-react';
 import Shell from '@/components/layout/AppShell';
+import { AreaRiskConfig } from '@/components/scoring/AreaRiskConfig';
+import { useScoringEngines, engineFor } from '@/components/scoring/useScoringEngines';
 import { api, ProjectPrompts, AnalysisAreaConfig } from '@/lib/api';
 
 // Dynamic import to avoid SSR issues with the markdown editor
@@ -22,8 +24,17 @@ const PAGE_TITLE = 'Playbook';
 // The detail card is a flex column that fills the master–detail row's height so
 // the editor stretches down instead of leaving dead space; editorFillStyle lets
 // the MDEditor (height="100%") fill the remaining space under the header/inputs.
-const detailCardStyle: CSSProperties = { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' };
-const editorFillStyle: CSSProperties = { flex: 1, minHeight: 0 };
+//
+// `overflowY: auto` and the editor's own floor are what make that safe on a
+// short window. The page itself does not scroll — the row is pinned to the
+// viewport and the area list has its own scroller — so when the fields above
+// the editor grow past the available height, a card that only clips has no
+// way back: measured at 1280x700 the card held 663px of content in 548px and
+// the editor, free to shrink, was rendered ONE pixel tall. The floor keeps it
+// usable and the card scrolls to reach it; on a tall window nothing changes,
+// because the content fits and `flex: 1` still stretches the editor.
+const detailCardStyle: CSSProperties = { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflowY: 'auto' };
+const editorFillStyle: CSSProperties = { flex: 1, minHeight: 240 };
 
 export default function PromptsPage() {
   const { id } = useParams<{ id: string }>();
@@ -35,6 +46,18 @@ export default function PromptsPage() {
   const [activeTab, setActiveTab] = useState<string>('base_context');
   const [addModalOpen, setAddModalOpen] = useState(false);
 
+  // The engine's own weight contract — the cross-cutting risk category ids
+  // and the top of the legal range — read from the calibration the API serves
+  // rather than restated here. Undefined while it loads or against an older
+  // API, which costs the global ids and the ceiling and leaves the rest of
+  // the editor working.
+  // The project's own category-weight overrides, which win over the
+  // taxonomy's declared weights.
+  const [categoryWeights, setCategoryWeights] = useState<Record<string, number> | undefined>();
+
+  const engines = useScoringEngines();
+  const severityCfg = engineFor(engines, engines?.current_version)?.severity;
+
   // New area form
   const [newAreaId, setNewAreaId] = useState('');
   const [newAreaName, setNewAreaName] = useState('');
@@ -42,8 +65,15 @@ export default function PromptsPage() {
   const [newAreaKeywords, setNewAreaKeywords] = useState('');
 
   useEffect(() => {
+    // The project is KEPT, not just used as an existence check: its
+    // category_weights override what the taxonomy declares, and the editor
+    // below labels each category with the weight the scorer will actually
+    // apply.
     api.getProject(id)
-      .then(() => api.getPrompts(id))
+      .then((p) => {
+        setCategoryWeights(p.category_weights);
+        return api.getPrompts(id);
+      })
       .then(setPrompts)
       .catch((e) => setError(e.message))
       .finally(() => setLoading(false));
@@ -278,6 +308,19 @@ export default function PromptsPage() {
                     onChange={(e) => updateArea(areaId, {
                       keywords: e.target.value.split(',').map((k) => k.trim()).filter(Boolean),
                     })} />
+                  {/* What kind of risk a finding here is, and what that is
+                      worth. The categories are the normal control: a weight
+                      attaches to a category, so it reaches every area mapped
+                      to it including one a pack update adds later. The
+                      override is for this area alone. */}
+                  <AreaRiskConfig
+                    area={area}
+                    taxonomy={prompts.risk_taxonomy}
+                    globalCategories={severityCfg?.global_risk_categories}
+                    maxWeight={severityCfg?.max_weight}
+                    categoryWeights={categoryWeights}
+                    onChange={(updates) => updateArea(areaId, updates)}
+                  />
                 </Stack>
 
                 <Text size="sm" fw={600} mb="xs">Analysis Prompt</Text>

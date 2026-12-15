@@ -53,6 +53,12 @@ type AskTurn struct {
 	// every tick. Empty on a turn created before the field existed.
 	UserID   string `bson:"user_id,omitempty" json:"user_id,omitempty"`
 	Question string `bson:"question" json:"question"`
+	// Origin says the system started this turn for the person (the enterprise
+	// analyst's scheduled question; AskOrigin*), written by the API that
+	// created it. A plugin tool reads it from here — not from the request —
+	// to refuse what only the person may ask for. Empty for a turn the person
+	// asked.
+	Origin string `bson:"origin,omitempty" json:"origin,omitempty"`
 
 	Status      string `bson:"status" json:"status"`
 	Disposition string `bson:"disposition,omitempty" json:"disposition,omitempty"`
@@ -66,6 +72,11 @@ type AskTurn struct {
 	Model        string `bson:"model,omitempty" json:"model,omitempty"`
 	InputTokens  int    `bson:"input_tokens,omitempty" json:"input_tokens,omitempty"`
 	OutputTokens int    `bson:"output_tokens,omitempty" json:"output_tokens,omitempty"`
+
+	// Sources are what the answer cites (insights, knowledge passages, web
+	// pages), the same list the session message carries. Kept on the turn so
+	// the poll that delivers the answer can deliver its citations with it.
+	Sources []AskSessionSource `bson:"sources,omitempty" json:"sources,omitempty"`
 
 	// Routing telemetry (multi-warehouse). RoutedDatasourceIDs are the
 	// datasource (warehouse) ids the turn actually queried, in first-touched

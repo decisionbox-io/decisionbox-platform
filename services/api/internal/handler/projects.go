@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/decisionbox-io/decisionbox/libs/go-common/auth"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/policy"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/secrets"
@@ -77,6 +79,14 @@ func sanitizeLanguage(raw string) (string, error) {
 // parse so providers that don't register options still get syntax
 // validation. Returns a user-facing message on failure, or "" on pass.
 func validateLLMConfig(provider string, cfg map[string]string) string {
+	// thinking takes one value. Anything else would be stored and then
+	// silently ignored by the agent, leaving the model thinking while the
+	// settings say it does not.
+	if t, set := cfg[gollm.ThinkingKey]; set && strings.TrimSpace(t) != "" && !gollm.ThinkingSwitchedOff(cfg) {
+		return fmt.Sprintf("llm.config.%s: %q is not supported; use %q, or leave it unset for the model's own default",
+			gollm.ThinkingKey, t, gollm.ThinkingOffValue)
+	}
+
 	raw, ok := cfg["wire_override"]
 	if !ok || raw == "" {
 		return ""
@@ -284,6 +294,9 @@ func (h *ProjectsHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if !rejectAnchoringPromotion(w, p.EffectiveWarehouses()) {
 		return
 	}
+	if !rejectUnenforceableTenantFilter(w, p.EffectiveWarehouses()) {
+		return
+	}
 	// No project id: the refusal happens before the insert that assigns one,
 	// so there is nothing yet to attribute this to but the providers. Passing
 	// p.ID here would look like attribution and be empty in practice.
@@ -355,6 +368,21 @@ func (h *ProjectsHandler) Create(w http.ResponseWriter, r *http.Request) {
 				SeedProjectPrompts(&p, pack)
 			}
 		}
+	}
+
+	// The risk configuration, checked AFTER seeding and before anything is
+	// persisted.
+	//
+	// After seeding, because a seeded project's taxonomy and area mappings
+	// come from the pack and are part of what is being created. Before
+	// persistence, because the update route checks the same rules
+	// unconditionally — so a project created with an illegal weight would
+	// have every later edit rejected with a 400 about a field the edit does
+	// not touch, including an unrelated rename. A refusal here is a refusal a
+	// client can act on; a refusal three screens later is not.
+	if issues := models.ProjectRiskConfigIssues(p.Prompts, p.CategoryWeights); len(issues) > 0 {
+		writeError(w, http.StatusBadRequest, strings.Join(issues, "; "))
+		return
 	}
 
 	// Plan-gate: provider allow-list. Self-hosted Noop permits everything.
@@ -513,6 +541,20 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The project exactly as read, kept untouched while the merge below
+	// rewrites `existing`. The write compares against it to carry only what
+	// this request changed — see ProjectWriteOptions.Baseline.
+	//
+	// A DEEP copy, through the helper: the merge mutates maps and slices in
+	// place, so a shallow one moves with them and the diff would drop the
+	// very field the request edited.
+	baseline, err := database.CaptureProjectBaseline(existing)
+	if err != nil {
+		apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Error("Failed to snapshot project")
+		writeError(w, http.StatusInternalServerError, "failed to update project")
+		return
+	}
+
 	bodyBytes, err := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if err != nil {
@@ -527,9 +569,35 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// Which top-level fields the client actually sent — lets the datasource guard
 	// distinguish an explicit "warehouses":[] (a removal attempt) from an omitted
 	// field, since both decode to a zero-length slice.
-	var sentFields map[string]json.RawMessage
-	_ = json.Unmarshal(bodyBytes, &sentFields)
+	//
+	// Keys are lower-cased to match how the decoder bound the body above: Go
+	// matches struct fields case-insensitively, so {"LLM": …} reaches
+	// incoming.LLM just as {"llm": …} does. Comparing the exact key meant a
+	// field in another case was merged in memory and then treated as absent
+	// by every guard that asks what was sent — including the one that decides
+	// whether the write may touch the configuration at all, so the response
+	// reported a save that never landed. A guarded name in another spelling is
+	// mapped onto the exact name, by the same comparison the duplicate-pin
+	// check counts with: the two must not disagree about what the body named.
+	var rawSentFields map[string]json.RawMessage
+	_ = json.Unmarshal(bodyBytes, &rawSentFields)
+	if msg := ambiguousLLMConfigRevisionPin(bodyBytes); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	sentFields := canonicaliseSentFields(rawSentFields)
 	_, warehousesSent := sentFields["warehouses"]
+
+	// The configuration as STORED, before any merge below touches it. Both
+	// the revision bump and the repoint guard read through the legacy fields
+	// for a project with no entries of its own, and the merge is about to
+	// rewrite them.
+	llmPin, pinErr := parseLLMConfigRevisionPin(sentFields)
+	if pinErr != "" {
+		writeError(w, http.StatusBadRequest, pinErr)
+		return
+	}
+	llmBefore := captureLLMPreMergeState(existing, llmPin)
 
 	// Managed-inference override (no-op unless AI_GATEWAY_URL is set):
 	// canonicalize the incoming AI config to the gateway preset before
@@ -599,6 +667,9 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		if !rejectAnchoringPromotion(w, []models.WarehouseConfig{incoming.Warehouse}) {
 			return
 		}
+		if !rejectUnenforceableTenantFilter(w, []models.WarehouseConfig{incoming.Warehouse}) {
+			return
+		}
 		// A single-warehouse project's only datasource IS the project's
 		// anchor, so swapping it for a non-anchoring source leaves nothing to
 		// carry the project — the same end state the create path refuses, one
@@ -615,6 +686,15 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		if !h.rejectPackShapeMismatch(r.Context(), w, existing.Domain, incoming.Warehouse) {
 			return
 		}
+		// The datasource's own prompts are its playbook, edited through the
+		// prompts routes. A datasource edit that does not send them keeps them;
+		// one that changes them needs playbook.edit, as those routes do.
+		if incoming.Warehouse.Prompts == nil {
+			incoming.Warehouse.Prompts = existing.Warehouse.Prompts
+		} else if !reflect.DeepEqual(incoming.Warehouse.Prompts, existing.Warehouse.Prompts) && !mayChangePlaybook(r) {
+			writeError(w, http.StatusForbidden, "changing the playbook needs the playbook.edit permission")
+			return
+		}
 		existing.Warehouse = incoming.Warehouse
 	}
 	if incoming.LLM.Provider != "" {
@@ -624,7 +704,34 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 		existing.Profile = incoming.Profile
 	}
 	if incoming.Prompts != nil {
+		// The prompts are the project's playbook. Changing them here needs the
+		// same permission as the prompts route, or this would be a way round it;
+		// resending them unchanged needs nothing more than this route does.
+		if !reflect.DeepEqual(incoming.Prompts, existing.Prompts) && !mayChangePlaybook(r) {
+			writeError(w, http.StatusForbidden, "changing the playbook needs the playbook.edit permission")
+			return
+		}
 		existing.Prompts = incoming.Prompts
+	}
+	// CategoryWeights is a map: nil means "field not present in this request"
+	// (preserve), and an empty-but-present map means the client cleared every
+	// weight. Without this the field could be set at creation and never
+	// changed or cleared again, while the route answered 200 — the shape of
+	// silent failure this merge exists to avoid.
+	if incoming.CategoryWeights != nil {
+		existing.CategoryWeights = incoming.CategoryWeights
+		if len(incoming.CategoryWeights) == 0 {
+			existing.CategoryWeights = nil
+		}
+	}
+	// Checked after both merges, because the two halves of the risk
+	// configuration are validated against each other: an area's mapping is
+	// read against the project's own taxonomy, and a category weight against
+	// the engine's range. The engine ignores an illegal value, so accepting
+	// one here would answer 200 to a client whose setting will never take.
+	if issues := models.ProjectRiskConfigIssues(existing.Prompts, existing.CategoryWeights); len(issues) > 0 {
+		writeError(w, http.StatusBadRequest, strings.Join(issues, "; "))
+		return
 	}
 	if incoming.Embedding.Provider != "" {
 		existing.Embedding = incoming.Embedding
@@ -712,14 +819,57 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// the dual-write it performs rewrites existing.LLM / existing.BlurbLLM
 	// from the resolved default and table-description layers — so it has to
 	// run after the legacy merge above rather than be overwritten by it.
-	ok, removedProviders := h.applyLLMLayerUpdate(w, r, existing, &incoming, sentFields)
+	ok, removedProviders := h.applyLLMLayerUpdate(w, r, existing, &incoming, sentFields, llmBefore)
 	if !ok {
 		return
 	}
 
-	if err := h.repo.Update(r.Context(), id, existing); err != nil {
-		apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Error("Failed to update project")
-		writeError(w, http.StatusInternalServerError, "failed to update project: "+err.Error())
+	// What this write may do to the LLM configuration, decided from the
+	// request rather than from the document: the expectation the client
+	// asserted, whether the configuration actually changed, and whether the
+	// request named any LLM field at all.
+	llmSent := llmFieldSent(sentFields)
+	// Whether this write may change the configuration at all: a request that
+	// named part of it, or any write on a managed deployment, where the
+	// gateway preset is applied to every one.
+	persistsLLMConfig := llmSent || managedai.Enabled()
+	writeErr := h.repo.UpdateProjectWrite(r.Context(), id, existing, database.ProjectWriteOptions{
+		// The expectation the CLIENT asserted, or — for a write that touches
+		// the configuration without asserting one — the revision this
+		// request read.
+		//
+		// A write composed from a read cannot be reconciled with what landed
+		// in between: an unpinned PUT that matches the configuration it read
+		// schedules no advance, so landing after a pinned save it restores
+		// the old configuration under the new revision, and that revision
+		// then identifies two different configurations. Pinning it to what
+		// the request actually saw makes the race a 409 instead of a silent
+		// revert — the contract domain_packs already has, where a write that
+		// lands in between is refused rather than overwritten.
+		//
+		// A client that sends its own pin keeps it, since that assertion may
+		// be older than this request's read and is the one it wants checked.
+		ExpectLLMConfigRevision:  llmWriteExpectation(llmBefore, persistsLLMConfig),
+		AdvanceLLMConfigRevision: llmConfigAdvances(existing, llmBefore),
+		// The project as this request READ it, so the write carries only what
+		// it changed.
+		//
+		// This replaces naming the fields to spare. Which fields a request
+		// may write is not knowable from a list — a managed deployment
+		// rewrites the configuration on every write, a legacy block moves
+		// rows, a stamp and a mirror are derived — and every list I tried
+		// was wrong for one of them. What the request changed is knowable
+		// exactly, by comparison, and it is the same answer for every field
+		// on the document rather than for the ones someone remembered.
+		Baseline: baseline,
+	})
+	if errors.Is(writeErr, database.ErrLLMConfigRevisionConflict) {
+		writeError(w, http.StatusConflict, llmConfigRevisionConflictMessage)
+		return
+	}
+	if writeErr != nil {
+		apilog.WithFields(apilog.Fields{"project_id": id, "error": writeErr.Error()}).Error("Failed to update project")
+		writeError(w, http.StatusInternalServerError, "failed to update project: "+writeErr.Error())
 		return
 	}
 
@@ -964,6 +1114,26 @@ func anchoringProviders(whs []models.WarehouseConfig) []string {
 // ceiling and would ignore the stored value, so the setting would read back as
 // applied while changing nothing — and the user would believe their
 // enrichment-only source had been made able to carry the project.
+// rejectUnenforceableTenantFilter refuses a tenant filter on a datasource whose
+// queries are not SQL. The executor enforces a filter by checking the query
+// text for its predicate, which it cannot do in a language it does not parse,
+// so it refuses every query on such a source while one is set. Saying so here
+// is the difference between a clear refusal and a project that never runs.
+func rejectUnenforceableTenantFilter(w http.ResponseWriter, whs []models.WarehouseConfig) bool {
+	for _, wh := range whs {
+		if strings.TrimSpace(wh.FilterField) == "" {
+			continue
+		}
+		if lang := gowarehouse.NonSQLLanguageOf(wh.Provider); lang != "" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf(
+				"data source %q uses provider %q, which cannot enforce a tenant filter (filter_field): its queries are written in %s, not SQL. Scope this data source through its credential instead.",
+				wh.ID, wh.Provider, lang))
+			return false
+		}
+	}
+	return true
+}
+
 func rejectAnchoringPromotion(w http.ResponseWriter, whs []models.WarehouseConfig) bool {
 	for _, wh := range whs {
 		if wh.Anchoring == nil || wh.Provider == "" {
@@ -982,4 +1152,16 @@ func rejectAnchoringPromotion(w http.ResponseWriter, whs []models.WarehouseConfi
 		}
 	}
 	return true
+}
+
+// mayChangePlaybook reports whether the caller may change a project's playbook
+// (its prompts and analysis areas) — the decision the prompts route's
+// playbook.edit gate makes. A request without a principal is off the auth
+// chain (tests, internal mounts) and is not refused here.
+func mayChangePlaybook(r *http.Request) bool {
+	u, ok := auth.FromContext(r.Context())
+	if !ok || u == nil {
+		return true
+	}
+	return auth.Allows(u, auth.PermPlaybookEdit, "member")
 }

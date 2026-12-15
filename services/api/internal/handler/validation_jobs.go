@@ -145,7 +145,7 @@ func (h *ValidationJobsHandler) enqueue(w http.ResponseWriter, r *http.Request, 
 	if !managedai.Enabled() && !proj.LLMConfigured() {
 		writeErrorCode(w, http.StatusPreconditionFailed, ErrCodeLLMNotConfigured,
 			llmlayer.ErrLLMNotConfigured.Error(),
-			"open project settings at /projects/"+proj.ID+"/settings#models, review the provider and model for each layer, and save")
+			"open project settings at /projects/"+proj.ID+"/settings#ai, review the connection and the default model, and save")
 		return
 	}
 

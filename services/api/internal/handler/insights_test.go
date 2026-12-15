@@ -14,6 +14,9 @@ import (
 
 type mockInsightRepo struct {
 	insights []*commonmodels.StandaloneInsight
+	// sortsSeen is every `sort` value ListByProject was called with, in order.
+	sortsSeen []string
+
 	// lastFilter is what the handler asked for, so a test can assert the
 	// query parameter reached the repository rather than only that the
 	// response looked right.
@@ -34,14 +37,17 @@ func (m *mockInsightRepo) GetByID(_ context.Context, id string) (*commonmodels.S
 	}
 	return nil, context.DeadlineExceeded // simulate not found
 }
-func (m *mockInsightRepo) ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneInsight, error) {
-	return m.ListByProjectFiltered(ctx, projectID, limit, offset, database.ListFilter{})
+func (m *mockInsightRepo) ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneInsight, error) {
+	return m.ListByProjectFiltered(ctx, projectID, limit, offset, sort, database.ListFilter{})
 }
 
 // ListByProjectFiltered mirrors the repository: marked duplicates are dropped
 // unless the caller opted in. Modelling it rather than ignoring it is what
-// makes the handler tests prove the flag is threaded all the way down.
-func (m *mockInsightRepo) ListByProjectFiltered(_ context.Context, projectID string, limit, offset int, f database.ListFilter) ([]*commonmodels.StandaloneInsight, error) {
+// makes the handler tests prove the flag is threaded all the way down. It also
+// records the sort each call was given, so a test can assert what the handler
+// resolved rather than only what came back.
+func (m *mockInsightRepo) ListByProjectFiltered(_ context.Context, projectID string, limit, offset int, sort string, f database.ListFilter) ([]*commonmodels.StandaloneInsight, error) {
+	m.sortsSeen = append(m.sortsSeen, sort)
 	m.lastFilter = f
 	var result []*commonmodels.StandaloneInsight
 	for _, ins := range m.insights {

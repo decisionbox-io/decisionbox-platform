@@ -125,6 +125,8 @@ Each step is written to the `discovery_runs` collection in real-time, so the das
 The free-text key is `rationale`; `thinking` is still read, and legacy pack prompts that teach it are rewritten at render time, because Claude Opus 5.5 and Sonnet 5.5 refuse a conversation that asks for a JSON field named `thinking`.
 A refusal (stop reason `refusal`, no content) fails the step with an explicit error instead of being re-asked as an unparseable reply — re-sending the same conversation is refused again.
 
+**Outside-world actions.** A build can register one web lookup (`agentplugin.RegisterWebLookup`); the community build registers none. When one is registered and it says the project may reach the web, the action format gains `{"web_search": "..."}` and `{"web_fetch": "https://..."}` — keys of their own, never `query`, which in this vocabulary means SQL and is matched first. Otherwise the actions are not offered anywhere, and a model that emits one anyway gets the reformat nudge (which lists only the actions the run has) instead of a step spent on a refusal. A web step records what it sent in `web_input`, what came back in `web_result` and `web_sources`, and never `query` / `query_result`, so validation and figure checks never read a web page as warehouse data. Every area's analysis receives the run's successful web steps (the run takes few, and an area's own words rarely match them), labelled as outside sources, and an insight citing one gets `external_sources`, derived like `quality`. The lookup — not the engine — enforces what may leave and how many calls a run makes.
+
 **Tolerant action parsing:** Exploration continues only when the LLM returns a JSON object containing a recognized action key — `query` (run a query), `lookup_schema` / `search_tables` (inspect the warehouse), `done` (terminate), the legacy `action` field, or a tool-use envelope (`{"name": "…", "input": {…}}`). To reach that action reliably on reasoning / open models, the parser strips `<think>…</think>` reasoning blocks (recovering an action written *inside* one) so brace-y reasoning can't shadow the real action, and rejects a truncated/malformed object rather than extracting a nested draft from it. The per-step output budget (`EXPLORATION_MAX_OUTPUT_TOKENS`) is sized so a long reasoning block cannot truncate the action to empty. (Exploration does not force a provider-native `response_format` on the action — doing so dropped the model's `thinking` and corrupted output on some backends; the tolerant parser and retry are the net instead.) Responses that are pure prose, malformed JSON, or JSON with no usable action (e.g. a reasoning-model preamble like `{"plan": "...", "thinking": "..."}`) are rejected and the agent re-prompts with a reason-aware reformat nudge (up to 3 retries per step), preventing silent early termination on models whose prose mentions words like "done" or "complete".
 
 **Early-termination guard (`--min-steps`):** Models biased toward early completion (Qwen3, DeepSeek-R1, GPT-OSS) sometimes return `{"done": true}` after just 1–2 steps even with a 100-step budget. Setting `--min-steps=N` rejects `done` signals until step `N`, records a `complete_rejected` exploration step, and injects a nudge telling the model how many steps remain. Default is `0` (no floor) for backwards compatibility.
@@ -159,6 +161,7 @@ Whether a run takes this path is decided from the registered shape of its dataso
 - `query` — SQL query executed (with thinking, SQL, row count, timing)
 - `lookup_schema` — Agent fetched L1 detail (columns + sample rows) for one or more tables from the cache (no warehouse traffic)
 - `search_tables` — Agent ran a semantic search against the per-project Qdrant index for tables not surfaced by the catalog
+- `web_search` / `web_fetch` — Agent looked up an outside fact on the public web (only on a build with a web lookup, for a project that allows it — see below)
 - `complete_rejected` — LLM signalled `done` too early — before `--min-steps`, or, on a cube-reaching run, while steps were still turning up new ground; rejected and exploration continued. The log line carries the engine's own reason, so it names the rule that actually refused rather than always pointing at the floor
 - `insight` — The AI identified a pattern (name, severity)
 - `analysis` — Analysis phase started for an area
@@ -240,6 +243,7 @@ Split by cost, so the expensive thing is never paid for twice:
 | `lookup_schema` | Re-executed against the schema cache — a map lookup plus a Mongo read, no warehouse traffic and no LLM call. |
 | `search_tables` | Re-executed — one embedding call and one vector query. |
 | `get_correlations` | Re-executed — an in-process lookup. |
+| `web_search` / `web_fetch` | **Never re-sent.** The result message is rebuilt from what the step kept, so a resumed run sends nothing outside the deployment a second time. |
 | `complete_rejected` | The nudge is re-derived from the persisted reason. |
 
 Re-executing the cheap actions through their real code paths is what restores the per-run `lookup_schema` / `search_tables` / `get_correlations` budgets and the already-fetched-table dedupe as a side effect, so a resumed run cannot be handed a fresh schema budget.
@@ -339,10 +343,7 @@ LLM responds with JSON:
       {
         "name": "Day 0-to-Day 1 Drop: 67% Never Return",
         "description": "...",
-        "severity": "critical",
         "affected_count": 8298,
-        "risk_score": 0.67,
-        "confidence": 0.85,
         "indicators": ["...", "..."],
         "source_steps": [1, 3, 5]
       }
@@ -438,7 +439,11 @@ For each insight (desc by affected_count):
   Stamp insight.Validation = {Verifier, Refuter, Combined, RefuterDisabled}
 ```
 
-The validator **does NOT overwrite** the writer's `affected_count`. The `Validation` block carries the verifier+refuter verdicts and the dashboard surfaces them alongside the writer's number — when row-level evidence disagrees, both numbers stay visible.
+The validator **does NOT overwrite** the writer's `affected_count`. The field is stored and served as the writer left it, and the dashboard no longer presents it as a property of a finding — not in the insight lists, their sort pickers, or the insight and recommendation detail pages — because nothing recomputes it and no run carries a population denominator to turn it into a share. What the dashboard shows beside a finding is the `Validation` block's verdicts and the severity derived from the figures the validator actually re-checked.
+
+Two surfaces still show the number. A legacy-shaped validation record displays its stored claimed→verified pair, where the count is the input the validator was handed beside what the check found. And the **discovery ledger's status trail** renders each stored trend reason verbatim, so a trend the ledger detected from a count change reads `affected count moved from 12 to 31` — written by the agent at the time, including reasons already stored.
+
+Separately, and not a display: the agent orders validation by the count, so that the findings with the largest claimed populations are checked first when a run reaches its validation cap.
 
 See [Insight validation](../architecture/insight-validation.md) for the architecture and the [Configuration → Validation](../reference/configuration.md#validation) reference for every knob.
 
@@ -448,8 +453,9 @@ Only insights with `Combined ∈ {supported, confirmed}` are fed to the recommen
 
 **Fail-open exception**: insights with `Combined == "validation_disabled"` (and legacy docs whose `Validation` field is missing entirely) **are** treated as eligible. The rationale is permissive: when validation didn't run at all (no LLM client, no schema provider), it would be misleading to penalise insights for the agent's absence — those insights should flow through unchanged. Operators who want strict gating should ensure validation is configured. When the eligible set is empty the recommendation phase is skipped and a `RecommendationStep{Status: "skipped_no_eligible_insights"}` is persisted for observability.
 
-The prompt receives those insights **trimmed to the fields the recommender reasons over** — `id`, `analysis_area`, `name`, `description`, `severity`, `affected_count`, `risk_score`, `confidence`, `metrics`, `indicators`, `target_segment`, `evidence_quality`.
-`validation`, `source_steps`, `sql_metadata`, `discovered_at` and `description_md` are deliberately left out: none of them is used to write a recommendation, the verdict has already been applied by the filter above, and the verifier + refuter write-ups carried in `validation` were roughly 80% of the rendered prompt — enough on their own to exceed a 40 960-token context window, fail the request, and end the run with no recommendations.
+The prompt receives those insights **trimmed to the fields the recommender reasons over** — `id`, `analysis_area`, `name`, `description`, `severity`, `affected_count`, `risk_score`, `metrics`, `indicators`, `target_segment`, `evidence_quality`.
+`severity` and `risk_score` are still sent and are better input than they were: both are derived from the figures the platform re-checked rather than written by the analysis model, so the recommender is shown a grounded ranking of which findings matter instead of the model's opinion of its own work.
+`validation`, `confidence`, `scoring`, `source_steps`, `sql_metadata`, `discovered_at` and `description_md` are deliberately left out: none of them is used to write a recommendation, the verdict has already been applied by the filter above — and confidence is now a function of that same verdict, so it carries nothing the filter has not applied — and the verifier + refuter write-ups carried in `validation` were roughly 80% of the rendered prompt — enough on their own to exceed a 40 960-token context window, fail the request, and end the run with no recommendations.
 The stored insights are unchanged; only the prompt copy is trimmed (`insightsForRecommenderPrompt`, see [Prompt variables → {{INSIGHTS_DATA}}](../reference/prompt-variables.md#insights_data)).
 
 After generation, `validateRelatedInsightIDs` drops any recommendation whose `related_insight_ids` list is empty or references an insight not in the eligible set. The dropped recommendation is logged with the bad IDs so operators can trace the cause, and the per-run drop counts are stamped onto the persisted `RecommendationStep` (`recommendations_dropped`, `recommendations_dropped_missing_ids`, `recommendations_dropped_unknown_id` — see the [RecommendationStep data model](../reference/data-models.md#recommendationstep)). The live dashboard run-step message reads "Generated N recommendations (M dropped due to invalid related_insight_ids)" when the drop counter is non-zero. The most common cause of `recommendations_dropped_unknown_id` is an LLM that emits category/severity/theme slug strings in place of the input insight's actual UUID (issue #237); the recommendation discipline rules explicitly forbid this shape, but a regression on a specific model surfaces here.
@@ -472,7 +478,6 @@ LLM responds with JSON:
       {
         "title": "Send Extra Lives After 3 Failures on Level 42",
         "description": "...",
-        "priority": 1,
         "target_segment": "Players who failed level 42 3+ times",
         "segment_size": 642,
         "expected_impact": {
@@ -480,8 +485,7 @@ LLM responds with JSON:
           "estimated_improvement": "+15-20%"
         },
         "actions": ["Step 1...", "Step 2...", "Step 3..."],
-        "related_insight_ids": ["churn-1", "levels-2"],
-        "confidence": 0.85
+        "related_insight_ids": ["churn-1", "levels-2"]
       }
     ]
   }

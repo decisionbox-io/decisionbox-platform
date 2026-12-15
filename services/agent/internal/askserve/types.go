@@ -3,6 +3,7 @@ package askserve
 import (
 	"context"
 
+	commonmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/queryexec"
 )
@@ -45,6 +46,36 @@ type TurnRequest struct {
 	// re-fetches. Hand-synced by JSON tag with the enterprise
 	// startTurnRequest.SeedContext (the two live in different modules).
 	SeedContext *SeedContext `json:"seed_context,omitempty"`
+	// ProfileBlock is the asker's profile, already RENDERED as a prompt
+	// section by the caller — never the profile's fields. The enterprise API
+	// decides what a profile may say to a model (which states are confirmed,
+	// what must never travel, how it is quoted), and keeping that decision in
+	// one place means this server needs no notion of a profile at all: it
+	// appends a bounded string it is handed, exactly as it does for
+	// SeedContext. Empty for the community API, for a deployment without the
+	// user-profile plugin, and for anyone who has not confirmed a profile.
+	// Hand-synced by JSON tag with the enterprise startTurnRequest.ProfileBlock.
+	ProfileBlock string `json:"profile_block,omitempty"`
+	// MemoryBlock is the conversation's memory, already RENDERED as a prompt
+	// section by the caller: on a bot conversation, the running summary
+	// of its older part, the notes the person asked it to keep and their
+	// schedules. Empty on every other conversation. Appended after the
+	// profile and capped here (memoryBlockCap); this server has no notion of
+	// what it contains. Hand-synced by JSON tag with the enterprise
+	// startTurnRequest.MemoryBlock.
+	MemoryBlock string `json:"memory_block,omitempty"`
+	// Origin / ScheduleID say who started this turn when the person did not
+	// type it: an enterprise bot writing first, or a question the person
+	// scheduled (models.AskOrigin*). Recorded on the persisted message so the
+	// conversation shows it for what it is. Empty for a turn the person asked.
+	// Hand-synced by JSON tag with the enterprise startTurnRequest.
+	Origin     string `json:"origin,omitempty"`
+	ScheduleID string `json:"schedule_id,omitempty"`
+	// ReplyTo is what the person was replying to with this question (one of
+	// a bot's cards), recorded on the persisted message. What it said is in
+	// MemoryBlock; this is only its id and title. Hand-synced by JSON tag
+	// with the enterprise startTurnRequest.
+	ReplyTo *commonmodels.AskReplyRef `json:"reply_to,omitempty"`
 	// CallerSub is the auth subject of the user who started the turn, recorded on
 	// any proposal a mutation tool (e.g. save_note) creates so the resulting
 	// change is attributable. Audit metadata only — never an authorization input
@@ -60,6 +91,13 @@ type TurnRequest struct {
 	// behaviour does not depend on it. Hand-synced with the enterprise
 	// startTurnRequest.CallerRole.
 	CallerRole string `json:"caller_role,omitempty"`
+	// PermissionsEnforced says the caller's API gates on resolved permissions
+	// rather than on the role tier; CallerPermissions are those permissions.
+	// When set, a mutation tool that names a permission is offered only to a
+	// caller holding it (turnState.mayUse). Unset, CallerRole alone decides, as
+	// before. Hand-synced with the caller's start-turn request.
+	PermissionsEnforced bool     `json:"permissions_enforced,omitempty"`
+	CallerPermissions   []string `json:"caller_permissions,omitempty"`
 }
 
 // SeedContext is the insight / recommendation a seeded Ask conversation is
@@ -126,6 +164,12 @@ type DatasourceInfo struct {
 	// Zero-valued for a datasource whose provider declares nothing, which
 	// resolves to the pre-descriptor behaviour: SQL, entity-shaped, anchoring.
 	gowarehouse.Capability
+
+	// NonSQLLanguage names the language this datasource's queries are written
+	// in when it is NOT SQL (warehouse.NonSQLLanguageOf), and is empty for a
+	// SQL datasource. Capability.QueryLanguage cannot answer this on its own:
+	// it is resolved for every source, SQL dialects included.
+	NonSQLLanguage string
 }
 
 // DatasourceCard mirrors models.WarehouseCard — the structured routing signal

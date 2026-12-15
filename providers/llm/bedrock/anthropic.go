@@ -67,7 +67,9 @@ func (p *BedrockProvider) chatAnthropic(ctx context.Context, req gollm.ChatReque
 	if tc := anthropicwire.ToolChoice(req.ToolChoice, req.DisableParallelToolUse); tc != nil {
 		body["tool_choice"] = tc
 	}
-	if oc := anthropicwire.OutputConfig(req.ReasoningEffort, gollm.IsReasoningModel(providerName, req.Model)); oc != nil {
+	if th := anthropicwire.ThinkingOff(req.ReasoningEffort, gollm.ThinkingOffType(providerName, req.Model)); th != nil {
+		body["thinking"] = th
+	} else if oc := anthropicwire.OutputConfig(req.ReasoningEffort, gollm.IsReasoningModel(providerName, req.Model)); oc != nil {
 		body["output_config"] = oc
 	}
 
@@ -164,7 +166,7 @@ func buildAnthropicMessages(msgs []gollm.Message) ([]map[string]interface{}, err
 				b := map[string]interface{}{
 					"type":        "tool_result",
 					"tool_use_id": r.CallID,
-					"content":     r.Content,
+					"content":     anthropicwire.ToolResultContent(r),
 				}
 				if r.IsError {
 					b["is_error"] = true

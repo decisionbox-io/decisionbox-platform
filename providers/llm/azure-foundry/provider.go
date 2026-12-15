@@ -88,7 +88,22 @@ func init() {
 		// models resolve to their exact caps first.
 		DefaultMaxOutputTokens: 64000,
 		FamilyInferrer:         inferAzureWire,
+		ImageInput:             azureImageInput,
 	})
+}
+
+// azureImageInput is the ProviderMeta.ImageInput hook. Images travel on a
+// tool result, and the Foundry Claude path rejects tool results (no tool
+// use there yet), so only the OpenAI-compatible wire can carry them — and
+// only to a model whose catalog row says it takes them. The wire is
+// resolved the way dispatch does, honouring the project's wire_override.
+func azureImageInput(model string, cfg gollm.ProviderConfig) bool {
+	meta, ok := gollm.GetProviderMeta(providerName)
+	if !ok {
+		return false
+	}
+	wire, err := meta.ResolveWire(model, gollm.ParseWire(cfg["wire_override"]))
+	return err == nil && wire == gollm.WireOpenAICompat && meta.ImageInputFor(model)
 }
 
 func factory(cfg gollm.ProviderConfig) (gollm.Provider, error) {

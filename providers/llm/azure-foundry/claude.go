@@ -60,7 +60,9 @@ func (p *AzureFoundryProvider) claudeChat(ctx context.Context, req gollm.ChatReq
 	if req.Temperature > 0 {
 		body["temperature"] = req.Temperature
 	}
-	if oc := anthropicwire.OutputConfig(req.ReasoningEffort, gollm.IsReasoningModel(providerName, req.Model)); oc != nil {
+	if th := anthropicwire.ThinkingOff(req.ReasoningEffort, gollm.ThinkingOffType(providerName, req.Model)); th != nil {
+		body["thinking"] = th
+	} else if oc := anthropicwire.OutputConfig(req.ReasoningEffort, gollm.IsReasoningModel(providerName, req.Model)); oc != nil {
 		body["output_config"] = oc
 	}
 

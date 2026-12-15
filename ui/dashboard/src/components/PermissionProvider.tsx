@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
 import { api, Me } from '@/lib/api';
-import { hasPermission, hasMinRole } from '@/lib/rbac';
+import { canPerform, hasPermission, hasMinRole } from '@/lib/rbac';
 
 // PermissionContextValue exposes the authenticated principal's roles + resolved
 // permissions and the gate helpers the UI uses to show/hide capabilities.
@@ -20,7 +20,13 @@ export interface PermissionContextValue {
   roles: string[];
   effectiveRoles: string[];
   permissions: string[];
-  can: (perm: string) => boolean;
+  // permissionsEnforced mirrors /me `permissions_enforced`: whether the API
+  // gates on the resolved permissions or on the role tier.
+  permissionsEnforced: boolean;
+  // can(perm) checks the resolved permission set. can(perm, fallbackRole)
+  // answers the way the API decides: the permission when the server enforces
+  // permissions, else the role tier the route falls back to.
+  can: (perm: string, fallbackRole?: string) => boolean;
   hasRole: (minRole: string) => boolean;
 }
 
@@ -30,6 +36,7 @@ const PermissionContext = createContext<PermissionContextValue>({
   roles: [],
   effectiveRoles: [],
   permissions: [],
+  permissionsEnforced: false,
   can: () => false,
   hasRole: () => false,
 });
@@ -68,6 +75,7 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
     ? (state.me.effective_roles && state.me.effective_roles.length ? state.me.effective_roles : state.me.roles)
     : ['admin'];
   const permissions = state.me?.permissions ?? [];
+  const permissionsEnforced = state.me?.permissions_enforced ?? false;
 
   const value: PermissionContextValue = {
     loading: state.loading,
@@ -75,7 +83,11 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
     roles,
     effectiveRoles,
     permissions,
-    can: (perm: string) => hasPermission(permissions, roles, perm),
+    permissionsEnforced,
+    can: (perm: string, fallbackRole?: string) =>
+      fallbackRole
+        ? canPerform(permissionsEnforced, permissions, effectiveRoles, perm, fallbackRole)
+        : hasPermission(permissions, roles, perm),
     // Tier checks read the RESOLVED roles so a custom role granted a member/admin
     // tier passes the same gate the API enforces.
     hasRole: (minRole: string) => hasMinRole(effectiveRoles, minRole),

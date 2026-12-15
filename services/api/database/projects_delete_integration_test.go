@@ -105,16 +105,24 @@ func TestInteg_ProjectRepo_DeleteCascade(t *testing.T) {
 	}
 
 	// --- seed feedback (keyed by discovery_id, not project_id) ---
+	//
+	// TWO readers per target, because feedback is one row per reader: a
+	// cascade that removed only the first row per target would leak every
+	// other reader's and the single-row seed would never notice.
 	feedbackCol := testDB.Collection("feedback")
+	feedbackReaders := []string{"alice", "bob"}
 	for _, discID := range []string{discDel, discKeep} {
-		if _, err := feedbackCol.InsertOne(ctx, bson.M{
-			"discovery_id": discID,
-			"target_type":  "insight",
-			"target_id":    "ins-1",
-			"rating":       5,
-			"created_at":   time.Now(),
-		}); err != nil {
-			t.Fatalf("seed feedback for %s: %v", discID, err)
+		for _, reader := range feedbackReaders {
+			if _, err := feedbackCol.InsertOne(ctx, bson.M{
+				"discovery_id": discID,
+				"user_id":      reader,
+				"target_type":  "insight",
+				"target_id":    "ins-1",
+				"rating":       models.RatingLike,
+				"created_at":   time.Now(),
+			}); err != nil {
+				t.Fatalf("seed feedback for %s/%s: %v", discID, reader, err)
+			}
 		}
 	}
 
@@ -169,8 +177,8 @@ func TestInteg_ProjectRepo_DeleteCascade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("count feedback for kept discovery: %v", err)
 	}
-	if n != 1 {
-		t.Errorf("feedback for kept discovery wrong row count: %d, want 1", n)
+	if n != int64(len(feedbackReaders)) {
+		t.Errorf("feedback for kept discovery wrong row count: %d, want %d (one per reader)", n, len(feedbackReaders))
 	}
 
 	// --- idempotency: a second cascade is a clean no-op ---

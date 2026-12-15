@@ -1,4 +1,4 @@
-import { hasMinRole, hasPermission } from '@/lib/rbac';
+import { canPerform, hasMinRole, hasPermission } from '@/lib/rbac';
 
 describe('hasMinRole', () => {
   it('admin meets every tier', () => {
@@ -32,5 +32,23 @@ describe('hasPermission', () => {
   });
   it('denies with no permissions resolved', () => {
     expect(hasPermission(undefined, ['viewer'], 'project.view')).toBe(false);
+  });
+});
+
+describe('canPerform', () => {
+  it('reads the permission when the server enforces permissions', () => {
+    expect(canPerform(true, ['feedback.give'], ['viewer'], 'feedback.give', 'admin')).toBe(true);
+    // A tier above the fallback does not help once permissions decide.
+    expect(canPerform(true, ['project.view'], ['admin'], 'feedback.give', 'viewer')).toBe(false);
+  });
+  it('reads the fallback tier when the server does not enforce permissions', () => {
+    expect(canPerform(false, [], ['viewer'], 'feedback.give', 'viewer')).toBe(true);
+    expect(canPerform(false, [], ['viewer'], 'project.edit', 'member')).toBe(false);
+    // A permission without a resolver is not an authority.
+    expect(canPerform(false, ['project.edit'], ['viewer'], 'project.edit', 'member')).toBe(false);
+  });
+  it('tolerates missing roles and permissions', () => {
+    expect(canPerform(false, undefined, undefined, 'ask.query', 'viewer')).toBe(false);
+    expect(canPerform(true, undefined, ['admin'], 'ask.query', 'viewer')).toBe(false);
   });
 });

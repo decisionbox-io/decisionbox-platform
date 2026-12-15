@@ -72,6 +72,7 @@ type ExplorationEngine struct {
 	// nonSQLLanguage / cubeSource describe the sole routable datasource
 	// when it is not SQL (see ExplorationEngineOptions.NonSQLLanguage).
 	nonSQLLanguage string
+	queryGuide     string
 	cubeSource     bool
 	// tableDatasource maps a canonical qualified "dataset.table" → the
 	// datasource id that owns it, on a multi-warehouse run. Used to reject
@@ -143,6 +144,14 @@ type ExplorationEngine struct {
 	correlationLookup           CorrelationLookupFunc
 	maxCorrelationLookupsPerRun int
 
+	// webSearch / webFetch serve web_search and web_fetch; nil when the run
+	// may not reach the web (see webOffered).
+	webSearch WebActionFunc
+	webFetch  WebActionFunc
+	// observed is every query result this run has seen, for the web
+	// lookup's egress check (see observeStep).
+	observed []string
+
 	// Mutated state. Tracked on the engine (not the conversation) so
 	// the budgets persist across retried steps and across action types.
 	lookupsUsed            int
@@ -182,7 +191,12 @@ const explorationMaxOutputTokensEnv = "EXPLORATION_MAX_OUTPUT_TOKENS"
 // bounded by the model's output cap and budgeted against the context window, so
 // it can never overflow. A non-reasoning model (Opus, GPT, ...) never reaches
 // this path and keeps exactly defaultExplorationMaxOutputTokens.
-const reasoningExplorationOutputTokens = 16384
+//
+// It was 16384, sized while the only thinking model under test was served
+// with a 16K output cap. Current thinking models (Qwen 3.x) routinely spend
+// more than that thinking before a single action, and a step cut off mid-think
+// is a step lost, so the ceiling is the 32K a thinking step actually uses.
+const reasoningExplorationOutputTokens = 32768
 
 // explorationReservedSystemTokens is the flat headroom kept for chat-template
 // scaffolding on top of the measured conversation input when budgeting the
@@ -338,7 +352,11 @@ type ExplorationEngineOptions struct {
 	// the action format the engine states, so a non-SQL source is never shown
 	// a SQL example.
 	NonSQLLanguage string
-	CubeSource     bool
+	// QueryGuide is that language's format reference
+	// (warehouse.QueryGuideOf), or empty. Stated in the system prompt so the
+	// first query is written in the source's format, not guessed.
+	QueryGuide string
+	CubeSource bool
 
 	// SchemaProvider serves on-demand schema actions issued by the LLM
 	// during a run (lookup_schema for L1 detail, search_tables for
@@ -366,6 +384,13 @@ type ExplorationEngineOptions struct {
 	// the whole run. 0 → DefaultMaxCorrelationLookupsPerRun. Negative → 0
 	// (off).
 	MaxCorrelationLookupsPerRun int
+
+	// WebSearch and WebFetch serve the outside-world actions web_search and
+	// web_fetch. Supplied by the caller from the build's web lookup when the
+	// project may reach the web; nil in a build without one, and the actions
+	// are then never offered. The caller's lookup enforces its own budgets.
+	WebSearch WebActionFunc
+	WebFetch  WebActionFunc
 
 	// StepIndexer is the run-scoped vector index that receives one
 	// upsert per completed step. Optional in tests, required in
@@ -529,6 +554,7 @@ func NewExplorationEngine(opts ExplorationEngineOptions) *ExplorationEngine {
 		primaryDatasource: primaryDS,
 		datasourceIDs:     datasourceIDs,
 		nonSQLLanguage:    opts.NonSQLLanguage,
+		queryGuide:        opts.QueryGuide,
 		cubeSource:        opts.CubeSource,
 		tableDatasource:   opts.TableDatasource,
 		maxSteps:          opts.MaxSteps,
@@ -548,6 +574,9 @@ func NewExplorationEngine(opts ExplorationEngineOptions) *ExplorationEngine {
 
 		correlationLookup:           opts.CorrelationLookup,
 		maxCorrelationLookupsPerRun: maxCorrelations,
+
+		webSearch: opts.WebSearch,
+		webFetch:  opts.WebFetch,
 
 		window:             opts.Window,
 		outputCap:          opts.OutputCap,
@@ -691,7 +720,7 @@ func (e *ExplorationEngine) Explore(
 
 	// Create conversation with system prompt
 	conversation := NewConversation(ConversationOptions{
-		SystemPrompt: explorationCtx.InitialPrompt,
+		SystemPrompt: e.systemPrompt(explorationCtx),
 		MaxMessages:  e.maxSteps * 2, // User + assistant per step
 	})
 
@@ -713,6 +742,9 @@ func (e *ExplorationEngine) Explore(
 	replayed := e.replayPrefix(ctx, conversation, e.resume)
 	if len(replayed.Steps) > 0 {
 		result.Steps = append(result.Steps, replayed.Steps...)
+		for _, st := range replayed.Steps {
+			e.observeStep(st)
+		}
 		result.TotalSteps = replayed.Steps[len(replayed.Steps)-1].Step
 	}
 	firstStep := result.TotalSteps + 1
@@ -912,6 +944,7 @@ func (e *ExplorationEngine) Explore(
 
 		// Add to results
 		result.Steps = append(result.Steps, explorationStep)
+		e.observeStep(explorationStep)
 		result.TotalSteps = step
 
 		// Report step for live status
@@ -1023,6 +1056,13 @@ type ExplorationAction struct {
 	// a zero pair and an absent one are different questions, and only one of
 	// them is an error worth re-prompting for.
 	GetCorrelations *CorrelationPair `json:"get_correlations"`
+
+	// web_search / web_fetch — an outside-world action: a query for the
+	// public web, or the URL of a page a search returned. Keys of their own,
+	// never "query": in this vocabulary a bare "query" means "run this SQL",
+	// and the parser matches it first.
+	WebSearch string `json:"web_search"`
+	WebFetch  string `json:"web_fetch"`
 
 	// Legacy / explicit-action shape — kept so a prompt can still
 	// say {"action": "query_data", ...}. The parser normalises
@@ -1196,6 +1236,10 @@ func ParseAction(response string, allowed []string) (*ExplorationAction, error) 
 		// incomplete pair still dispatches, so the executor can name this
 		// run's datasources back — more use to a model than a parse error.
 		action.Action = "get_correlations"
+	case strings.TrimSpace(action.WebSearch) != "":
+		action.Action = ActionWebSearch
+	case strings.TrimSpace(action.WebFetch) != "":
+		action.Action = ActionWebFetch
 	case action.Action == "complete":
 		// Legacy explicit complete — accept.
 	case action.Action == "query_data" && action.Query != "":
@@ -1232,7 +1276,19 @@ func actionAllowed(action string, allowed []string) bool {
 // with the explorer's full action set (nil = any). Kept as a method so
 // existing exploration tests don't need refactoring.
 func (e *ExplorationEngine) parseAction(response string) (*ExplorationAction, error) {
-	return ParseAction(response, nil)
+	action, err := ParseAction(response, nil)
+	if err != nil {
+		return nil, err
+	}
+	// An outside-world action on a run that may not reach the web is handled
+	// like an unparseable turn: the repair nudge restates the actions this
+	// run HAS, without spending a step, and a model that keeps reaching for it
+	// runs out of retries the way it would on any unusable reply. Never a
+	// step that only says "not available" — that would burn the run.
+	if isWebAction(action.Action) && !e.webOffered() {
+		return nil, fmt.Errorf("action %q is not available on this run", action.Action)
+	}
+	return action, nil
 }
 
 // normaliseToolEnvelope detects an Anthropic / OpenAI tool-use call
@@ -1312,6 +1368,26 @@ func normaliseToolEnvelope(jsonStr string, action *ExplorationAction) {
 			if action.QueryPurpose == "" {
 				action.QueryPurpose = in.Purpose
 			}
+		}
+	case ActionWebSearch:
+		if strings.TrimSpace(action.WebSearch) != "" {
+			return
+		}
+		var in struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal(env.Input, &in); err == nil {
+			action.WebSearch = strings.TrimSpace(in.Query)
+		}
+	case ActionWebFetch:
+		if strings.TrimSpace(action.WebFetch) != "" {
+			return
+		}
+		var in struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(env.Input, &in); err == nil {
+			action.WebFetch = strings.TrimSpace(in.URL)
 		}
 	case "complete":
 		if action.Done || action.Action == "complete" {
@@ -1533,7 +1609,7 @@ func jsonHasActionKey(s string) bool {
 	if err := json.Unmarshal([]byte(s), &probe); err != nil {
 		return false
 	}
-	for _, k := range []string{"query", "done", "action", "lookup_schema", "search_tables", "get_correlations"} {
+	for _, k := range []string{"query", "done", "action", "lookup_schema", "search_tables", "get_correlations", ActionWebSearch, ActionWebFetch} {
 		if _, ok := probe[k]; ok {
 			return true
 		}
@@ -1544,7 +1620,7 @@ func jsonHasActionKey(s string) bool {
 		var name string
 		if json.Unmarshal(nameRaw, &name) == nil {
 			switch name {
-			case "query_data", "lookup_schema", "search_tables", "get_correlations", "complete":
+			case "query_data", "lookup_schema", "search_tables", "get_correlations", ActionWebSearch, ActionWebFetch, "complete":
 				return true
 			}
 		}
@@ -1588,13 +1664,14 @@ type actionMenuSource struct {
 	multi  bool   // several routable datasources: actions name a datasource_id
 	nonSQL string // the sole datasource's query language, when it is not SQL
 	cube   bool   // the sole datasource is cube-shaped: no tables to look up
+	web    bool   // the run may reach the public web (web_search / web_fetch)
 }
 
 func (e *ExplorationEngine) menuSource() actionMenuSource {
 	if len(e.datasourceIDs) > 1 {
-		return actionMenuSource{multi: true}
+		return actionMenuSource{multi: true, web: e.webOffered()}
 	}
-	return actionMenuSource{nonSQL: e.nonSQLLanguage, cube: e.cubeSource}
+	return actionMenuSource{nonSQL: e.nonSQLLanguage, cube: e.cubeSource, web: e.webOffered()}
 }
 
 // explorationActionMenu is the single statement of the exploration action
@@ -1636,7 +1713,13 @@ func explorationActionMenu(withCorrelations bool, src actionMenuSource) (menu, c
 	carried = actions + ", or done"
 	if withCorrelations {
 		b.WriteString(`  {"rationale": "...", "get_correlations": {"a": "<datasource_id>", "b": "<datasource_id>"}} — check the reviewed join keys for a pair, or` + "\n")
-		carried = actions + ", get_correlations, or done"
+		actions += ", get_correlations"
+		carried = actions + ", or done"
+	}
+	if src.web {
+		b.WriteString(`  {"rationale": "...", "web_search": "..."}          — search the public web for an outside fact, or` + "\n")
+		b.WriteString(`  {"rationale": "...", "web_fetch": "https://..."}  — read a page a web_search returned, or` + "\n")
+		carried = actions + ", web_search, web_fetch, or done"
 	}
 	b.WriteString(`  {"done": true, "summary": "..."}                   — only when exploration is truly finished.`)
 	return b.String(), carried
@@ -1677,6 +1760,9 @@ func (e *ExplorationEngine) executeAction(
 
 	case "get_correlations":
 		return e.executeGetCorrelations(ctx, action, step)
+
+	case ActionWebSearch, ActionWebFetch:
+		return e.executeWeb(ctx, action, step)
 
 	case "complete":
 		return fmt.Sprintf("Exploration complete: %s", action.Reason)
@@ -2059,8 +2145,39 @@ func (e *ExplorationEngine) buildInitialMessage(explorationCtx ExplorationContex
 			e.maxCorrelationLookupsPerRun,
 		)
 	}
+	if e.webOffered() {
+		msg.WriteString(webActionsGuide)
+	}
 
 	return msg.String()
+}
+
+// systemPrompt is the run's discovery prompt — the domain pack — followed by
+// the engine's query contract for a source that is not SQL. The contract sits
+// in the system prompt, beside the pack it qualifies, so it carries the same
+// authority as a SQL line in the pack rather than less.
+func (e *ExplorationEngine) systemPrompt(explorationCtx ExplorationContext) string {
+	return explorationCtx.InitialPrompt + nonSQLContract(e.menuSource(), e.queryGuide)
+}
+
+// nonSQLContract states, once and from the engine, how queries are written
+// when the run's only datasource is not SQL. It is engine-owned because the
+// system prompt is a domain pack — shipped, generated, or edited per project —
+// and packs routinely carry a SQL dialect line and SELECT examples. This block
+// tells the model those are guidance on WHAT to analyse, not syntax, and
+// gives it the source's own format. Empty for a SQL run, which leaves the
+// system prompt as it was.
+func nonSQLContract(src actionMenuSource, guide string) string {
+	if src.multi || src.nonSQL == "" {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\nQUERY LANGUAGE: this datasource's queries are written in %s, not SQL — it rejects SQL. "+
+		"Where the instructions above name a SQL dialect or show SQL examples, read them as guidance on what to analyse, never as syntax.\n", src.nonSQL)
+	if guide != "" {
+		fmt.Fprintf(&b, "How to write a query in %s:\n%s\n", src.nonSQL, strings.TrimSpace(guide))
+	}
+	return b.String()
 }
 
 // normaliseRefs canonicalises and dedupes the table refs an LLM emits

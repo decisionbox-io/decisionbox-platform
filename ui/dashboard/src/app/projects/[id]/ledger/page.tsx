@@ -10,6 +10,7 @@ import {
   IconMap2, IconHistory, IconAdjustments, IconListDetails, IconSitemap,
 } from '@tabler/icons-react';
 import Shell from '@/components/layout/AppShell';
+import { usePermissions } from '@/components/PermissionProvider';
 import { SectionHeader, EmptyState, StatCard, SeverityBadge, AreaBadge, Th } from '@/components/common/UIComponents';
 import StoryTimeline from '@/components/ledger/StoryTimeline';
 import { ThreadMapWithProvider } from '@/components/ledger/ThreadMap';
@@ -159,6 +160,10 @@ export default function LedgerPage() {
   const [unsupported, setUnsupported] = useState(false);
   const [savingMode, setSavingMode] = useState(false);
   const [deciding, setDeciding] = useState<string>(''); // proposal id currently being decided
+  // Approving, rejecting or reverting a proposal changes the playbook; the API
+  // takes playbook.edit for it (the admin tier without a permission resolver).
+  const { can } = usePermissions();
+  const mayDecide = can('playbook.edit', 'admin');
   const [showFindings, setShowFindings] = useState(false); // advanced detail, collapsed by default
   const [level, setLevel] = useState<LedgerLevel>('story');
   const [graph, setGraph] = useState<LedgerGraph | null>(null);
@@ -679,10 +684,12 @@ export default function LedgerPage() {
                     </Group>
                     <Text size="sm" c="dimmed">{p.rationale}</Text>
                   </div>
-                  <Group gap="xs" wrap="nowrap" style={{ flexShrink: 0 }}>
-                    <Button size="xs" color="teal" loading={deciding === p.id} onClick={() => decide(p.id, 'approve')}>Approve</Button>
-                    <Button size="xs" variant="default" loading={deciding === p.id} onClick={() => decide(p.id, 'reject')}>Reject</Button>
-                  </Group>
+                  {mayDecide && (
+                    <Group gap="xs" wrap="nowrap" style={{ flexShrink: 0 }}>
+                      <Button size="xs" color="teal" loading={deciding === p.id} onClick={() => decide(p.id, 'approve')}>Approve</Button>
+                      <Button size="xs" variant="default" loading={deciding === p.id} onClick={() => decide(p.id, 'reject')}>Reject</Button>
+                    </Group>
+                  )}
                 </Group>
               ))}
             </Stack>
@@ -727,7 +734,7 @@ export default function LedgerPage() {
                     <Text size="sm" lineClamp={1}>{p.area_name || p.area_id}</Text>
                     {p.decided_by && <Text size="xs" c="dimmed">by {p.decided_by}</Text>}
                   </Group>
-                  {p.status === 'applied' && (
+                  {p.status === 'applied' && mayDecide && (
                     <Button size="xs" variant="default" loading={deciding === p.id} onClick={() => decide(p.id, 'revert')}>Revert</Button>
                   )}
                 </Group>

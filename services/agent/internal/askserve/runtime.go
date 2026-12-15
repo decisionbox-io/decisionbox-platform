@@ -63,6 +63,11 @@ type ProjectRuntime struct {
 	// and the loop stays read-only. Offered only on the native tool-calling path.
 	MutationTools []MutationTool
 
+	// ImagesSupported says the ask layer's model can be shown images on a tool
+	// result (llm.SupportsImages). Read tools are told, and images are passed
+	// on only when it is true.
+	ImagesSupported bool
+
 	// Schema serves lookup_schema (per datasource) and search_tables (across
 	// all datasources). Built eagerly from every datasource's cached schema —
 	// it needs no warehouse connection. May be nil when nothing is indexed.
@@ -121,6 +126,7 @@ type ProjectRuntimeOptions struct {
 	InsightsProvider  ai.InsightsProvider
 	KnowledgeProvider KnowledgeProvider
 	MutationTools     []MutationTool
+	ImagesSupported   bool
 	Schema            *SchemaRouter
 	Datasources       []DatasourceInfo
 	PrimaryID         string
@@ -146,6 +152,7 @@ func NewProjectRuntime(opts ProjectRuntimeOptions) *ProjectRuntime {
 		InsightsProvider:  opts.InsightsProvider,
 		KnowledgeProvider: opts.KnowledgeProvider,
 		MutationTools:     opts.MutationTools,
+		ImagesSupported:   opts.ImagesSupported,
 		Schema:            opts.Schema,
 		Datasources:       opts.Datasources,
 		PrimaryID:         opts.PrimaryID,

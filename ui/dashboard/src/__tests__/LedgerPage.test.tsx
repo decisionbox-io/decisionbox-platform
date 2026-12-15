@@ -15,6 +15,11 @@ jest.mock('@/components/ledger/updating', () => ({
   LEDGER_UPDATE_POLL_MS: 10,
 }));
 jest.mock('@mantine/notifications', () => ({ notifications: { show: jest.fn() } }));
+// Whether the reader may decide a playbook proposal (playbook.edit).
+let mockMayDecide = true;
+jest.mock('@/components/PermissionProvider', () => ({
+  usePermissions: () => ({ can: (perm: string) => perm !== 'playbook.edit' || mockMayDecide }),
+}));
 jest.mock('@/components/layout/AppShell', () => ({
   __esModule: true, default: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }));
@@ -199,6 +204,7 @@ const emptyGraph: LedgerGraph = {
 };
 
 beforeEach(() => {
+  mockMayDecide = true;
   jest.clearAllMocks();
   viewport = { x: 0, y: 0, zoom: 1 };
   // No run in progress unless a test says so. Reset, not just cleared: a
@@ -367,6 +373,20 @@ describe('LedgerPage', () => {
     const approve = await screen.findByRole('button', { name: /Approve/i });
     fireEvent.click(approve);
     await waitFor(() => expect(decidePackProposal).toHaveBeenCalledWith('p1', 'pr1', 'approve'));
+  });
+
+  it('offers no Approve or Reject to a role without playbook.edit', async () => {
+    mockMayDecide = false;
+    getLedger.mockResolvedValue(ledger);
+    getEvolutionSettings.mockResolvedValue({ project_id: 'p1', evolution_mode: 'admin_approval', frontier_policy: 'balanced' });
+    listPackProposals
+      .mockResolvedValueOnce([{ id: 'pr1', project_id: 'p1', action: 'add_area', area_id: 'fraud', rationale: 'r', status: 'proposed', created_at: '2026-01-01T00:00:00Z' }])
+      .mockResolvedValueOnce([]);
+    wrap();
+    // The proposal is still shown; only the decision is withheld.
+    expect(await screen.findByText('fraud')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Approve/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Reject/i })).not.toBeInTheDocument();
   });
 
   // --- The three levels (enterprise#389) ---

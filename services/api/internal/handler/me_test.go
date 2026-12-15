@@ -156,3 +156,37 @@ func TestMe_Returns401WhenContextHoldsNilPrincipal(t *testing.T) {
 		t.Fatalf("status = %d, want 401", w.Code)
 	}
 }
+
+type stubPermissionResolver struct{}
+
+func (stubPermissionResolver) Resolve(_ context.Context, p *auth.UserPrincipal) ([]string, []string, error) {
+	return p.Permissions, nil, nil
+}
+
+// permissions_enforced tells the dashboard which authority the API gates on:
+// the resolved permissions when a resolver is registered, else the role tier.
+func TestMe_PermissionsEnforced(t *testing.T) {
+	read := func(t *testing.T) interface{} {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/v1/me", nil)
+		req = req.WithContext(auth.WithUser(context.Background(), &auth.UserPrincipal{Sub: "u", Roles: []string{"viewer"}}))
+		w := httptest.NewRecorder()
+		Me(w, req)
+		var resp APIResponse
+		if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return resp.Data.(map[string]interface{})["permissions_enforced"]
+	}
+
+	auth.RegisterPermissionResolver(nil)
+	if got := read(t); got != false {
+		t.Errorf("no resolver: permissions_enforced = %v, want false", got)
+	}
+
+	auth.RegisterPermissionResolver(stubPermissionResolver{})
+	t.Cleanup(func() { auth.RegisterPermissionResolver(nil) })
+	if got := read(t); got != true {
+		t.Errorf("resolver registered: permissions_enforced = %v, want true", got)
+	}
+}

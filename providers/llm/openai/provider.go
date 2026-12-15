@@ -59,7 +59,7 @@ func init() {
 	}, gollm.ProviderMeta{
 		Name:        "OpenAI",
 		Description: "OpenAI API - GPT-4o, GPT-4o-mini, and compatible APIs",
-		ConfigFields: append(append([]gollm.ConfigField{
+		ConfigFields: append(append(append([]gollm.ConfigField{
 			{
 				Key:         "model",
 				Label:       "Model",
@@ -70,7 +70,7 @@ func init() {
 				Description: "Pick a catalogued model or type any OpenAI model ID.",
 			},
 			{Key: "base_url", Label: "Base URL", Type: "string", Default: "https://api.openai.com/v1", Description: "For OpenAI-compatible APIs"},
-		}, gollm.ContextWindowConfigFields()...), gollm.TLSConfigFields()...),
+		}, gollm.ContextWindowConfigFields()...), gollm.TLSConfigFields()...), gollm.ImageInputConfigFields()...),
 		AuthMethods: []gollm.AuthMethod{
 			{
 				ID: "api_key", Name: "API Key",
@@ -95,6 +95,13 @@ func init() {
 		// response_format json_schema (non-strict, so open-ended objects
 		// in the schema stay expressible).
 		SupportsStructuredOutput: true,
+		// A text-only model rejects image parts, and a base_url can point
+		// this provider at anything, so only a catalog row that says so
+		// counts; the image_input config field covers the rest.
+		ImageInput: func(model string, _ gollm.ProviderConfig) bool {
+			meta, ok := gollm.GetProviderMeta(providerName)
+			return ok && meta.ImageInputFor(model)
+		},
 	})
 }
 
@@ -174,8 +181,14 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req gollm.ChatRequest) (*goll
 	// effort set by a caller does NOT cross an opaque hop. See
 	// NormalizeReasoningEffort, whose doc explains why, including the two
 	// rounds of trying it the other way.
+	//
+	// "Thinking off" is the exception that has to be read first: it is not a
+	// reasoning_effort value, so normalising would clear it, and a Qwen 3
+	// route is exactly the uncatalogued target it exists for.
+	effort := req.ReasoningEffort
 	req = gollm.NormalizeReasoningEffort(providerName, p.model, req)
 	body := openaicompat.BuildRequestBody(p.model, req)
+	openaicompat.ApplyThinkingOff(&body, p.model, effort)
 
 	jsonBody, err := json.Marshal(body)
 	if err != nil {

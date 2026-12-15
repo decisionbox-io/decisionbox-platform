@@ -173,6 +173,10 @@ func embedTextForStep(step models.ExplorationStep) string {
 		b.WriteString("[SQL]: ")
 		b.WriteString(step.Query)
 	}
+	if step.WebInput != "" {
+		b.WriteString("[WEB]: ")
+		b.WriteString(step.WebInput)
+	}
 	return strings.TrimSpace(b.String())
 }
 

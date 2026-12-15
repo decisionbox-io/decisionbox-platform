@@ -56,12 +56,12 @@ func (c *counters) deps() layerSetDeps {
 			c.specs = append(c.specs, spec)
 			return &countingProviderStub{id: c.providerBuilds}, llmlayer.ProviderConfig(spec, cred, llmlayer.BuildOptions{}), nil
 		},
-		resolveBudget: func(_ context.Context, _ gollm.Provider, spec llmlayer.LayerSpec, persisted int) (int, int, bool) {
+		resolveBudget: func(_ context.Context, _ gollm.Provider, spec llmlayer.LayerSpec, persisted int) (int, int, gollm.ModelCapabilities) {
 			c.budgetResolves++
 			if persisted > 0 {
-				return persisted, 8000, false
+				return persisted, 8000, gollm.ModelCapabilities{}
 			}
-			return 100000, 8000, false
+			return 100000, 8000, gollm.ModelCapabilities{}
 		},
 		persistedWindow: func(_ context.Context, _ llmlayer.LayerSpec) int {
 			c.windowReads++
@@ -337,6 +337,45 @@ func TestEachLayersClientIsTaggedWithItsPhase(t *testing.T) {
 		if got := set.For(layer).Client.Phase(); got != models.PhaseValidation {
 			t.Errorf("%s client phase = %q, want %q", layer, got, models.PhaseValidation)
 		}
+	}
+}
+
+// Behind a managed gateway every layer names an alias the catalog does not
+// know, so whether Ask's model can be shown images comes from what the gateway
+// reports for that alias. Without it Ask told a model that sees images that it
+// could not, and refused every picture and scanned page on DecisionBox AI.
+func TestLayerImagesFromWhatTheGatewayReports(t *testing.T) {
+	p := &models.Project{}
+	p.LLM = models.LLMConfig{Provider: "openai", Model: "decisionbox-analysis-model"}
+	p.LLMProviders = []llmlayer.ProviderEntry{{ID: llmlayer.DefaultProviderID, Provider: "openai", Config: map[string]string{"base_url": "https://gateway.example/v1"}}}
+	p.LayerModels = map[string]llmlayer.LayerModel{
+		llmlayer.DefaultLayer:   {ProviderID: llmlayer.DefaultProviderID, Model: "decisionbox-analysis-model"},
+		llmlayer.LayerAsk:       {ProviderID: llmlayer.DefaultProviderID, Model: "decisionbox-ask-model"},
+		llmlayer.LayerAskRouter: {ProviderID: llmlayer.DefaultProviderID, Model: "decisionbox-ask-router-model", Config: map[string]string{gollm.ImageInputKey: "false"}},
+	}
+	p.LLMConfigVersion = llmlayer.ConfigVersion
+
+	c := &counters{}
+	deps := c.deps()
+	deps.resolveBudget = func(_ context.Context, _ gollm.Provider, spec llmlayer.LayerSpec, _ int) (int, int, gollm.ModelCapabilities) {
+		// The gateway says both of these aliases' models see images.
+		see := spec.Model == "decisionbox-ask-model" || spec.Model == "decisionbox-ask-router-model"
+		return 200000, 8000, gollm.ModelCapabilities{ImageInput: see}
+	}
+	set, err := buildLayerSet(context.Background(), layerSetInput{
+		project: p, projectID: "p1", layers: []string{llmlayer.LayerAsk, llmlayer.LayerAskRouter}, deps: deps,
+	})
+	if err != nil {
+		t.Fatalf("buildLayerSet: %v", err)
+	}
+	if !set.For(llmlayer.LayerAsk).Images {
+		t.Error("the ask layer's alias is reported to see images, so the layer must say it can")
+	}
+	if set.For(llmlayer.DefaultLayer).Images {
+		t.Error("an alias the gateway reports nothing for must not be taken to see images")
+	}
+	if set.For(llmlayer.LayerAskRouter).Images {
+		t.Error("the operator's image_input=false must win over what the gateway reports")
 	}
 }
 

@@ -129,11 +129,19 @@ type InsightSummary struct {
 	Date          string `json:"date"`
 }
 
-// FeedbackSummary is a compact representation of user feedback for LLM context.
+// FeedbackSummary is a compact representation of user feedback for LLM
+// context: ONE entry per rated finding, not one per reader.
+//
+// Feedback is stored per reader, so a finding can carry several ratings that
+// disagree. Rating is the aggregate verdict and Likes / Dislikes are the split
+// behind it, which is what keeps the prompt honest: "AVOID" reads as equally
+// final for 1-of-9 readers as for 9-of-9 unless the counts travel with it.
 type FeedbackSummary struct {
 	InsightName string `json:"insight_name"`
 	Rating      string `json:"rating"`
 	Comment     string `json:"comment,omitempty"`
+	Likes       int    `json:"likes"`
+	Dislikes    int    `json:"dislikes"`
 }
 
 // RecommendationSummary is a compact representation of a previous recommendation.

@@ -29,6 +29,11 @@ type modelInfoResponse struct {
 			MaxInputTokens  *int `json:"max_input_tokens"`
 			MaxOutputTokens *int `json:"max_output_tokens"`
 			MaxTokens       *int `json:"max_tokens"`
+			// SupportsReasoning is LiteLLM's model-cost-map flag for a model
+			// that thinks before it answers. The proxy name is an alias the
+			// catalog cannot see through, so this is how a thinking model
+			// behind the gateway gets budgets sized for its thinking.
+			SupportsReasoning *bool `json:"supports_reasoning"`
 		} `json:"model_info"`
 	} `json:"data"`
 }
@@ -81,6 +86,9 @@ func (p *LiteLLMProvider) fetchModelInfo(ctx context.Context) (map[string]gollm.
 			caps.MaxOutputTokens = *m.ModelInfo.MaxOutputTokens
 		case m.ModelInfo.MaxTokens != nil && *m.ModelInfo.MaxTokens > 0:
 			caps.MaxOutputTokens = *m.ModelInfo.MaxTokens
+		}
+		if m.ModelInfo.SupportsReasoning != nil && *m.ModelInfo.SupportsReasoning {
+			caps.Reasoning = true
 		}
 		out[m.ModelName] = caps
 	}

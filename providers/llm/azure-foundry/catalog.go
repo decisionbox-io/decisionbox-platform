@@ -162,6 +162,7 @@ func buildAzureFoundryCatalog() []gollm.ModelEntry {
 			Pricing:          gollm.TokenPricing{InputPerMillion: haiku55In, OutputPerMillion: haiku55Out, LongContextThreshold: haiku55LongContextThreshold, LongContextMultiplier: haiku55LongContextMultiplier},
 			Reasoning:        true,
 			AdaptiveThinking: true,
+			ThinkingOff:      "disabled",
 		},
 		{
 			ID:              "claude-opus-4-7",
@@ -229,6 +230,7 @@ func buildAzureFoundryCatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt5InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 5.0, OutputPerMillion: 15.0},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-5-mini",
@@ -238,6 +240,7 @@ func buildAzureFoundryCatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt5InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 0.30, OutputPerMillion: 1.20},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-4.1",
@@ -247,6 +250,7 @@ func buildAzureFoundryCatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt41InputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 2.0, OutputPerMillion: 8.0},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-4o",
@@ -256,6 +260,7 @@ func buildAzureFoundryCatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt4oInputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 2.50, OutputPerMillion: 10.0},
+			ImageInput:      true,
 		},
 		{
 			ID:              "gpt-4o-mini",
@@ -265,6 +270,7 @@ func buildAzureFoundryCatalog() []gollm.ModelEntry {
 			MaxInputTokens:  gpt4oInputWindow,
 			Encoding:        encO200KBase,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 0.15, OutputPerMillion: 0.60},
+			ImageInput:      true,
 		},
 		{
 			ID:              "mistral-large-2411",

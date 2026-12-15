@@ -3,6 +3,8 @@
  */
 import '@testing-library/jest-dom';
 import { render } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { CitationLink } from '@/components/citations/CitationLink';
 
 // The component is shared by the Ask page (markdown answers) and the
@@ -95,5 +97,29 @@ describe('CitationLink', () => {
     // The tooltip contains exactly the bold name; nothing on a new
     // line after it.
     expect(container.querySelector('strong')?.textContent).toBe('Short');
+  });
+
+  it('colours the tooltip from tokens rather than from a literal', () => {
+    // Jest does not render CSS, so this reads the module. The point is not
+    // the hue: it is that the tooltip's text and its background are a PAIR
+    // of `--db-*` names. A surface built on `--db-text-primary` with a
+    // literal `white` on it is readable only while that token is dark — and
+    // the enterprise business view remaps these names onto a palette where
+    // it is near-white, which left the tooltip white on white.
+    const css = readFileSync(
+      join(__dirname, '..', 'components', 'citations', 'CitationLink.module.css'),
+      'utf8',
+    );
+    //
+    // The hovered and focused badge is the same shape: a number drawn on the
+    // link colour, which in such a subtree is a lighter blue than the one
+    // white was chosen against.
+    for (const selector of ['.citeTooltip {', '.citeBadge:hover,']) {
+      const start = css.indexOf(selector);
+      expect([selector, start > -1]).toEqual([selector, true]);
+      const block = css.slice(start, css.indexOf('}', start));
+      expect([selector, /background:\s*var\(--db-/.test(block)]).toEqual([selector, true]);
+      expect([selector, /\bcolor:\s*var\(--db-/.test(block)]).toEqual([selector, true]);
+    }
   });
 });

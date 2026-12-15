@@ -98,3 +98,20 @@ func TestOutputConfigOverrideOffMeansLowest(t *testing.T) {
 		t.Errorf("override off gave %v, want %q", got, gollm.ReasoningEffortLow)
 	}
 }
+
+func TestThinkingOffOnlyForOffOnAModelThatHasIt(t *testing.T) {
+	if got := ThinkingOff(gollm.ReasoningEffortOff, "disabled"); got == nil || got["type"] != "disabled" {
+		t.Errorf("off + disabled = %#v", got)
+	}
+	if got := ThinkingOff(" OFF ", "disabled"); got == nil {
+		t.Error("off is matched case- and space-insensitively")
+	}
+	for _, effort := range []string{"", gollm.ReasoningEffortOn, gollm.ReasoningEffortLow, gollm.ReasoningEffortHigh} {
+		if got := ThinkingOff(effort, "disabled"); got != nil {
+			t.Errorf("effort %q switched thinking off: %#v", effort, got)
+		}
+	}
+	if got := ThinkingOff(gollm.ReasoningEffortOff, ""); got != nil {
+		t.Errorf("a model with no way to switch off got %#v", got)
+	}
+}

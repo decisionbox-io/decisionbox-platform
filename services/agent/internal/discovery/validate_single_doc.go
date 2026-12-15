@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	valmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models/validation"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/scoring"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/validation/verifier"
@@ -35,6 +36,12 @@ type ValidateSingleDocInput struct {
 	WH             verifier.WarehouseInfo
 	Disc           verifier.DiscoveryContext
 	Executor       verifier.Executor
+
+	// ScoringCfg is the scoring engine's calibration to re-derive this
+	// document's confidence against. The zero value is the current default,
+	// which is what a caller with nothing to say should pass -- the engine
+	// falls back rather than scoring against an empty table.
+	ScoringCfg scoring.Config
 
 	DocKind  valmodels.DocKind
 	DocID    string
@@ -109,6 +116,22 @@ func ValidateSingleDoc(ctx context.Context, in ValidateSingleDocInput) (models.V
 			return models.ValidationResult{}, fmt.Errorf("validateInsights returned %d results, expected 1", len(results))
 		}
 		target.Validation = one[0].Validation
+		// The verdict just changed, so the confidence derived from it is
+		// stale. Re-derived here rather than left for the caller, so the one
+		// document can never be persisted with a confidence from verdict X
+		// beside a validation that says Y -- an internally contradictory
+		// document, which is worse than either staleness alone.
+		//
+		// The confidence axis and the priority rollup over it. Severity and
+		// risk_score stay FROZEN: severity is magnitude x weight, and a
+		// validation run changes neither -- so a stored severity is an
+		// immutable fact about the run that produced it. That is also why no
+		// vector-store method is needed here: the Qdrant payload's `severity`
+		// filter can never drift, and its other scoring field is write-only.
+		//
+		// Priority is the exception and must move, because one of its two
+		// inputs just did.
+		rescoreTargetInsight(target, in.ScoringCfg)
 		return results[0], nil
 
 	case valmodels.DocRecommendation:
@@ -134,9 +157,75 @@ func ValidateSingleDoc(ctx context.Context, in ValidateSingleDocInput) (models.V
 			return models.ValidationResult{}, fmt.Errorf("validateRecommendations returned %d results, expected 1", len(results))
 		}
 		target.Validation = one[0].Validation
+		rescoreTargetRecommendation(target, in.ScoringCfg)
 		return results[0], nil
 
 	default:
 		return models.ValidationResult{}, fmt.Errorf("unsupported doc_kind %q", in.DocKind)
+	}
+}
+
+// rescoreTargetInsight and rescoreTargetRecommendation re-derive one
+// document's confidence axis in place and leave its severity axis exactly as
+// the run that produced it left it.
+//
+// Through the engine's own RescoreConfidence rather than a merge written here,
+// because deciding which fields survive a re-validation is a property of the
+// scoring model and not of this call site. The engine states the asymmetry and
+// a test holds it field by field.
+//
+// A document that was never scored at all -- a legacy row an operator clicked
+// Run validation on -- gets its CONFIDENCE axis derived and keeps its legacy
+// severity word. It is tempting to score it in full instead, on the grounds
+// that the one action whose purpose is to re-derive a grade should produce
+// one. Two things rule that out:
+//
+//   - The severity it would get carries no information. This path has one
+//     stored document in hand and no datasource context, so the home currency
+//     cannot be resolved and no amount qualifies -- the derivation would land
+//     on the area baseline and replace the model's word with a band that says
+//     only "not quantified".
+//   - It would make the severity filter lie. `severity` is an indexed vector
+//     payload field and the search handler filters on it BEFORE hydrating
+//     rows, so a row whose Mongo severity moved while its indexed copy did
+//     not is a row that answers the wrong query. Severity not moving on this
+//     path is precisely what makes a payload update unnecessary, and spending
+//     a vector-store method on every provider to buy a baseline band would be
+//     paying a lot for nothing.
+//
+// A new discovery run grades such a finding on the current engine, which is
+// what the legacy badge in the dashboard says.
+func rescoreTargetInsight(target *models.Insight, cfg scoring.Config) {
+	// Only the calibration: this path holds one stored document, has no
+	// datasource context, and does not recompute the severity half at all.
+	in := insightScoringInput(*target, scoringContext{cfg: cfg})
+	prior := models.Scoring{}
+	if target.Scoring != nil {
+		prior = *target.Scoring
+	}
+	derived := scoring.RescoreConfidence(prior, in)
+	target.Scoring = &derived
+	target.Confidence = derived.ConfidenceScore
+	// Severity and risk_score are deliberately NOT written. They are frozen
+	// on this path, and writing an unchanged value would still be this layer
+	// claiming authorship of a field it did not derive.
+}
+
+func rescoreTargetRecommendation(target *models.Recommendation, cfg scoring.Config) {
+	in := recommendationScoringInput(*target, cfg)
+	prior := models.Scoring{}
+	if target.Scoring != nil {
+		prior = *target.Scoring
+	}
+	derived := scoring.RescoreConfidence(prior, in)
+	target.Scoring = &derived
+	target.Confidence = derived.ConfidenceScore
+	// Priority is the one mirrored field that DOES move here, because the
+	// tier is the matrix over this recommendation's verdict and the severity
+	// it inherited -- and the verdict is what just changed. Left alone when
+	// there is no tier: a legacy row's integer is the analysis model's own
+	// ranking, and zeroing it would destroy the only value it has.
+	if derived.PriorityTier != "" {
+		target.Priority = scoring.RecommendationPriority(derived.PriorityTier)
 	}
 }

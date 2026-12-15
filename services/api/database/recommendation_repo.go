@@ -51,20 +51,24 @@ func (r *RecommendationRepository) GetByID(ctx context.Context, id string) (*com
 	return &rec, nil
 }
 
-// ListByProject returns a page of the project's documents, excluding the ones
-// already marked as duplicates. ListByProjectFiltered is the same query with
-// that choice made explicitly.
-func (r *RecommendationRepository) ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneRecommendation, error) {
-	return r.ListByProjectFiltered(ctx, projectID, limit, offset, ListFilter{})
+// ListByProject returns a page of the project's documents in the given order,
+// excluding the ones already marked as duplicates. ListByProjectFiltered is the
+// same query with that choice made explicitly.
+func (r *RecommendationRepository) ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneRecommendation, error) {
+	return r.ListByProjectFiltered(ctx, projectID, limit, offset, sort, ListFilter{})
 }
 
 // ListByProjectFiltered is ListByProject with the duplicate handling stated.
-func (r *RecommendationRepository) ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error) {
+func (r *RecommendationRepository) ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, sort string, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error) {
 	if limit <= 0 {
 		limit = 50
 	}
+	order, err := ListSort(sort)
+	if err != nil {
+		return nil, err
+	}
 	opts := options.Find().
-		SetSort(bson.D{{Key: "created_at", Value: -1}}).
+		SetSort(order).
 		SetLimit(int64(limit)).
 		SetSkip(int64(offset))
 

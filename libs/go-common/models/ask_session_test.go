@@ -135,7 +135,7 @@ func TestAskSession_EffectiveSurface(t *testing.T) {
 }
 
 func TestKnownAskSurface(t *testing.T) {
-	for _, s := range []string{"", AskSurfaceAsk, AskSurfacePlaybook} {
+	for _, s := range []string{"", AskSurfaceAsk, AskSurfacePlaybook, AskSurfaceBot} {
 		if !KnownAskSurface(s) {
 			t.Errorf("KnownAskSurface(%q) = false, want true", s)
 		}

@@ -1233,11 +1233,17 @@ func TestFigures_CorrectionDeclinesWhenAMetricWouldDesync(t *testing.T) {
 
 // --- Review round 28.
 
-// TestFigures_ARestatementCannotChangeTheUnit — round 28.
+// TestFigures_ARestatementCannotChangeTheUnit — round 28, revised.
 //
 // A checked 0.25x referenced with unit percent became "0.25%" where the same quantity is 25%,
 // and held, because the value copied across untouched. Converting would mean inventing an
-// operation the contract never described, so the mismatch is refused.
+// operation the contract never described.
+//
+// Round 28 refused the mismatch. That left the reference unresolved, and an unresolved
+// reference drops its whole recommendation -- which a model that writes one wrong unit on
+// every reference (Qwen 3.8 wrote `plain` throughout) turns into zero recommendations. The
+// restatement now takes the referenced figure's unit instead: the number still cannot
+// change notation, because it renders in the one it was checked in.
 func TestFigures_ARestatementCannotChangeTheUnit(t *testing.T) {
 	ins := models.Insight{
 		ID:             "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -1254,8 +1260,11 @@ func TestFigures_ARestatementCannotChangeTheUnit(t *testing.T) {
 	usWriter.attachRecommendationFigureVerdicts(recs, []models.Insight{ins})
 	usWriter.renderRecommendationFigures(recs)
 
-	if v := recs[0].FigureVerdicts[0]; v.Status != models.FigureUndecidable {
-		t.Errorf("status = %q, want undecidable for a unit change", v.Status)
+	if v := recs[0].FigureVerdicts[0]; v.Status != models.FigureHolds {
+		t.Errorf("status = %q (%s), want holds once the reference takes the checked unit", v.Status, v.Reason)
+	}
+	if recs[0].Figures[0].Unit != models.UnitMultiple {
+		t.Errorf("unit = %q, want the referenced figure's multiple", recs[0].Figures[0].Unit)
 	}
 	if strings.Contains(recs[0].Description, "0.25%") {
 		t.Errorf("a multiple was published as a percentage: %q", recs[0].Description)

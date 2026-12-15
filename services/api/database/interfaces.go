@@ -9,11 +9,54 @@ import (
 )
 
 // ProjectRepo abstracts project CRUD operations for handler unit testing.
+// ProjectWriteOptions are the LLM-configuration concerns of a project write.
+//
+// They are options on the WRITE rather than properties of the project because
+// each is about what this particular request may do, which the document
+// cannot say.
+type ProjectWriteOptions struct {
+	// ExpectLLMConfigRevision, when set, makes the write apply only while the
+	// stored llm_config_revision still equals it, and returns
+	// ErrLLMConfigRevisionConflict otherwise. The handler compares the
+	// revision too, against the document it read — but that alone leaves a
+	// window one request wide in which two saves both pass and the second
+	// silently replaces the first.
+	ExpectLLMConfigRevision *int
+	// AdvanceLLMConfigRevision increments the stored revision as part of the
+	// write. Set when this request CHANGED the configuration, so that two
+	// concurrent changes cannot publish different configurations under one
+	// revision — which would make a stale pin acceptable.
+	AdvanceLLMConfigRevision bool
+	// Baseline is the project as the caller READ it, before merging the
+	// request onto it. When set, the write carries only the fields this
+	// request actually changed.
+	//
+	// This is what stops a write replaying its own stale copy of fields it
+	// never touched. The update handler reads the project, merges a request
+	// onto it and hands the whole struct back here — so without a baseline
+	// every write is a whole-document write, and a rename made from a read
+	// taken before someone else's save silently reverted it. That is one
+	// hazard with as many entrances as there are fields and callers; scoping
+	// the write to the diff closes all of them at once, and needs nothing
+	// from the caller except the truth about what it read.
+	//
+	// Nil means the old behaviour: write the document whole. Kept for the
+	// paths that legitimately own every field, such as a create.
+	Baseline *models.Project
+}
+
 type ProjectRepo interface {
 	Create(ctx context.Context, p *models.Project) error
 	GetByID(ctx context.Context, id string) (*models.Project, error)
 	List(ctx context.Context, limit, offset int) ([]*models.Project, error)
 	Update(ctx context.Context, id string, p *models.Project) error
+	// UpdateProjectWrite writes a project, with the revision options below
+	// and against a BASELINE: the project as this request read it, before it
+	// merged anything onto it.
+	//
+	// The baseline is what makes the write field-scoped. See
+	// ProjectWriteOptions.Baseline.
+	UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts ProjectWriteOptions) error
 	Delete(ctx context.Context, id string) error
 	// DeleteCascade removes the project AND all rows in its
 	// project-scoped child collections + feedback by discovery_id.
@@ -132,9 +175,23 @@ type RunStepRepo interface {
 }
 
 // FeedbackRepo abstracts feedback operations for handler unit testing.
+//
+// Every per-reader method takes the caller's id, because a rating belongs to
+// its author and the author is part of the lookup key. The signatures took the
+// author as a new ARGUMENT rather than an option precisely so the compiler
+// enumerates every call site: a feedback read or write that forgot to say who
+// is asking used to be the bug, not a compile error.
+//
+// The reads return models.TargetFeedback — the caller's own rating plus the
+// totals — never the rows, so no caller can accidentally serve one reader's
+// comment to another.
 type FeedbackRepo interface {
-	Upsert(ctx context.Context, fb *models.Feedback) (*models.Feedback, error)
-	ListByDiscovery(ctx context.Context, discoveryID string) ([]*models.Feedback, error)
+	Upsert(ctx context.Context, fb *models.Feedback) (*models.TargetFeedback, error)
+	ListByDiscovery(ctx context.Context, discoveryID, userID string) ([]*models.TargetFeedback, error)
+	// ListRowsByDiscovery is the un-aggregated read, authors and comments
+	// included. Only an admin-gated route may serve it — see the repository.
+	ListRowsByDiscovery(ctx context.Context, discoveryID string) ([]*models.Feedback, error)
+	DeleteMine(ctx context.Context, discoveryID, userID, targetType, targetID string) (*models.TargetFeedback, error)
 	Delete(ctx context.Context, id string) error
 }
 
@@ -149,12 +206,12 @@ type InsightRepo interface {
 	Create(ctx context.Context, insight *commonmodels.StandaloneInsight) error
 	CreateMany(ctx context.Context, insights []*commonmodels.StandaloneInsight) error
 	GetByID(ctx context.Context, id string) (*commonmodels.StandaloneInsight, error)
-	ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneInsight, error)
+	ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneInsight, error)
 	ListByDiscovery(ctx context.Context, discoveryID string) ([]*commonmodels.StandaloneInsight, error)
 	CountByProject(ctx context.Context, projectID string) (int64, error)
 	// The Filtered forms state what the three above leave implicit: marked
 	// duplicates are excluded. Handlers that expose an opt-in call these.
-	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
+	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, sort string, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
 	ListByDiscoveryFiltered(ctx context.Context, discoveryID string, f ListFilter) ([]*commonmodels.StandaloneInsight, error)
 	CountByProjectFiltered(ctx context.Context, projectID string, f ListFilter) (int64, error)
 	UpdateEmbedding(ctx context.Context, id string, embeddingText, embeddingModel string) error
@@ -167,12 +224,12 @@ type RecommendationRepo interface {
 	Create(ctx context.Context, rec *commonmodels.StandaloneRecommendation) error
 	CreateMany(ctx context.Context, recs []*commonmodels.StandaloneRecommendation) error
 	GetByID(ctx context.Context, id string) (*commonmodels.StandaloneRecommendation, error)
-	ListByProject(ctx context.Context, projectID string, limit, offset int) ([]*commonmodels.StandaloneRecommendation, error)
+	ListByProject(ctx context.Context, projectID string, limit, offset int, sort string) ([]*commonmodels.StandaloneRecommendation, error)
 	ListByDiscovery(ctx context.Context, discoveryID string) ([]*commonmodels.StandaloneRecommendation, error)
 	CountByProject(ctx context.Context, projectID string) (int64, error)
 	// The Filtered forms state what the three above leave implicit: marked
 	// duplicates are excluded. Handlers that expose an opt-in call these.
-	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
+	ListByProjectFiltered(ctx context.Context, projectID string, limit, offset int, sort string, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
 	ListByDiscoveryFiltered(ctx context.Context, discoveryID string, f ListFilter) ([]*commonmodels.StandaloneRecommendation, error)
 	CountByProjectFiltered(ctx context.Context, projectID string, f ListFilter) (int64, error)
 	UpdateEmbedding(ctx context.Context, id string, embeddingText, embeddingModel string) error

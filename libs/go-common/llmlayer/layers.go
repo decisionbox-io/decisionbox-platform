@@ -50,6 +50,10 @@ const (
 	LayerAskRouter = "ask_router"
 	// LayerAskSuggestions — the suggested starter questions on insight pages.
 	LayerAskSuggestions = "ask_suggestions"
+	// LayerAskAssist — helping people while they write an Ask question:
+	// suggested questions, completions as they type, "did you mean".
+	// Latency-bound, so it wants a fast model.
+	LayerAskAssist = "ask_assist"
 	// LayerTableDescriptions — schema-index table descriptions (the legacy
 	// blurb_llm slot).
 	LayerTableDescriptions = "table_descriptions"
@@ -58,13 +62,24 @@ const (
 	LayerSourceSummary = "source_summary"
 	// LayerPackGen — domain pack (Playbook) generation.
 	LayerPackGen = "pack_gen"
-	// LayerFileIngestion — file ingestion's classifier and modeller. One
-	// layer, two jobs: they have separate token budgets but share a model.
+	// LayerFileIngestion — file ingestion: reading uploaded spreadsheets and
+	// writing the script that builds the warehouse from them.
 	LayerFileIngestion = "file_ingestion"
+	// LayerIngestionReview — file ingestion's second look: reviewing a built
+	// warehouse against the files before it goes live.
+	LayerIngestionReview = "ingestion_review"
 	// LayerExecSummary — executive summary generation.
 	LayerExecSummary = "exec_summary"
 	// LayerReportStyle — interpreting a report's requested style.
 	LayerReportStyle = "report_style"
+	// LayerUserProfile — writing the short profile of a person from the
+	// answers they gave and the findings they said were relevant to them.
+	LayerUserProfile = "user_profile"
+	// LayerBots — a person's bots' own calls: the interview that shapes a
+	// new bot, deciding whether a finished run or an alert is worth writing
+	// to its person, and folding the older part of a bot conversation into
+	// its running summary. Small and frequent.
+	LayerBots = "bots"
 )
 
 // Layer groups. The dashboard renders main layers expanded and small
@@ -186,6 +201,12 @@ var layers = []Descriptor{
 		Group:       GroupSmall,
 	},
 	{
+		Key:         LayerAskAssist,
+		Label:       "Ask assist",
+		Description: "Suggesting questions and completing them as people type in Ask. Runs on every pause in typing, so it wants a fast, inexpensive model without extended thinking.",
+		Group:       GroupSmall,
+	},
+	{
 		Key:         LayerTableDescriptions,
 		Label:       "Table descriptions",
 		Description: "The searchable description written for each table during schema indexing.",
@@ -209,7 +230,13 @@ var layers = []Descriptor{
 	{
 		Key:         LayerFileIngestion,
 		Label:       "File ingestion",
-		Description: "Classifying uploaded files and modelling them into tables.",
+		Description: "Reading uploaded spreadsheets and writing the script that builds the warehouse from them.",
+		Group:       GroupSmall,
+	},
+	{
+		Key:         LayerIngestionReview,
+		Label:       "File ingestion review",
+		Description: "Reviewing a warehouse built from uploaded files before it goes live.",
 		Group:       GroupSmall,
 	},
 	{
@@ -222,6 +249,18 @@ var layers = []Descriptor{
 		Key:         LayerReportStyle,
 		Label:       "Report style",
 		Description: "Interpreting the style a requested report should be written in.",
+		Group:       GroupSmall,
+	},
+	{
+		Key:         LayerUserProfile,
+		Label:       "User profile",
+		Description: "Writing a person's profile from what they told us about their work and which findings they said mattered to them.",
+		Group:       GroupSmall,
+	},
+	{
+		Key:         LayerBots,
+		Label:       "Bots",
+		Description: "People's bots: the interview that shapes a new bot, the note after a run, alert checks, and summarising long bot conversations.",
 		Group:       GroupSmall,
 	},
 }

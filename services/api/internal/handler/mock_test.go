@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/decisionbox-io/decisionbox/services/api/database"
 	"github.com/decisionbox-io/decisionbox/services/api/internal/runner"
 	"github.com/decisionbox-io/decisionbox/services/api/models"
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 // Compile-time checks: mocks satisfy interfaces.
@@ -130,6 +132,92 @@ func (m *mockProjectRepo) List(_ context.Context, limit, offset int) ([]*models.
 	return result, nil
 }
 
+// UpdateProjectWrite mirrors the real repository's behaviours: the
+// compare-and-set, the atomic increment, and the baseline diff that scopes a
+// write to what its request changed. Modelling any of them as a plain write
+// would let the handler tests pass while the guards they are about did
+// nothing.
+//
+// The diff is modelled field-by-field through the same marshal the real one
+// uses, so a field the request did not change keeps the STORED value rather
+// than this request's copy of it.
+func (m *mockProjectRepo) UpdateProjectWrite(ctx context.Context, id string, p *models.Project, opts database.ProjectWriteOptions) error {
+	m.mu.Lock()
+	stored, ok := m.projects[id]
+	current := 0
+	var snapshot models.Project
+	if ok {
+		current = stored.LLMConfigRevision
+		snapshot = *stored
+	}
+	m.mu.Unlock()
+
+	if ok && opts.ExpectLLMConfigRevision != nil && current != *opts.ExpectLLMConfigRevision {
+		return database.ErrLLMConfigRevisionConflict
+	}
+	if ok && opts.Baseline != nil {
+		merged, err := mergeUnchangedFromStored(p, opts.Baseline, &snapshot)
+		if err != nil {
+			return err
+		}
+		*p = *merged
+	}
+	if opts.AdvanceLLMConfigRevision {
+		p.LLMConfigRevision = current + 1
+	}
+	return m.Update(ctx, id, p)
+}
+
+// mergeUnchangedFromStored rebuilds the project the write would produce: this
+// request's value for every field it changed against its baseline, and the
+// STORED value for every field it did not.
+func mergeUnchangedFromStored(want, baseline, stored *models.Project) (*models.Project, error) {
+	raw := func(v *models.Project) (map[string]interface{}, error) {
+		b, err := bson.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var out map[string]interface{}
+		return out, bson.Unmarshal(b, &out)
+	}
+	wantDoc, err := raw(want)
+	if err != nil {
+		return nil, err
+	}
+	baseDoc, err := raw(baseline)
+	if err != nil {
+		return nil, err
+	}
+	outDoc, err := raw(stored)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range wantDoc {
+		before, had := baseDoc[k]
+		if had && reflect.DeepEqual(before, v) {
+			continue // untouched: the stored value stands
+		}
+		outDoc[k] = v
+	}
+	// Whatever the baseline had and this request cleared is removed, which is
+	// what $unset does in the real write.
+	for k := range baseDoc {
+		if _, still := wantDoc[k]; !still {
+			delete(outDoc, k)
+		}
+	}
+	encoded, err := bson.Marshal(outDoc)
+	if err != nil {
+		return nil, err
+	}
+	var merged models.Project
+	if err := bson.Unmarshal(encoded, &merged); err != nil {
+		return nil, err
+	}
+	merged.ID = want.ID
+	return &merged, nil
+}
+
 func (m *mockProjectRepo) Update(_ context.Context, id string, p *models.Project) error {
 	if m.updateErr != nil {
 		return m.updateErr
@@ -141,7 +229,15 @@ func (m *mockProjectRepo) Update(_ context.Context, id string, p *models.Project
 	}
 	p.UpdatedAt = time.Now()
 	stored := *p
+	// The revision is RAISED, never set — the real repository applies it with
+	// $max. Storing whatever it is handed would let a stale writer rewind it
+	// here while production kept it monotonic, which is the opposite of what
+	// a mock is for.
+	if prev := m.projects[id]; prev != nil && prev.LLMConfigRevision > stored.LLMConfigRevision {
+		stored.LLMConfigRevision = prev.LLMConfigRevision
+	}
 	m.projects[id] = &stored
+	p.LLMConfigRevision = stored.LLMConfigRevision
 	return nil
 }
 
@@ -857,6 +953,11 @@ func (m *mockRunRepo) addRun(run *models.DiscoveryRun) {
 }
 
 // mockFeedbackRepo implements database.FeedbackRepo using an in-memory slice.
+//
+// It applies the same (discovery, target, AUTHOR) key the real repository
+// does, and computes the same aggregates, so a handler test that passes here
+// would pass against Mongo. A mock that kept the old author-less key would
+// make the handler tests agree with the bug.
 type mockFeedbackRepo struct {
 	mu     sync.Mutex
 	items  []*models.Feedback
@@ -871,46 +972,112 @@ func newMockFeedbackRepo() *mockFeedbackRepo {
 	return &mockFeedbackRepo{}
 }
 
-func (m *mockFeedbackRepo) Upsert(_ context.Context, fb *models.Feedback) (*models.Feedback, error) {
+func (m *mockFeedbackRepo) Upsert(_ context.Context, fb *models.Feedback) (*models.TargetFeedback, error) {
 	if m.upsertErr != nil {
 		return nil, m.upsertErr
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Check for existing feedback on same target (upsert behavior)
+	// Replace this reader's own earlier rating of this target, if any —
+	// another reader's rating of the same target is a different row.
+	replaced := false
 	for i, existing := range m.items {
 		if existing.DiscoveryID == fb.DiscoveryID &&
 			existing.TargetType == fb.TargetType &&
-			existing.TargetID == fb.TargetID {
+			existing.TargetID == fb.TargetID &&
+			existing.UserID == fb.UserID {
 			fb.ID = existing.ID
 			stored := *fb
 			m.items[i] = &stored
-			return &stored, nil
+			replaced = true
+			break
 		}
 	}
+	if !replaced {
+		m.nextID++
+		fb.ID = fmt.Sprintf("fb-%d", m.nextID)
+		stored := *fb
+		m.items = append(m.items, &stored)
+	}
+	m.mu.Unlock()
 
-	m.nextID++
-	fb.ID = fmt.Sprintf("fb-%d", m.nextID)
-	stored := *fb
-	m.items = append(m.items, &stored)
-	return &stored, nil
+	return m.target(fb.DiscoveryID, fb.UserID, fb.TargetType, fb.TargetID), nil
 }
 
-func (m *mockFeedbackRepo) ListByDiscovery(_ context.Context, discoveryID string) ([]*models.Feedback, error) {
+func (m *mockFeedbackRepo) ListByDiscovery(_ context.Context, discoveryID, userID string) ([]*models.TargetFeedback, error) {
 	if m.listErr != nil {
 		return nil, m.listErr
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var result []*models.Feedback
+
+	// One entry per rated target, in a stable order, like the pipeline's $sort.
+	seen := map[string]bool{}
+	keys := make([][2]string, 0)
+	for _, fb := range m.items {
+		if fb.DiscoveryID != discoveryID {
+			continue
+		}
+		k := fb.TargetType + "\x00" + fb.TargetID
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, [2]string{fb.TargetType, fb.TargetID})
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i][0] != keys[j][0] {
+			return keys[i][0] < keys[j][0]
+		}
+		return keys[i][1] < keys[j][1]
+	})
+
+	out := make([]*models.TargetFeedback, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, m.aggregateLocked(discoveryID, userID, k[0], k[1]))
+	}
+	return out, nil
+}
+
+func (m *mockFeedbackRepo) ListRowsByDiscovery(_ context.Context, discoveryID string) ([]*models.Feedback, error) {
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*models.Feedback, 0)
 	for _, fb := range m.items {
 		if fb.DiscoveryID == discoveryID {
 			cp := *fb
-			result = append(result, &cp)
+			out = append(out, &cp)
 		}
 	}
-	return result, nil
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TargetType != out[j].TargetType {
+			return out[i].TargetType < out[j].TargetType
+		}
+		if out[i].TargetID != out[j].TargetID {
+			return out[i].TargetID < out[j].TargetID
+		}
+		return out[i].UserID < out[j].UserID
+	})
+	return out, nil
+}
+
+func (m *mockFeedbackRepo) DeleteMine(_ context.Context, discoveryID, userID, targetType, targetID string) (*models.TargetFeedback, error) {
+	if m.deleteErr != nil {
+		return nil, m.deleteErr
+	}
+	m.mu.Lock()
+	for i, fb := range m.items {
+		if fb.DiscoveryID == discoveryID && fb.UserID == userID &&
+			fb.TargetType == targetType && fb.TargetID == targetID {
+			m.items = append(m.items[:i], m.items[i+1:]...)
+			break
+		}
+	}
+	m.mu.Unlock()
+
+	// Idempotent: no row to remove is the state the caller asked for.
+	return m.target(discoveryID, userID, targetType, targetID), nil
 }
 
 func (m *mockFeedbackRepo) Delete(_ context.Context, id string) error {
@@ -926,6 +1093,36 @@ func (m *mockFeedbackRepo) Delete(_ context.Context, id string) error {
 		}
 	}
 	return fmt.Errorf("feedback not found: %s", id)
+}
+
+func (m *mockFeedbackRepo) target(discoveryID, userID, targetType, targetID string) *models.TargetFeedback {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.aggregateLocked(discoveryID, userID, targetType, targetID)
+}
+
+func (m *mockFeedbackRepo) aggregateLocked(discoveryID, userID, targetType, targetID string) *models.TargetFeedback {
+	out := &models.TargetFeedback{
+		DiscoveryID: discoveryID,
+		TargetType:  targetType,
+		TargetID:    targetID,
+	}
+	for _, fb := range m.items {
+		if fb.DiscoveryID != discoveryID || fb.TargetType != targetType || fb.TargetID != targetID {
+			continue
+		}
+		switch fb.Rating {
+		case models.RatingLike:
+			out.Likes++
+		case models.RatingDislike:
+			out.Dislikes++
+		}
+		if fb.UserID == userID {
+			cp := *fb
+			out.Mine = &cp
+		}
+	}
+	return out
 }
 
 // mockDomainPackRepo implements database.DomainPackRepo using an in-memory map.

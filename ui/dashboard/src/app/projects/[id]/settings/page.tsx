@@ -13,36 +13,13 @@ import Shell from '@/components/layout/AppShell';
 import WarehouseConfigPanel from '@/components/projects/WarehouseConfigPanel';
 import ProvidersPanel from '@/components/projects/ProvidersPanel';
 import { LLMProvidersPanel } from '@/components/projects/LLMProvidersPanel';
+import { LLMSaveBlockedAlert } from '@/components/projects/LLMSaveBlockedAlert';
+import { DEFAULT_LAYER } from '@/components/projects/LayerModelsPanel';
 import { LayerModelsPanel } from '@/components/projects/LayerModelsPanel';
 import { useLLMConfig } from '@/components/projects/useLLMConfig';
 import { api, Project } from '@/lib/api';
+import { DEFAULT_LANGUAGE, languageOptionsFor } from '@/lib/languages';
 
-// Output language choices rendered into prompt {{LANGUAGE}} substitutions
-// on the agent + API side. The wire format is the human-readable name
-// (the agent splices it directly into prompt text), so the value strings
-// must match what the prompt directive expects.
-const OUTPUT_LANGUAGE_OPTIONS = [
-  { value: 'English',    label: 'English' },
-  { value: 'Turkish',    label: 'Türkçe (Turkish)' },
-  { value: 'German',     label: 'Deutsch (German)' },
-  { value: 'Spanish',    label: 'Español (Spanish)' },
-  { value: 'French',     label: 'Français (French)' },
-  { value: 'Italian',    label: 'Italiano (Italian)' },
-  { value: 'Portuguese', label: 'Português (Portuguese)' },
-  { value: 'Dutch',      label: 'Nederlands (Dutch)' },
-  { value: 'Polish',     label: 'Polski (Polish)' },
-  { value: 'Russian',    label: 'Русский (Russian)' },
-  { value: 'Arabic',     label: 'العربية (Arabic)' },
-  { value: 'Hebrew',     label: 'עברית (Hebrew)' },
-  { value: 'Japanese',   label: '日本語 (Japanese)' },
-  { value: 'Korean',     label: '한국어 (Korean)' },
-  { value: 'Chinese (Simplified)',   label: '简体中文 (Chinese — Simplified)' },
-  { value: 'Chinese (Traditional)',  label: '繁體中文 (Chinese — Traditional)' },
-  { value: 'Hindi',      label: 'हिन्दी (Hindi)' },
-  { value: 'Indonesian', label: 'Bahasa Indonesia (Indonesian)' },
-  { value: 'Vietnamese', label: 'Tiếng Việt (Vietnamese)' },
-  { value: 'Thai',       label: 'ไทย (Thai)' },
-];
 
 // Validation verdicts that can qualify an insight for recommendation
 // generation (Advanced → Recommendation eligibility). Values mirror the
@@ -59,7 +36,6 @@ const RECOMMENDATION_VERDICT_OPTIONS = [
 
 export default function ProjectSettingsPage() {
   const { id } = useParams<{ id: string }>();
-  const router = useRouter();
 
   // The per-layer LLM configuration is one state owner shared by the two tabs
   // that show it: a layer row referencing an entry that has not been saved is
@@ -83,7 +59,7 @@ export default function ProjectSettingsPage() {
   // Output language for narrative fields (insight names/descriptions,
   // recommendation titles, /ask answers). Default "English" maps to the
   // legacy behavior — empty Project.Language on the wire.
-  const [language, setLanguage] = useState<string>('English');
+  const [language, setLanguage] = useState<string>(DEFAULT_LANGUAGE);
   const [savingGeneral, setSavingGeneral] = useState(false);
 
   // Profile tab state
@@ -177,7 +153,7 @@ export default function ProjectSettingsPage() {
         setAiConfigManaged(appConfig.ai_config_managed);
         setName(proj.name);
         setDescription(proj.description || '');
-        setLanguage(proj.language || 'English');
+        setLanguage(proj.language || DEFAULT_LANGUAGE);
         setValidationEnabled(proj.validation_enabled !== false);
         setSmartOverflowEnabled(proj.smart_overflow_enabled !== false);
         setClarifyingQuestionsEnabled(proj.clarifying_questions_enabled !== false);
@@ -244,7 +220,7 @@ export default function ProjectSettingsPage() {
       // compare against the displayed language (project.language ||
       // 'English') so a user reverting an explicit Turkish project back
       // to English does send 'English' and overwrites the stored value.
-      const displayed = project.language || 'English';
+      const displayed = project.language || DEFAULT_LANGUAGE;
       const payload: { name: string; description: string; language?: string } = { name, description };
       if (language !== displayed) {
         payload.language = language;
@@ -421,7 +397,12 @@ export default function ProjectSettingsPage() {
           <Tabs.Tab value="general">General</Tabs.Tab>
           <Tabs.Tab value="warehouse">Data Warehouse</Tabs.Tab>
           {!aiConfigManaged && <Tabs.Tab value="ai">LLM Providers</Tabs.Tab>}
-          {!aiConfigManaged && <Tabs.Tab value="models">Models</Tabs.Tab>}
+          {/*
+            * The value stays "models" so a ?tab=models link keeps working;
+            * only the label moves, because this tab no longer owns the
+            * default pair.
+            */}
+          {!aiConfigManaged && <Tabs.Tab value="models">Per-layer models</Tabs.Tab>}
           {profileSchema && <Tabs.Tab value="profile">Profile</Tabs.Tab>}
           <Tabs.Tab value="advanced">Advanced</Tabs.Tab>
         </Tabs.List>
@@ -438,8 +419,8 @@ export default function ProjectSettingsPage() {
               label="Output language"
               description="Language used for insight names, recommendations, summaries, and /ask answers. SQL, identifiers, and JSON keys stay in English regardless of choice."
               value={language}
-              onChange={(v) => setLanguage(v || 'English')}
-              data={OUTPUT_LANGUAGE_OPTIONS}
+              onChange={(v) => setLanguage(v || DEFAULT_LANGUAGE)}
+              data={languageOptionsFor(language)}
               allowDeselect={false}
               searchable
             />
@@ -460,9 +441,9 @@ export default function ProjectSettingsPage() {
               {llmConfigUnavailable ?? <>
               {llmConfig.seeded && (
                 <Alert color="blue" icon={<IconAlertCircle size={16} />} mb="sm">
-                  These values come from this project&apos;s current setup and are
-                  not saved yet. Review them — and the per-layer models under
-                  <b> Models</b> — then save.
+                  These values come from this project&apos;s current setup and
+                  are not saved yet. Review the connection and the default
+                  model below, then save.
                 </Alert>
               )}
               <LLMProvidersPanel
@@ -475,17 +456,41 @@ export default function ProjectSettingsPage() {
                 savedIds={llmConfig.savedIds}
                 savedEntries={llmConfig.savedEntries}
                 onModelsDiscovered={llmConfig.reportDiscoveredModels}
+                credentialsPending={llmConfig.credentialsPending}
+                credentialGeneration={llmConfig.credentialGeneration}
+                defaultModel={llmConfig.layerModels[DEFAULT_LAYER] ?? {}}
+                onDefaultModelChange={(next) => llmConfig.setLayerModels({
+                  ...llmConfig.layerModels, [DEFAULT_LAYER]: next,
+                })}
+                live={llmConfig.liveModels}
               />
               {llmConfig.validationError && (
-                <Alert color="yellow" icon={<IconAlertCircle size={16} />} mt="sm">
-                  {llmConfig.validationError}
-                </Alert>
+                <LLMSaveBlockedAlert
+                  message={llmConfig.validationError}
+                  owner={llmConfig.validationTab}
+                  current="providers"
+                  onGo={(tab) => setActiveTab(tab === 'models' ? 'models' : 'ai')}
+                />
               )}
               <Group justify="flex-end" mt="sm">
+                {/*
+                  * This tab holds the connections AND the default pair, so
+                  * its save writes a complete runnable configuration: the
+                  * entries, the layer rows and the typed credentials, in one
+                  * request. Which is what makes a credential typed here
+                  * storable at all.
+                  */}
+                {/*
+                  * Disabled while EITHER tab is saving. Both carry the same
+                  * revision, so a second save sent before the first comes
+                  * back would be refused against a revision its own pending
+                  * save is about to move — and the message would tell the
+                  * user to reload because of something they did a moment ago.
+                  */}
                 <Button
                   onClick={() => { void llmConfig.save().then((ok) => { if (ok) refreshProject(); }); }}
                   loading={llmConfig.saving}
-                  disabled={!!llmConfig.validationError}
+                  disabled={!!llmConfig.validationError || llmConfig.savingModels}
                 >
                   Save LLM configuration
                 </Button>
@@ -510,21 +515,65 @@ export default function ProjectSettingsPage() {
               providers={llmConfig.providers}
               value={llmConfig.layerModels}
               onChange={llmConfig.setLayerModels}
+              liveModels={llmConfig.liveModels}
+              savedLayerRows={llmConfig.savedLayerModels}
+              onEditDefault={() => setActiveTab('ai')}
+              awaitingDefault={!llmConfig.hasStoredDefaultModel}
             />
-            {llmConfig.validationError && (
-              <Alert color="yellow" icon={<IconAlertCircle size={16} />} mt="sm">
-                {llmConfig.validationError}
-              </Alert>
+            {llmConfig.validationError && llmConfig.hasStoredDefaultModel && (
+              <LLMSaveBlockedAlert
+                message={llmConfig.validationError}
+                owner={llmConfig.validationTab}
+                current="models"
+                onGo={(tab) => setActiveTab(tab === 'models' ? 'models' : 'ai')}
+              />
             )}
-            <Group justify="flex-end" mt="sm">
-              <Button
-                onClick={() => { void llmConfig.save().then((ok) => { if (ok) refreshProject(); }); }}
-                loading={llmConfig.saving}
-                disabled={!!llmConfig.validationError}
-              >
-                Save LLM configuration
-              </Button>
-            </Group>
+            {/*
+              * An unsaved connection change blocks this tab for a reason the
+              * user cannot see from here: a row written now would be judged
+              * against the connection the server still has, so it could name
+              * a model that connection does not serve. Said plainly, with
+              * the way across — a silent refusal would read as a broken
+              * button, which is the bug this whole screen is about.
+              */}
+            {!llmConfig.validationError
+              && llmConfig.hasStoredDefaultModel
+              && llmConfig.modelsTabBlocked && (
+              <LLMSaveBlockedAlert
+                message={(() => {
+                  if (llmConfig.entryForms.some((f) => Boolean(f.apiKey))) {
+                    return 'A credential has been typed but not saved. The pickers here are showing what that key can reach, so a layer saved now could name a model the stored credential cannot — save it on LLM Providers first.';
+                  }
+                  if (llmConfig.credentialsPending.length > 0) {
+                    return 'A credential has not been stored yet. The connection is saved but its key is not, so a layer here would be stored against something the server cannot reach — press Save on LLM Providers again.';
+                  }
+                  if (llmConfig.providersTabDirty) {
+                    return 'There are unsaved changes to the connection or the default model. Save the configuration first, so a layer here cannot be stored against something the server does not have yet.';
+                  }
+                  return 'A connection carries settings — a token cap or a wire override — that only the whole-configuration save can move onto the layers. Save it once there, then edit them here.';
+                })()}
+                owner="providers"
+                current="models"
+                onGo={(tab) => setActiveTab(tab === 'models' ? 'models' : 'ai')}
+              />
+            )}
+            {/*
+              * No save control at all until the project has a stored default
+              * pair: this tab writes layer_models alone, and an override of a
+              * pair nobody has saved is an override of nothing. The panel
+              * says where to start instead.
+              */}
+            {llmConfig.hasStoredDefaultModel && (
+              <Group justify="flex-end" mt="sm">
+                <Button
+                  onClick={() => { void llmConfig.saveModels().then((ok) => { if (ok) refreshProject(); }); }}
+                  loading={llmConfig.savingModels}
+                  disabled={!!llmConfig.validationError || llmConfig.modelsTabBlocked || llmConfig.saving}
+                >
+                  Save per-layer models
+                </Button>
+              </Group>
+            )}
             </>}
           </SettingsSection>
         </Tabs.Panel>
@@ -629,9 +678,6 @@ export default function ProjectSettingsPage() {
       </Tabs>
     </Shell>
   );
-
-  // suppress unused warning when router isn't wired into a tab yet
-  void router;
 }
 
 function formatRelativeTime(rfc3339: string): string {

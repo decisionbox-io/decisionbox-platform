@@ -156,11 +156,40 @@ func (o *Orchestrator) effectiveReasoning() bool {
 // opted into (Kimi via LiteLLM, say) still gets headroom, and a big
 // non-reasoning model (Opus, GPT, …) with the toggle off returns false, so its
 // exploration budget is unchanged.
+//
+// A model family that thinks by default (gollm.ThinksByDefault: Qwen 3) counts
+// too, whatever route serves it. This only sizes budgets; whether a request
+// carries a reasoning setting is decided on the client, from the catalog.
 func (o *Orchestrator) effectiveReasoningFor(layer string) bool {
 	if l := o.layer(layer); l != nil {
-		return l.Reasoning || gollm.IsReasoningModel(l.Provider, l.Model)
+		return l.Thinks()
 	}
-	return o.reasoningEnabled || gollm.ReasoningEnabled(o.llmConfig) || gollm.IsReasoningModel(o.llmProvider, o.llmModel)
+	return o.reasoningEnabled || gollm.ReasoningEnabled(o.llmConfig) || gollm.IsReasoningModel(o.llmProvider, o.llmModel) || gollm.ThinksByDefault(o.llmModel)
+}
+
+// sizeValidationBudgets sizes each validation half's output budgets from the
+// model that half actually runs on, not from a literal: an unset deployment
+// value means "as much as this model allows", bounded by the loop's own
+// envelope. A fixed ceiling silently truncated the verdict JSON of any model
+// that needed more, which cost the whole document — and, through Combine, the
+// confirmed verdict and the recommendation phase with it.
+// VALIDATION_*_MAX_OUTPUT still wins where set, and is still clamped to what
+// the layer's model accepts.
+//
+// A half whose model thinks spends its budget on thinking before it writes the
+// verdict, so its envelope and verdict floor are sized for that first. The
+// refuter is sized only when it runs.
+func (o *Orchestrator) sizeValidationBudgets() {
+	_, verifierModelCap := o.budgetFor(llmlayer.LayerValidationVerifier)
+	refuterModelCap := 0
+	if o.validationCfg.RefuterEnabled {
+		_, refuterModelCap = o.budgetFor(llmlayer.LayerValidationRefuter)
+	}
+	o.validationCfg.ApplyThinking(
+		o.effectiveReasoningFor(llmlayer.LayerValidationVerifier),
+		o.validationCfg.RefuterEnabled && o.effectiveReasoningFor(llmlayer.LayerValidationRefuter),
+	)
+	o.validationCfg.ApplyModelOutputCaps(verifierModelCap, refuterModelCap)
 }
 
 // installContextWindowObserver wires each client's context-window observer to

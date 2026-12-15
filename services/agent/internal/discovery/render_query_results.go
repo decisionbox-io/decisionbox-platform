@@ -61,6 +61,12 @@ type compactedStep struct {
 	Error        string                 `json:"error,omitempty"`
 	Compact      gomodels.CompactResult `json:"query_result"`
 
+	// Web is set on an outside-world step (web_search / web_fetch): what was
+	// asked and what came back, labelled so the analysis can cite it as an
+	// outside source and never as a figure from the data. Omitted on every
+	// other step, so a prompt with no web steps is byte-identical to before.
+	Web *compactedWeb `json:"web,omitempty"`
+
 	// Quality is what the source said about the fidelity of this step's rows.
 	// It ships into the analysis prompt beside them because the rows alone
 	// cannot convey it: they are well-formed and complete-looking whether or
@@ -68,6 +74,28 @@ type compactedStep struct {
 	// declared nothing, which is every SQL warehouse, so a prompt built from
 	// warehouse steps is byte-identical to before.
 	Quality []string `json:"quality_caveats,omitempty"`
+}
+
+// compactedWeb is a web step as the analysis prompt sees it.
+type compactedWeb struct {
+	Note    string   `json:"note"`
+	Asked   string   `json:"asked"`
+	Result  string   `json:"result,omitempty"`
+	Sources []string `json:"sources,omitempty"`
+}
+
+// webStepNote heads a web step in the analysis prompt.
+const webStepNote = "OUTSIDE SOURCE from the public web, not the project's data. A finding may cite this step for outside context (name the source), but never present its figures as the project's own."
+
+func compactWeb(s models.ExplorationStep) *compactedWeb {
+	if s.Action != "web_search" && s.Action != "web_fetch" {
+		return nil
+	}
+	w := &compactedWeb{Note: webStepNote, Asked: s.WebInput, Result: s.WebResult}
+	for _, src := range s.WebSources {
+		w.Sources = append(w.Sources, src.URL)
+	}
+	return w
 }
 
 func buildCompactedView(steps []models.ExplorationStep) []compactedStep {
@@ -95,6 +123,7 @@ func buildCompactedView(steps []models.ExplorationStep) []compactedStep {
 			RowCount:     s.RowCount,
 			Error:        s.Error,
 			Compact:      compact,
+			Web:          compactWeb(s),
 			Quality:      caveats,
 		})
 	}

@@ -47,7 +47,7 @@ func TestExplorationOutputTokens_NonReasoningIgnoresTinyWindow(t *testing.T) {
 }
 
 // TestExplorationOutputTokens_ReasoningLargeWindow: a reasoning-effective model
-// on a large window gets the raised ceiling (16384), bounded by the output cap.
+// on a large window gets the raised ceiling, bounded by the output cap.
 func TestExplorationOutputTokens_ReasoningLargeWindow(t *testing.T) {
 	e := newBudgetTestEngine(200000, 64000, true)
 	if got := e.explorationOutputTokens(2000); got != reasoningExplorationOutputTokens {
@@ -87,7 +87,7 @@ func TestExplorationOutputTokens_ReasoningTinyWindowFloor(t *testing.T) {
 
 // TestExplorationOutputTokens_ReasoningNoWindowFallsToToday: a reasoning model
 // with an unknown window (0) must not regress — it falls back to today's fixed
-// ceiling rather than requesting an unbudgeted 16384.
+// ceiling rather than requesting an unbudgeted reasoning ceiling.
 func TestExplorationOutputTokens_ReasoningNoWindowFallsToToday(t *testing.T) {
 	e := newBudgetTestEngine(0, 64000, true)
 	if got := e.explorationOutputTokens(1000); got != defaultExplorationMaxOutputTokens {
@@ -109,16 +109,16 @@ func TestExplorationOutputTokens_ReasoningOutputCapBounds(t *testing.T) {
 // (don't shrink a deployment already tuned up for reasoning, issue #341); the
 // non-reasoning path still treats the env as a cap.
 func TestExplorationOutputTokens_OperatorRaisedEnvHonored(t *testing.T) {
-	t.Setenv(explorationMaxOutputTokensEnv, "32000")
+	t.Setenv(explorationMaxOutputTokensEnv, "48000")
 
 	reasoning := newBudgetTestEngine(200000, 64000, true)
-	if got := reasoning.explorationOutputTokens(1000); got != 32000 {
-		t.Errorf("reasoning ceiling with raised env = %d, want 32000", got)
+	if got := reasoning.explorationOutputTokens(1000); got != 48000 {
+		t.Errorf("reasoning ceiling with raised env = %d, want 48000", got)
 	}
 
 	nonReasoning := newBudgetTestEngine(200000, 64000, false)
-	if got := nonReasoning.explorationOutputTokens(1000); got != 32000 {
-		t.Errorf("non-reasoning ceiling with raised env = %d, want min(64000,32000)=32000", got)
+	if got := nonReasoning.explorationOutputTokens(1000); got != 48000 {
+		t.Errorf("non-reasoning ceiling with raised env = %d, want min(64000,48000)=48000", got)
 	}
 }
 

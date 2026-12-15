@@ -80,8 +80,11 @@ type Insight struct {
 	Indicators    []string               `bson:"indicators,omitempty" json:"indicators,omitempty"`
 	TargetSegment string                 `bson:"target_segment,omitempty" json:"target_segment,omitempty"`
 	SourceSteps   []int                  `bson:"source_steps,omitempty" json:"source_steps,omitempty"`
-	Validation    *InsightValidation     `bson:"validation,omitempty" json:"validation,omitempty"`
-	DiscoveredAt  time.Time              `bson:"discovered_at" json:"discovered_at"`
+	// ExternalSources are the outside web pages the finding rests on,
+	// derived by the agent from SourceSteps.
+	ExternalSources []gomodels.WebSource `bson:"external_sources,omitempty" json:"external_sources,omitempty"`
+	Validation      *InsightValidation   `bson:"validation,omitempty" json:"validation,omitempty"`
+	DiscoveredAt    time.Time            `bson:"discovered_at" json:"discovered_at"`
 
 	// The evidence trail the agent derives while checking an insight against the
 	// rows it cited. Mirrored here because this struct -- not the agent's -- is
@@ -107,6 +110,18 @@ type Insight struct {
 	FigureCorrections []gomodels.FigureCorrection `bson:"figure_corrections,omitempty" json:"evidence_figure_corrections,omitempty"`
 	FigureTemplate    *gomodels.FigureTemplate    `bson:"figure_template,omitempty" json:"evidence_figure_template,omitempty"`
 
+	// Scoring is the derived grade the agent wrote: the confidence band, the
+	// score behind it, the reason, and every deduction the verdict's base
+	// took. Mirrored for the reason everything above it is -- this struct, not
+	// the agent's, is what a stored discovery decodes into on its way to a
+	// client, so a field missing here is a field BSON drops and the dashboard
+	// would render every scored insight as legacy.
+	//
+	// Nil is the legacy marker: a document written before the scorer existed.
+	// The json name matches the agent's and both standalone copies, so the
+	// dashboard reads one wire name across every endpoint it gets these from.
+	Scoring *gomodels.Scoring `bson:"scoring,omitempty" json:"evidence_scoring,omitempty"`
+
 	// DuplicateOf and SimilarityScore are Phase 9's marks, mirrored onto the
 	// embedded copy so the dashboard can hide a restatement. They have to be
 	// HERE as well as on the agent's own struct: the discovery endpoints decode
@@ -125,8 +140,19 @@ type Recommendation struct {
 	// DescriptionMd is the Markdown rendition of Description, rendered
 	// formatted in the dashboard. Description stays plain text. Omitted on
 	// unformatted/legacy recommendations.
-	DescriptionMd     string   `bson:"description_md,omitempty" json:"description_md,omitempty"`
-	Priority          int      `bson:"priority" json:"priority"`
+	DescriptionMd string `bson:"description_md,omitempty" json:"description_md,omitempty"`
+	// Priority is the derived priority, projected from the tier onto the
+	// 1 (highest) to 5 (lowest) integer this field has always carried. Zero
+	// on a legacy document and on one whose citations resolved to nothing
+	// scored.
+	Priority int `bson:"priority" json:"priority"`
+
+	// Severity is inherited from the insights this recommendation cites.
+	// Present here because a field absent from this mirror is a field BSON
+	// drops on decode: the endpoint would report "" however non-zero the
+	// database is, and nothing would fail.
+	Severity string `bson:"severity,omitempty" json:"severity,omitempty"`
+
 	TargetSegment     string   `bson:"target_segment" json:"target_segment"`
 	SegmentSize       int      `bson:"segment_size" json:"segment_size"`
 	ExpectedImpact    Impact   `bson:"expected_impact" json:"expected_impact"`
@@ -147,6 +173,10 @@ type Recommendation struct {
 	// Validation is the verifier+refuter verdict attached after the
 	// agent's recommendation-validation phase runs. Nil on legacy docs.
 	Validation *InsightValidation `bson:"validation,omitempty" json:"validation,omitempty"`
+
+	// Scoring is the derived grade, from this recommendation's own verdict.
+	// Mirrored and named for the reasons the insight's is; nil is legacy.
+	Scoring *gomodels.Scoring `bson:"scoring,omitempty" json:"evidence_scoring,omitempty"`
 
 	// See Insight.DuplicateOf: declared here too, or the API drops it.
 	DuplicateOf     string  `bson:"duplicate_of,omitempty" json:"duplicate_of,omitempty"`
@@ -179,6 +209,11 @@ type ExplorationStep struct {
 	ExecutionMs   int64  `bson:"execution_time_ms,omitempty" json:"execution_time_ms,omitempty"`
 	Error         string `bson:"error,omitempty" json:"error,omitempty"`
 	Fixed         bool   `bson:"fixed,omitempty" json:"fixed,omitempty"`
+	// WebInput / WebSources mirror the agent's outside-world step (action
+	// web_search / web_fetch): what was asked of the web and the pages that
+	// came back, so the step reads as a web lookup rather than an empty query.
+	WebInput   string               `bson:"web_input,omitempty" json:"web_input,omitempty"`
+	WebSources []gomodels.WebSource `bson:"web_sources,omitempty" json:"web_sources,omitempty"`
 }
 
 // EffectiveQuery is the statement that produced this step's rows: the repaired one
@@ -260,9 +295,9 @@ type ConsolidationSummary struct {
 
 	Decider string `bson:"decider,omitempty" json:"decider,omitempty"`
 
-	RefusedOtherArea   int  `bson:"refused_other_area,omitempty" json:"refused_other_area,omitempty"`
-	RefusedRecheck     int  `bson:"refused_recheck,omitempty" json:"refused_recheck,omitempty"`
-	RefusedShape       int  `bson:"refused_shape,omitempty" json:"refused_shape,omitempty"`
+	RefusedOtherArea int `bson:"refused_other_area,omitempty" json:"refused_other_area,omitempty"`
+	RefusedRecheck   int `bson:"refused_recheck,omitempty" json:"refused_recheck,omitempty"`
+	RefusedShape     int `bson:"refused_shape,omitempty" json:"refused_shape,omitempty"`
 
 	// RefusedUnmergeable counts the verdicts whose folds were left standing
 	// because the verdict asked for a rewrite of the survivor, which nothing
@@ -270,7 +305,7 @@ type ConsolidationSummary struct {
 	// rewrite that could not be applied — so a stored value may predate the
 	// change; both mean "the folds were given back rather than applied
 	// without the detail they needed".
-	RefusedUnmergeable int `bson:"refused_unmergeable,omitempty" json:"refused_unmergeable,omitempty"`
+	RefusedUnmergeable int  `bson:"refused_unmergeable,omitempty" json:"refused_unmergeable,omitempty"`
 	RefusedKept        int  `bson:"refused_kept,omitempty" json:"refused_kept,omitempty"`
 	Kept               int  `bson:"kept,omitempty" json:"kept,omitempty"`
 	OverBound          int  `bson:"over_bound,omitempty" json:"over_bound,omitempty"`

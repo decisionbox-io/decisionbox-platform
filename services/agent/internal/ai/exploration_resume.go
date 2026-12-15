@@ -88,6 +88,8 @@ type replayedAction struct {
 	SearchTables string           `json:"search_tables,omitempty"`
 	SearchTopK   int              `json:"search_top_k,omitempty"`
 	Correlations *CorrelationPair `json:"get_correlations,omitempty"`
+	WebSearch    string           `json:"web_search,omitempty"`
+	WebFetch     string           `json:"web_fetch,omitempty"`
 	Done         bool             `json:"done,omitempty"`
 	Summary      string           `json:"summary,omitempty"`
 }
@@ -110,6 +112,10 @@ func replayedActionJSON(cp models.ExplorationCheckpoint) string {
 		if cp.Args.CorrelationA != "" || cp.Args.CorrelationB != "" {
 			ra.Correlations = &CorrelationPair{A: cp.Args.CorrelationA, B: cp.Args.CorrelationB}
 		}
+	case ActionWebSearch:
+		ra.WebSearch = cp.Step.WebInput
+	case ActionWebFetch:
+		ra.WebFetch = cp.Step.WebInput
 	case "complete":
 		ra.Done = true
 		ra.Summary = cp.Args.CompletionReason
@@ -208,6 +214,16 @@ func (e *ExplorationEngine) replayStep(ctx context.Context, conversation *Conver
 		return step, true
 	case "query_data":
 		resultMsg = e.replayedQueryResult(step)
+
+	case ActionWebSearch, ActionWebFetch:
+		// Replayed from what the step kept, never re-sent: a resumed run must
+		// not send a second query outside the deployment for a step it has
+		// already taken.
+		if step.Error != "" {
+			resultMsg = fmt.Sprintf("%s did not run: %s", step.Action, step.Error)
+		} else {
+			resultMsg = fmt.Sprintf("Result of %s (an outside source, not the project's data):\n%s", step.Action, step.WebResult)
+		}
 
 	case "lookup_schema":
 		// Re-executed against the schema cache. The replayed turn shows what

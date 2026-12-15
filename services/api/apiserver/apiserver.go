@@ -19,6 +19,7 @@ import (
 	gomongo "github.com/decisionbox-io/decisionbox/libs/go-common/mongodb"
 	gosecrets "github.com/decisionbox-io/decisionbox/libs/go-common/secrets"
 	gosources "github.com/decisionbox-io/decisionbox/libs/go-common/sources"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/startup"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/telemetry"
 	"github.com/decisionbox-io/decisionbox/libs/go-common/vectorstore"
 	goversion "github.com/decisionbox-io/decisionbox/libs/go-common/version"
@@ -190,17 +191,23 @@ func Run() {
 	// Auth provider (NoAuth by default, plugins can register via auth.RegisterProvider)
 	authProvider := auth.GetProvider()
 
-	// Qdrant (optional — nil if not configured)
+	// Qdrant (optional — nil if not configured). When it is configured, wait
+	// for it: a rolling upgrade restarts Qdrant alongside the API, and an API
+	// that gave up here would run without vector search, knowledge sources and
+	// Ask until someone restarted it. If Qdrant is still unreachable after
+	// the wait, exit, so the orchestrator restarts the API and it tries again.
 	var qdrantProvider vectorstore.Provider
 	if cfg.Qdrant.URL != "" {
-		qp, closeQdrant, err := initQdrant(ctx, cfg)
+		qp, closeQdrant, err := waitForQdrant(ctx, startup.WaitTimeout(), func(ctx context.Context) (vectorstore.Provider, func(), error) {
+			return initQdrant(ctx, cfg)
+		})
 		if err != nil {
-			apilog.WithError(err).Warn("Qdrant initialization failed — vector search disabled")
-		} else {
-			qdrantProvider = qp
-			defer closeQdrant()
-			apilog.WithField("url", cfg.Qdrant.URL).Info("Connected to Qdrant")
+			apilog.WithError(err).Error("Qdrant still unreachable — exiting so the API is restarted (set STARTUP_DEPENDENCY_WAIT to wait longer)")
+			os.Exit(1)
 		}
+		qdrantProvider = qp
+		defer closeQdrant()
+		apilog.WithField("url", cfg.Qdrant.URL).Info("Connected to Qdrant")
 	} else {
 		apilog.Info("Qdrant not configured — vector search disabled")
 	}
@@ -214,10 +221,15 @@ func Run() {
 
 	// Activate the knowledge sources provider if an enterprise plugin
 	// registered a factory. No-op when only the community build is loaded.
-	if err := gosources.Configure(ctx, gosources.Dependencies{
-		Mongo:          mongoClient.Database(),
-		Vectorstore:    qdrantProvider,
-		SecretProvider: secretProvider,
+	// Retried briefly: the plugins it runs (Ask among them) build indexes and
+	// can fail on a database that is still settling, and a failure here is
+	// not retried later.
+	if err := configureSources(ctx, sourcesConfigureWait, func(ctx context.Context) error {
+		return gosources.Configure(ctx, gosources.Dependencies{
+			Mongo:          mongoClient.Database(),
+			Vectorstore:    qdrantProvider,
+			SecretProvider: secretProvider,
+		})
 	}); err != nil {
 		apilog.WithError(err).Warn("Knowledge sources provider configuration failed; /ask and discovery prompts will not include source context")
 	}

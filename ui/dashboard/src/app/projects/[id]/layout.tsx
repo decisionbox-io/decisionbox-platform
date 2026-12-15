@@ -30,8 +30,17 @@ import { Alert, Center, Loader } from '@mantine/core';
 import { IconAlertCircle } from '@tabler/icons-react';
 import { api } from '@/lib/api';
 
-/** The settings path a gated project is sent to, anchored on the Models tab. */
-const SETTINGS_ANCHOR = '#models';
+/**
+ * The settings tab a gated project is sent to.
+ *
+ * LLM Providers, because that is where a project with nothing configured is
+ * set up: the connection, its credential and the default model the gate is
+ * waiting for all live on that card. It used to be the Models tab, which has
+ * held neither the default-model editor nor a save control for such a project
+ * since the pair moved — so the automatic flow landed one tab away from the
+ * only thing it could do. Existing #models links still open that tab.
+ */
+const SETTINGS_ANCHOR = '#ai';
 
 /** Project sub-routes that collect the configuration, so cannot require it. */
 const CONFIG_ROUTES = ['/settings', '/generate'];

@@ -803,14 +803,23 @@ func TestInteg_Feedback_CRUD(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("submit like status = %d", resp.StatusCode)
 	}
+	// The response is the TARGET — the caller's own rating plus the totals —
+	// not the row, so a card can show both from one call.
 	r = decodeResponse(t, resp)
 	fb := r.Data.(map[string]interface{})
-	feedbackID := fb["id"].(string)
-	if fb["rating"] != "like" {
-		t.Errorf("rating = %v, want like", fb["rating"])
+	mine, ok := fb["mine"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("mine missing from the submit response: %#v", fb)
+	}
+	feedbackID := mine["id"].(string)
+	if mine["rating"] != "like" {
+		t.Errorf("own rating = %v, want like", mine["rating"])
 	}
 	if fb["target_type"] != "insight" {
 		t.Errorf("target_type = %v", fb["target_type"])
+	}
+	if fb["likes"] != float64(1) || fb["dislikes"] != float64(0) {
+		t.Errorf("totals = %v like / %v dislike, want 1/0", fb["likes"], fb["dislikes"])
 	}
 
 	// 3. List feedback (1 item)
@@ -834,11 +843,19 @@ func TestInteg_Feedback_CRUD(t *testing.T) {
 	}
 	r = decodeResponse(t, resp)
 	fb = r.Data.(map[string]interface{})
-	if fb["rating"] != "dislike" {
-		t.Errorf("rating after upsert = %v, want dislike", fb["rating"])
+	mine, ok = fb["mine"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("mine missing from the upsert response: %#v", fb)
 	}
-	if fb["comment"] != "not actionable" {
-		t.Errorf("comment = %v", fb["comment"])
+	if mine["rating"] != "dislike" {
+		t.Errorf("own rating after upsert = %v, want dislike", mine["rating"])
+	}
+	if mine["comment"] != "not actionable" {
+		t.Errorf("comment = %v", mine["comment"])
+	}
+	// Re-rating replaces the caller's own rating; it does not add to the totals.
+	if fb["likes"] != float64(0) || fb["dislikes"] != float64(1) {
+		t.Errorf("totals after upsert = %v like / %v dislike, want 0/1", fb["likes"], fb["dislikes"])
 	}
 
 	// 5. Still 1 item (upsert, not duplicate)
@@ -874,12 +891,59 @@ func TestInteg_Feedback_CRUD(t *testing.T) {
 		t.Errorf("delete status = %d", resp.StatusCode)
 	}
 
-	// 9. Back to 1
+	// 9. Back to 1 rated target
 	resp = doRequest(t, "GET", "/api/v1/discoveries/"+discoveryID+"/feedback", nil)
 	r = decodeResponse(t, resp)
 	items = r.Data.([]interface{})
 	if len(items) != 1 {
-		t.Errorf("expected 1 feedback after delete, got %d", len(items))
+		t.Errorf("expected 1 rated target after delete, got %d", len(items))
+	}
+
+	// 10. Withdraw the caller's own rating of the remaining target. Addressed
+	// by target, not by row id: the server keys the delete on the caller.
+	resp = doRequest(t, "DELETE", "/api/v1/discoveries/"+discoveryID+"/feedback", map[string]interface{}{
+		"target_type": "recommendation",
+		"target_id":   "2",
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("withdraw status = %d", resp.StatusCode)
+	}
+	r = decodeResponse(t, resp)
+	fb = r.Data.(map[string]interface{})
+	if fb["mine"] != nil {
+		t.Errorf("mine = %v after withdrawing, want null", fb["mine"])
+	}
+	if fb["likes"] != float64(0) {
+		t.Errorf("likes = %v after withdrawing, want 0", fb["likes"])
+	}
+
+	// 11. Withdrawing again is the state already asked for, not a failure.
+	resp = doRequest(t, "DELETE", "/api/v1/discoveries/"+discoveryID+"/feedback", map[string]interface{}{
+		"target_type": "recommendation",
+		"target_id":   "2",
+	})
+	if resp.StatusCode != 200 {
+		t.Errorf("second withdraw status = %d, want 200", resp.StatusCode)
+	}
+
+	// 12. Nothing is rated now.
+	resp = doRequest(t, "GET", "/api/v1/discoveries/"+discoveryID+"/feedback", nil)
+	r = decodeResponse(t, resp)
+	if items = r.Data.([]interface{}); len(items) != 0 {
+		t.Errorf("expected 0 rated targets, got %d", len(items))
+	}
+}
+
+func TestInteg_Feedback_WithdrawValidation(t *testing.T) {
+	for name, body := range map[string]map[string]interface{}{
+		"empty target_id":   {"target_type": "insight", "target_id": ""},
+		"empty target_type": {"target_type": "", "target_id": "i-1"},
+		"unknown type":      {"target_type": "sql_query", "target_id": "i-1"},
+	} {
+		resp := doRequest(t, "DELETE", "/api/v1/discoveries/test-run/feedback", body)
+		if resp.StatusCode != 400 {
+			t.Errorf("%s: status = %d, want 400", name, resp.StatusCode)
+		}
 	}
 }
 

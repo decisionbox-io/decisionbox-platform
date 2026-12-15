@@ -53,6 +53,12 @@ func (m *mockProjectRepoForSearch) List(_ context.Context, _, _ int) ([]*models.
 func (m *mockProjectRepoForSearch) Update(_ context.Context, _ string, _ *models.Project) error {
 	return nil
 }
+
+// Search never writes the LLM configuration; present so this stub satisfies
+// the repository interface.
+func (m *mockProjectRepoForSearch) UpdateProjectWrite(_ context.Context, _ string, _ *models.Project, _ database.ProjectWriteOptions) error {
+	return nil
+}
 func (m *mockProjectRepoForSearch) Delete(_ context.Context, _ string) error        { return nil }
 func (m *mockProjectRepoForSearch) DeleteCascade(_ context.Context, _ string) error { return nil }
 func (m *mockProjectRepoForSearch) Count(_ context.Context) (int, error)            { return 0, nil }

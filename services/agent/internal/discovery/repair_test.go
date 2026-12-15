@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
+	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/testutil"
@@ -373,5 +374,49 @@ func TestRepairPrompt_ConfinesTheRewriteToTheContradictedSentences(t *testing.T)
 		if !containsFold(prompt, want) {
 			t.Errorf("prompt is missing the confinement instruction %q", want)
 		}
+	}
+}
+
+// A thinking analysis model spends output on thinking before it writes the
+// rewritten insight, so its repair call is given the larger cap; a model that
+// answers directly keeps the small one.
+func TestRepair_OutputCapFollowsWhetherTheAnalysisModelThinks(t *testing.T) {
+	const repaired = `{"insights":[{
+		"name":"Furniture drags the top ten",
+		"description":"Two of the ten largest sub-categories by sales run a loss: Tables and Bookcases. Chairs leads the category on volume.",
+		"severity":"high","source_steps":[4],
+		"quantifier_claims":[{"claim":"Two of the ten largest sub-categories by sales run a loss","kind":"cardinality","step":4,"filter":"profit < 0","top_n":10,"top_n_column":"sales","count":2}]
+	}]}`
+	run := func(t *testing.T, model string) int {
+		t.Helper()
+		provider := testutil.NewMockLLMProvider()
+		provider.ResponseQueue = append(provider.ResponseQueue, &gollm.ChatResponse{Content: repaired})
+		client, err := ai.New(provider, model)
+		if err != nil {
+			t.Fatalf("client: %v", err)
+		}
+		analysis := &ai.LayerLLM{
+			Layer: llmlayer.LayerAnalysis, ProviderID: llmlayer.DefaultProviderID,
+			Provider: "litellm", Model: model,
+			Window: 262144, OutputCap: 262144, Client: client,
+		}
+		o := &Orchestrator{
+			aiClient: client,
+			layers:   &fakeLayerSet{byLayer: map[string]*ai.LayerLLM{llmlayer.LayerAnalysis: analysis}, fallback: analysis},
+		}
+		insights := []models.Insight{refutedInsight()}
+		attachQuantifierVerdicts(insights, step4ByID())
+		o.repairRefutedInsights(context.Background(), "profitability", insights, step4ByID(), 100000)
+		if len(provider.Calls) == 0 {
+			t.Fatalf("no repair call was made")
+		}
+		return provider.Calls[0].Request.MaxTokens
+	}
+
+	if got := run(t, "deepinfra/Qwen/Qwen3.8-27B"); got != repairThinkingOutputCap {
+		t.Errorf("thinking model repair max_tokens = %d, want %d", got, repairThinkingOutputCap)
+	}
+	if got := run(t, "some-gateway-alias"); got != repairOutputCap {
+		t.Errorf("direct-answer model repair max_tokens = %d, want %d", got, repairOutputCap)
 	}
 }

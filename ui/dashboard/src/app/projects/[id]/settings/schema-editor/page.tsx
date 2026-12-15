@@ -43,8 +43,10 @@ function sameKeywords(a: string[], b: string[]): boolean {
 export default function SchemaEditorPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
-  const { hasRole } = usePermissions();
-  const canEdit = hasRole('member');
+  const { can } = usePermissions();
+  // Editing the schema index is the project.edit permission (member without
+  // a permission resolver) — the gate its routes use.
+  const canEdit = can('project.edit', 'member');
 
   const [project, setProject] = useState<Project | null>(null);
   const [tables, setTables] = useState<SchemaEditorTable[]>([]);

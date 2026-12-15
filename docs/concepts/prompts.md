@@ -57,7 +57,7 @@ Used in `base_context.md`, which is prepended to every prompt.
 | Variable | Source | Description | Example |
 |----------|--------|-------------|---------|
 | `{{PROFILE}}` | `project.profile` (MongoDB) | JSON-encoded project profile. Contains domain-specific fields (genre, mechanics, boosters, KPIs, etc.). | `{"basic_info": {"genre": "puzzle", "platforms": ["iOS", "Android"]}, "gameplay": {"core_mechanic": "match3"}, ...}` |
-| `{{PREVIOUS_CONTEXT}}` | Last 5 discoveries + feedback | Previous insights (dedup instructions), liked/disliked insights with comments, previous recommendations. Built by the agent's `buildPreviousContext()` function. | `"This is discovery run #5. Last discovery: 2026-03-12.\n\n### Previously Found Insights\n- **High churn at level 42** [churn, critical] — 642 affected\n\n### User Feedback — Disliked\n- **Low engagement pattern** — user comment: 'not relevant to our game'\n..."` |
+| `{{PREVIOUS_CONTEXT}}` | Last 5 discoveries + feedback | Previous insights (dedup instructions), liked/disliked insights with the reader split and comments, previous recommendations. Built by the agent's `buildPreviousContext()` function. | `"This is discovery run #5. Last discovery: 2026-03-12.\n\n### Previously Found Insights\n- **High churn at level 42** [churn, critical] — 642 affected\n\n### User Feedback — Disliked\n- **Low engagement pattern** — marked not useful by 3 of 4 readers — reader comments: 'not relevant to our game'\n..."` |
 
 ### Exploration Variables
 

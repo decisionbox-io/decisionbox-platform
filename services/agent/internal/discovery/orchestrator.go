@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -18,7 +19,9 @@ import (
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
+	gomodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	valmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models/validation"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/scoring"
 	_ "github.com/decisionbox-io/decisionbox/libs/go-common/sources" // registers knowledge-sources context provider via init()
 	"github.com/decisionbox-io/decisionbox/libs/go-common/vectorstore"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
@@ -331,6 +334,23 @@ type Orchestrator struct {
 	calibMu           sync.Mutex
 	calibratedWindows map[string]int
 
+	// scoringCfg is the confidence engine's calibration for this run,
+	// resolved once at construction.
+	//
+	// Once per run rather than per area, because two areas of one run must
+	// never score against different cutoffs -- a run whose first half was
+	// graded on one calibration and second half on another has no meaningful
+	// ranking across it at all. It is also what the stored engine_version on
+	// each document refers to.
+	scoringCfg scoring.Config
+
+	// areaRisk is each area's risk mapping and weight override, as pinned on
+	// the run document. Keyed by area id, and read by area id rather than
+	// handed to the scorer per area, so an insight whose stored area is not
+	// the loop's own is scored against its own configuration rather than a
+	// neighbour's.
+	areaRisk map[string]gomodels.RunAreaRisk
+
 	// reasoningEnabled is the resolved model-agnostic per-project "Enable
 	// reasoning" toggle for this run (from DiscoveryOptions.ReasoningEnabled).
 	// Drives effectiveReasoning() (R3 headroom) + SetReasoning.
@@ -499,11 +519,20 @@ type OrchestratorOptions struct {
 	Language       string
 	Profile        map[string]interface{}
 	ProjectPrompts *models.ProjectPrompts
-	Datasets       []string
-	FilterField    string
-	FilterValue    string
-	LLMProvider    string
-	LLMModel       string
+	// ScoringConfig is the severity weighting pinned on this run's document
+	// at its first attempt. Nil means nothing was pinned -- a run older than
+	// the field -- and leaves every area at the engine default, which is what
+	// a run that recorded no weights was scored under.
+	//
+	// Read from here rather than from ProjectPrompts on purpose: a resume
+	// must score with the weights its run STARTED with, and the project's are
+	// whatever they have since been changed to.
+	ScoringConfig *gomodels.RunScoringConfig
+	Datasets      []string
+	FilterField   string
+	FilterValue   string
+	LLMProvider   string
+	LLMModel      string
 	// LLMConfig is the project's LLM provider config (project.LLM.Config),
 	// carrying the max_input_tokens / max_output_tokens operator overrides used
 	// when budgeting output against the model window. Optional.
@@ -811,7 +840,34 @@ func NewOrchestrator(opts OrchestratorOptions) *Orchestrator {
 		warehouses:                   opts.Warehouses,
 		runStepIndex:                 opts.RunStepIndex,
 		runID:                        opts.RunID,
+		scoringCfg:                   runScoringConfig(opts.ScoringConfig),
+		areaRisk:                     runAreaRisk(opts.ScoringConfig),
 	}
+}
+
+// runScoringConfig is this build's calibration with the run's pinned category
+// weights folded into it.
+//
+// The weights are taken from the pin verbatim rather than re-resolved from the
+// project, because the pin IS the resolution: whichever attempt wrote it ran
+// scoring.ResolveSeverity over the project as it stood then, and re-doing that
+// here is precisely what a resume must not do.
+func runScoringConfig(pinned *gomodels.RunScoringConfig) scoring.Config {
+	cfg := scoring.DefaultConfig()
+	if pinned != nil && len(pinned.CategoryWeights) > 0 {
+		cfg.Severity.CategoryWeights = pinned.CategoryWeights
+	}
+	return cfg
+}
+
+// runAreaRisk is the per-area half of the same pin. Nil for a run that pinned
+// nothing, which leaves every lookup empty and every area at the default
+// weight with no flags.
+func runAreaRisk(pinned *gomodels.RunScoringConfig) map[string]gomodels.RunAreaRisk {
+	if pinned == nil {
+		return nil
+	}
+	return pinned.Areas
 }
 
 // DiscoveryOptions configures a discovery run.
@@ -1010,20 +1066,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// legacy Status field.
 	if o.aiClient != nil && opts.ValidationEnabled {
 		o.validationCfg, o.validationCaps = verifier.LoadConfigFromEnv()
-		// The per-round output ceiling is resolved from the model each half
-		// actually runs on, not from a literal: an unset deployment value
-		// means "as much as this model allows", bounded by the loop's own
-		// envelope. A fixed ceiling silently truncated the verdict JSON of
-		// any model that needed more, which cost the whole document — and,
-		// through Combine, the confirmed verdict and the recommendation phase
-		// with it. VALIDATION_*_MAX_OUTPUT still wins where set, and is still
-		// clamped to what the layer's model accepts.
-		_, verifierModelCap := o.budgetFor(llmlayer.LayerValidationVerifier)
-		refuterModelCap := 0
-		if o.validationCfg.RefuterEnabled {
-			_, refuterModelCap = o.budgetFor(llmlayer.LayerValidationRefuter)
-		}
-		o.validationCfg.ApplyModelOutputCaps(verifierModelCap, refuterModelCap)
+		o.sizeValidationBudgets()
 
 		// The verifier and the refuter are separate layers, so a project can
 		// run the two halves on different models. The mode-keyed client set is
@@ -1303,20 +1346,28 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// index payload, and query_data routes per datasource_id.
 	schemaSearchWarehouseID := o.warehouseID
 	var tableWarehouse map[string]string
+	var datasourceTables map[string][]string
 	if dc != nil {
 		schemaSearchWarehouseID = ""
 		tableWarehouse = dc.tableWarehouse
+		datasourceTables = make(map[string][]string, len(dc.schemasByDS))
+		for id, schemas := range dc.schemasByDS {
+			for table := range schemas {
+				datasourceTables[id] = append(datasourceTables[id], table)
+			}
+		}
 	}
 	o.runCatalogRefs = o.catalogRefsByDatasource(dc)
 	schemaProvider, spErr := NewCacheSchemaProvider(CacheSchemaProviderOptions{
-		ProjectID:      o.projectID,
-		WarehouseID:    schemaSearchWarehouseID,
-		Datasets:       o.datasets,
-		Schemas:        schemas,
-		CatalogRefs:    o.runCatalogRefs,
-		TableWarehouse: tableWarehouse,
-		Retriever:      o.schemaRetriever,
-		Embedder:       o.embedder,
+		ProjectID:        o.projectID,
+		WarehouseID:      schemaSearchWarehouseID,
+		Datasets:         o.datasets,
+		Schemas:          schemas,
+		CatalogRefs:      o.runCatalogRefs,
+		TableWarehouse:   tableWarehouse,
+		DatasourceTables: datasourceTables,
+		Retriever:        o.schemaRetriever,
+		Embedder:         o.embedder,
 	})
 	if spErr != nil {
 		// This is a wiring bug — the schema cache lookup above already
@@ -1388,11 +1439,17 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		// anything new, not on a step count — see exploration_stopping.go.
 		StopOnNoNewSignal: reachesCube,
 		NonSQLLanguage:    gowarehouse.NonSQLLanguageOf(soleSlug),
+		QueryGuide:        gowarehouse.QueryGuideOf(soleSlug),
 		CubeSource:        providerIsCube(soleSlug),
 		Dataset:           datasetsStr,
 		SchemaProvider:    schemaProvider,
 		StepIndexer:       stepIndexer,
 		CorrelationLookup: o.correlationLookup(dc, guidance),
+		// The outside-world actions, when this build has a web lookup and
+		// the project may reach the web. Nil otherwise: the actions are then
+		// never offered.
+		WebSearch: o.webAction(ctx, false),
+		WebFetch:  o.webAction(ctx, true),
 
 		// R3: reasoning-aware, window-budgeted per-step output ceiling.
 		Window:             exploreWindow,
@@ -1672,10 +1729,12 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		cfg:   o.validationCfg,
 		caps:  o.validationCaps,
 		wh: verifier.WarehouseInfo{
-			Dialect:     o.warehouse.SQLDialect(),
-			Dataset:     o.warehouse.GetDataset(),
-			FilterField: o.filterField,
-			FilterValue: o.filterValue,
+			Dialect:       o.warehouse.SQLDialect(),
+			QueryLanguage: gowarehouse.NonSQLLanguageOf(o.warehouseProviderSlug),
+			QueryGuide:    gowarehouse.QueryGuideOf(o.warehouseProviderSlug),
+			Dataset:       o.warehouse.GetDataset(),
+			FilterField:   o.filterField,
+			FilterValue:   o.filterValue,
 		},
 		disc: verifier.DiscoveryContext{
 			ProjectID: o.projectID,
@@ -1916,6 +1975,33 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		// would produce a finding indistinguishable from a sound one. Deriving
 		// it means the label survives whatever the model wrote.
 		attachSourceQuality(insights, stepByID)
+		attachExternalSources(insights, stepByID)
+
+		// Derive every insight's grade from the evidence the run produced --
+		// the verdict its claims earned and the figures Go re-checked -- and
+		// throw away whatever confidence, severity and risk score the model
+		// wrote.
+		//
+		// Here, and not anywhere later, for two reasons that pull in opposite
+		// directions and meet at this line. After attachSourceQuality,
+		// because one of the deductions reads the caveat it attaches. And
+		// before checkpointAnalysisArea below, because a completed area is
+		// restored with `continue` at the top of this loop and never re-enters
+		// the body -- so a score computed after that write would be absent
+		// from every restored area, on every resumed run. The scored insights
+		// ride inside the checkpoint's own step, which needs no schema change.
+		//
+		// The currency plan is the run's own, built once before this loop:
+		// which of an insight's amounts the severity axis may compare depends
+		// on which datasource each was read from.
+		writer := o.figureWriter()
+		scoreInsights(insights, scoringContext{
+			cfg:        o.scoringCfg,
+			areaRisk:   o.areaRisk,
+			currencies: currencies,
+			stepByID:   stepByID,
+			writer:     &writer,
+		})
 
 		// Provenance of what ships: declared claims with their verdicts, then one
 		// line per insight naming the steps it cited.
@@ -2272,6 +2358,18 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		if recsRestored {
 			reidentifyRestoredRecommendations(recommendations, recValidationResults)
 		}
+
+		// And the recommendation side of the same derivation: confidence from
+		// each recommendation's OWN verdict, severity inherited from the
+		// insights it cites. After the remint because a restored
+		// recommendation's ids are only safe from this point, and after
+		// validation because the verdict is what it scores.
+		//
+		// allInsights rather than one area's slice: a recommendation can cite
+		// any insight of the run, and a citation this lookup misses is a
+		// recommendation that inherits a lower severity than the finding it
+		// addresses.
+		scoreRecommendations(recommendations, allInsights, o.scoringCfg)
 	}
 
 	// Phase 6: Update project context with discovered patterns
@@ -2685,7 +2783,6 @@ type recommenderInsight struct {
 	Severity      string                      `json:"severity"`
 	AffectedCount int                         `json:"affected_count"`
 	RiskScore     float64                     `json:"risk_score"`
-	Confidence    float64                     `json:"confidence"`
 	Metrics       map[string]interface{}      `json:"metrics,omitempty"`
 	Indicators    []string                    `json:"indicators,omitempty"`
 	TargetSegment string                      `json:"target_segment,omitempty"`
@@ -2714,7 +2811,6 @@ func (w figureWriter) insightsForRecommenderPrompt(insights []models.Insight) []
 			Severity:      in.Severity,
 			AffectedCount: in.AffectedCount,
 			RiskScore:     in.RiskScore,
-			Confidence:    in.Confidence,
 			Metrics:       in.Metrics,
 			Indicators:    in.Indicators,
 			TargetSegment: in.TargetSegment,
@@ -2972,6 +3068,9 @@ func (o *Orchestrator) decodeInsightItems(raws []json.RawMessage, areaID string,
 		// clearing it means an authored value cannot survive even if the
 		// output happened to use the field's own name.
 		insight.Quality = nil
+		// The same holds for outside sources: derived from the cited web
+		// steps (attachExternalSources), never authored.
+		insight.ExternalSources = nil
 
 		insight.AnalysisArea = areaID
 		if insight.DiscoveredAt.IsZero() {
@@ -3075,6 +3174,35 @@ func attachSourceQuality(insights []models.Insight, stepByID map[int]*models.Exp
 		}
 		if len(caveats) > 0 {
 			ins.Quality = caveats
+		}
+	}
+}
+
+// attachExternalSources sets an insight's ExternalSources to the outside web
+// pages among the steps it cites — a web_search or web_fetch step — deduped by
+// URL in citation order. Derived, like Quality, because a finding that rests
+// on the web must say so wherever it is shown, and the model cannot be relied
+// on to carry that itself.
+func attachExternalSources(insights []models.Insight, stepByID map[int]*models.ExplorationStep) {
+	for i := range insights {
+		ins := &insights[i]
+		var sources []gomodels.WebSource
+		seen := make(map[string]bool)
+		for _, id := range ins.SourceSteps {
+			step, ok := stepByID[id]
+			if !ok || step == nil {
+				continue
+			}
+			for _, src := range step.WebSources {
+				if src.URL == "" || seen[src.URL] {
+					continue
+				}
+				seen[src.URL] = true
+				sources = append(sources, src)
+			}
+		}
+		if len(sources) > 0 {
+			ins.ExternalSources = sources
 		}
 	}
 }
@@ -3930,11 +4058,13 @@ func (o *Orchestrator) previousContextFrame(
 	head := sb.String()
 	sb.Reset()
 
-	// User feedback
+	// User feedback. One entry per finding — buildFeedbackSummaries has
+	// already folded each finding's readers together — so a finding appears in
+	// exactly one of the two sections, never in both.
 	disliked := make([]models.FeedbackSummary, 0)
 	liked := make([]models.FeedbackSummary, 0)
 	for _, f := range feedback {
-		if f.Rating == "dislike" {
+		if f.Rating == feedbackRatingDislike {
 			disliked = append(disliked, f)
 		} else {
 			liked = append(liked, f)
@@ -3943,22 +4073,26 @@ func (o *Orchestrator) previousContextFrame(
 
 	if len(disliked) > 0 {
 		sb.WriteString("### User Feedback — Disliked Insights (AVOID)\n")
-		sb.WriteString("The user marked these insights as NOT useful. Avoid similar conclusions or address the feedback.\n\n")
+		sb.WriteString("Readers marked these insights as NOT useful. Avoid similar conclusions or address the feedback.\n\n")
 		for _, f := range disliked {
+			fmt.Fprintf(&sb, "- **%s** — %s", f.InsightName, renderFeedbackTally(f))
 			if f.Comment != "" {
-				fmt.Fprintf(&sb, "- **%s** — user comment: \"%s\"\n", f.InsightName, f.Comment)
-			} else {
-				fmt.Fprintf(&sb, "- **%s** — marked not useful\n", f.InsightName)
+				fmt.Fprintf(&sb, " — reader comments: \"%s\"", f.Comment)
 			}
+			sb.WriteString("\n")
 		}
 		sb.WriteString("\n")
 	}
 
 	if len(liked) > 0 {
 		sb.WriteString("### User Feedback — Liked Insights (MONITOR)\n")
-		sb.WriteString("The user found these valuable. Check if they have changed or evolved.\n\n")
+		sb.WriteString("Readers found these valuable. Check if they have changed or evolved.\n\n")
 		for _, f := range liked {
-			fmt.Fprintf(&sb, "- **%s**\n", f.InsightName)
+			fmt.Fprintf(&sb, "- **%s** — %s", f.InsightName, renderFeedbackTally(f))
+			if f.Comment != "" {
+				fmt.Fprintf(&sb, " — reader comments: \"%s\"", f.Comment)
+			}
+			sb.WriteString("\n")
 		}
 		sb.WriteString("\n")
 	}
@@ -4172,10 +4306,26 @@ func (o *Orchestrator) loadPreviousDiscoveryContext(ctx context.Context) (
 	return insightSummaries, recSummaries, feedbackSummaries
 }
 
-// buildFeedbackSummaries resolves each feedback entry to the name of the
-// insight or recommendation it targets. The dashboard saves an item's id as
-// target_id; older rows used the item's index in the stored list, so both
-// keys are mapped.
+// buildFeedbackSummaries folds the feedback rows of recent discoveries into
+// ONE summary per rated finding, resolved to that finding's name.
+//
+// Feedback is stored per reader, so a finding can have as many rows as there
+// are readers. Emitting one summary per row — which is what this did while a
+// finding had a single shared rating — would repeat a finding in the prompt
+// once per reader, list a finding its readers disagree about under BOTH
+// "disliked (AVOID)" and "liked (MONITOR)" at the same time, and grow the
+// prompt with the size of the team. Grouping restores the one-entry-per-finding
+// shape the prompt was written for.
+//
+// The aggregate verdict is "dislike" only when dislikes OUTNUMBER likes. A tie
+// reads as "like"/MONITOR on purpose: AVOID tells the next run to suppress a
+// line of enquiry, which is the lossy direction, and an even split is not a
+// mandate to drop anything. The counts travel with it so the prompt can say
+// how strong the signal is.
+//
+// Name resolution is unchanged: the dashboard saves an item's id as target_id;
+// older rows used the item's index in the stored list, so both keys are
+// mapped.
 func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []database.FeedbackEntry) []models.FeedbackSummary {
 	nameByKey := make(map[string]string)
 	for _, disc := range discoveries {
@@ -4193,20 +4343,203 @@ func buildFeedbackSummaries(discoveries []*models.DiscoveryResult, entries []dat
 		}
 	}
 
-	summaries := make([]models.FeedbackSummary, 0, len(entries))
+	// Group by the finding, preserving first-seen order so the prompt is
+	// stable across runs that read the same rows back in a different order.
+	// Recency rank of each discovery: 0 is the newest. discoveries arrives
+	// newest-first, and the feedback rows do NOT — ListByDiscoveryIDs issues
+	// an unsorted Find — so without this the cap below would keep whichever
+	// rows Mongo happened to return first.
+	rankOf := make(map[string]int, len(discoveries))
+	for i, disc := range discoveries {
+		if _, seen := rankOf[disc.ID]; !seen {
+			rankOf[disc.ID] = i
+		}
+	}
+
+	type agg struct {
+		name         string
+		resolved     bool
+		rank         int
+		seq          int
+		likes        int
+		dislikes     int
+		comments     []string
+		commentChars int
+		seen         map[string]bool
+	}
+	order := make([]string, 0, len(entries))
+	byTarget := make(map[string]*agg, len(entries))
+
 	for _, fb := range entries {
-		name := nameByKey[fb.DiscoveryID+":"+fb.TargetType+":"+fb.TargetID]
-		if name == "" {
-			name = fb.TargetType + " #" + fb.TargetID
+		key := fb.DiscoveryID + ":" + fb.TargetType + ":" + fb.TargetID
+		a := byTarget[key]
+		if a == nil {
+			name, resolved := nameByKey[key]
+			if !resolved || name == "" {
+				name = fb.TargetType + " #" + fb.TargetID
+				resolved = false
+			}
+			rank, known := rankOf[fb.DiscoveryID]
+			if !known {
+				// A row whose run is not among the recent discoveries sorts
+				// last rather than first.
+				rank = len(discoveries)
+			}
+			a = &agg{
+				name:     name,
+				resolved: resolved,
+				rank:     rank,
+				seq:      len(order),
+				seen:     map[string]bool{},
+			}
+			byTarget[key] = a
+			order = append(order, key)
+		}
+		if fb.Rating == feedbackRatingDislike {
+			a.dislikes++
+		} else {
+			a.likes++
+		}
+		// Every reader's comment is carried, whichever way they voted — a
+		// reservation attached to a "useful" is still the most actionable
+		// thing in the row. Two readers can write the same reason, so each
+		// reason is carried once, and the per-finding total is bounded: a
+		// finding has as many comments as it has readers, and this text is
+		// FIXED context in the previous-context frame (the budget's refit
+		// drops prior findings, not this), so unbounded here means a prompt
+		// that overflows on a well-read project.
+		if fb.Comment != "" && !a.seen[fb.Comment] {
+			a.seen[fb.Comment] = true
+			a.comments, a.commentChars = appendBoundedReason(a.comments, a.commentChars, fb.Comment)
+		}
+	}
+
+	// What the cap keeps, in priority order:
+	//
+	//  1. findings whose target RESOLVED to a real insight or recommendation.
+	//     A rating can be left on any target id the API accepted, and the API
+	//     cannot tell a fabricated one from a legitimate one it cannot see (an
+	//     exploration step lives in its own collection, and an older row is
+	//     keyed by list index) — so the defence belongs here, where what a
+	//     target resolves to IS known.
+	//  2. then the most RECENT discovery's, because the latest correction is
+	//     the one the next run most needs to hear and the rows arrive in no
+	//     particular order.
+	//  3. then first-seen, so the same rows render the same way twice.
+	ranked := make([]string, len(order))
+	copy(ranked, order)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := byTarget[ranked[i]], byTarget[ranked[j]]
+		if a.resolved != b.resolved {
+			return a.resolved
+		}
+		if a.rank != b.rank {
+			return a.rank < b.rank
+		}
+		return a.seq < b.seq
+	})
+
+	summaries := make([]models.FeedbackSummary, 0, len(order))
+	for _, key := range ranked {
+		// Capped like the insight and recommendation summaries beside it: this
+		// block is FIXED context in the previous-context frame, and the number
+		// of rated targets is bounded only by how many target ids have been
+		// written, which is not the agent's to control.
+		if len(summaries) >= maxFeedbackSummaries {
+			break
+		}
+		a := byTarget[key]
+		rating := feedbackRatingLike
+		if a.dislikes > a.likes {
+			rating = feedbackRatingDislike
 		}
 		summaries = append(summaries, models.FeedbackSummary{
-			InsightName: name,
-			Rating:      fb.Rating,
-			Comment:     fb.Comment,
+			InsightName: a.name,
+			Rating:      rating,
+			Comment:     strings.Join(a.comments, feedbackReasonSep),
+			Likes:       a.likes,
+			Dislikes:    a.dislikes,
 		})
 	}
 	return summaries
 }
+
+// appendBoundedReason adds one reader's reason to a finding's reasons,
+// TRUNCATED to whatever the per-finding budget still allows, and returns the
+// new joined length.
+//
+// Truncating the appended text, not just refusing to start a new reason, is
+// the difference that matters: feedback written before this release had no
+// length limit at all, so a single historical comment can be arbitrarily long
+// and a budget that only checks the total BEFORE appending lets the first one
+// through whole.
+func appendBoundedReason(reasons []string, used int, reason string) ([]string, int) {
+	remaining := maxFeedbackCommentChars - used
+	if len(reasons) > 0 {
+		remaining -= utf8.RuneCountInString(feedbackReasonSep)
+	}
+	if remaining <= 0 {
+		return reasons, used
+	}
+
+	runes := []rune(reason)
+	if len(runes) > remaining {
+		reason = string(runes[:remaining])
+	}
+	reasons = append(reasons, reason)
+	// used is the length of the joined result in CHARACTERS, separators
+	// included — len() would measure the UTF-8 encoding and make the budget
+	// three times tighter for a language that needs three bytes a character.
+	return reasons, utf8.RuneCountInString(strings.Join(reasons, feedbackReasonSep))
+}
+
+// renderFeedbackTally says how strong a finding's feedback signal is, in words
+// rather than as a bare verdict.
+//
+// A single reader's thumb and a unanimous nine read very differently, and so
+// do "3 of 4 found this not useful" and "1 of 9". Before feedback was per
+// reader there was only ever one rating, so the prompt could only ever say
+// "marked not useful" — and that line now has to carry the split or the next
+// run treats a lone objection as a mandate.
+func renderFeedbackTally(f models.FeedbackSummary) string {
+	total := f.Likes + f.Dislikes
+	if f.Rating == feedbackRatingDislike {
+		if total <= 1 {
+			return "marked not useful"
+		}
+		return fmt.Sprintf("marked not useful by %d of %d readers", f.Dislikes, total)
+	}
+	if total <= 1 {
+		return "marked useful"
+	}
+	return fmt.Sprintf("marked useful by %d of %d readers", f.Likes, total)
+}
+
+// maxFeedbackCommentChars bounds the reasons carried for ONE finding.
+//
+// The vote counts are never dropped — they are the signal, and they cost a
+// dozen characters. It is the free text that has to be bounded, because a
+// finding now carries one comment per reader and the API lets each be long.
+// Once a finding's reasons reach this much text the rest are left out: the
+// prompt is being told why readers objected, and the first few distinct
+// reasons say that as well as ten do.
+const maxFeedbackCommentChars = 500
+
+// feedbackReasonSep joins one finding's reasons.
+const feedbackReasonSep = "; "
+
+// maxFeedbackSummaries bounds how many rated findings reach the prompt, the
+// way the insight and recommendation summaries beside it are bounded. Without
+// it the block grows with the number of distinct target ids anyone has rated.
+const maxFeedbackSummaries = 30
+
+// The two ratings a reader can give a finding, as the API stores them.
+// Duplicated as constants here rather than spelled inline: the agent reads the
+// feedback collection directly and must not drift from the writer.
+const (
+	feedbackRatingLike    = "like"
+	feedbackRatingDislike = "dislike"
+)
 
 // discoverSchemas loads the schemas map from the project's schema cache
 // and returns it as-is. The cache is the single source of truth — there
@@ -4457,7 +4790,13 @@ func droppedToTelemetry(dropped []DroppedStep) []models.DroppedAnalysisStep {
 	return out
 }
 
+// cleanJSONResponse extracts the JSON a model response carries and makes its string
+// literals legal (escapeControlCharsInStrings).
 func cleanJSONResponse(response string) string {
+	return escapeControlCharsInStrings(extractJSONText(response))
+}
+
+func extractJSONText(response string) string {
 	response = strings.TrimSpace(response)
 
 	// A response that already opens with JSON is the answer, and a fence later in it is
@@ -4642,6 +4981,31 @@ func (o *Orchestrator) correlationLookup(dc *datasourceContext, guidance correla
 			ProjectID:     projectID,
 			DatasourceIDs: []string{a, b},
 		})
+	}
+}
+
+// webAction binds the build's web lookup to this run, or returns nil when the
+// build has none or the project has not switched web tools on. Asked once,
+// when the run starts, like the correlation lookup.
+func (o *Orchestrator) webAction(ctx context.Context, fetch bool) ai.WebActionFunc {
+	lookup := agentplugin.GetWebLookup()
+	if lookup == nil || !lookup.Offered(ctx, o.projectID) {
+		return nil
+	}
+	projectID, runID := o.projectID, o.runID
+	return func(ctx context.Context, input string, observed []string) (string, []gomodels.WebSource, error) {
+		req := agentplugin.WebRequest{ProjectID: projectID, RunID: runID, Input: input, Observed: observed}
+		var resp agentplugin.WebResponse
+		var err error
+		if fetch {
+			resp, err = lookup.Fetch(ctx, req)
+		} else {
+			resp, err = lookup.Search(ctx, req)
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		return resp.Text, resp.Sources, nil
 	}
 }
 
