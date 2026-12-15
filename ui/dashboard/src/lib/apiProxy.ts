@@ -71,30 +71,32 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
   const headers = new Headers(request.headers);
   // Remove host header (will be set by fetch to the target)
   headers.delete('host');
-  // Headers that describe this hop rather than the request: how the body is
+  // Four headers describe this hop rather than the request: how the body is
   // framed (`transfer-encoding`), whether its sending was negotiated
-  // (`expect`), how the connection is reused (`keep-alive`) and whether it is
-  // to become something else (`upgrade`). They were all settled with this
+  // (`expect`), how the connection is reused (`keep-alive`), whether it is to
+  // become something else (`upgrade`). All four were settled with this
   // dashboard, whose HTTP server has already answered them and buffered the
   // body — and undici frames and pools the outgoing request itself, so it
-  // throws on every one of them (`UND_ERR_NOT_SUPPORTED` for the expectation,
-  // `UND_ERR_INVALID_ARG` for the other three) before the request ever leaves.
+  // throws on every one of them before the request even leaves
+  // (`UND_ERR_NOT_SUPPORTED` for the expectation, `UND_ERR_INVALID_ARG` for
+  // the other three). Each therefore took out an entire class of client,
+  // whatever the size cap allowed, and every one of them read as an API that
+  // was down: a client that negotiates 100-continue (curl, for any body over
+  // 1 MB), one that streams a body of unknown length (a `fetch` with a
+  // `ReadableStream`), one that spells out its keep-alive terms. Dropping
+  // them is also what RFC 9110 §7.6.1 asks a proxy to do.
   //
-  // Each therefore took out an entire class of client: one that negotiates
-  // 100-continue (curl, for any body over 1 MB), one that streams a body of
-  // unknown length (a `fetch` with a `ReadableStream`), one that spells out
-  // its keep-alive terms. None of them could reach the API at all, whatever
-  // the size cap allowed, and all of them read as an API that was down.
-  // Dropping them is also what RFC 9110 §7.6.1 asks a proxy to do. (The
-  // response's own transfer-encoding is dropped further down, for Next.js's
-  // sake rather than undici's.)
-  // `transfer-encoding` may only be dropped once Node has decoded everything
-  // it names, and Node decodes `chunked` alone. A chain it does not implement
-  // arrives with the chunk framing stripped and the rest of the body as-is —
-  // so dropping the header would describe, say, gzip bytes as whatever
-  // `Content-Type` claims. undici refused such a request for us until this
-  // proxy began stripping the header; refuse it here instead of forwarding a
-  // body the API would read wrong.
+  // `transfer-encoding` comes with a condition, though: it may only be dropped
+  // once Node has decoded everything it names, and Node decodes `chunked`
+  // alone. A chain it does not implement arrives with the chunk framing
+  // stripped and the rest of the body untouched, so dropping the header would
+  // describe — say — gzip bytes as whatever `Content-Type` claims. undici
+  // refused such a request on our behalf until this proxy began stripping the
+  // header, so refuse it here rather than forward a body the API would read
+  // wrong.
+  //
+  // (The response's own transfer-encoding is dropped further down, for
+  // Next.js's sake rather than undici's.)
   if (!isDecodedTransferCoding(headers.get('transfer-encoding'))) {
     const { status, body } = unsupportedTransferCodingResponse();
     return NextResponse.json(body, { status });
