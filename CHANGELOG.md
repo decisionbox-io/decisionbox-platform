@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A request the dashboard could not forward to the API came back as a plain-text 500 ([#558](https://github.com/decisionbox-io/decisionbox-platform/issues/558)).** The proxy in front of `/api/*` awaited the upstream call with nothing to catch its rejection, so an API that was unreachable, a reset socket, or a request body that no longer matched the `Content-Length` sent with it escaped into Next.js's generic error page. Every caller reads `error` / `code` / `details` off the API's JSON, so what the user saw was a bare *API error: 500* with nothing in it to act on. The proxy now answers in that same shape: `502 proxy_upstream_unreachable` when the API gave no answer, and `413 proxy_incomplete_body` when the body did not arrive whole — which is a truncated upload, not a broken gateway, and says so. `details` carries the transport code (`ECONNREFUSED`, `UND_ERR_SOCKET`) and never the message, which can name the API's cluster-internal address; that message goes to the dashboard's own log instead of being lost with the rejection. [Details](docs/reference/api.md#errors-from-the-dashboard-proxy).
+
 ## [0.47.0] - 2026-12-13
 
 ### Added

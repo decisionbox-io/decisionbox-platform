@@ -1747,6 +1747,17 @@ Common HTTP status codes:
 | `409` | Conflict (e.g., discovery already running) |
 | `500` | Internal server error |
 
+### Errors from the dashboard proxy
+
+The dashboard serves `/api/*` by proxying it to the API ([Architecture](../concepts/architecture.md)), so a request can fail before the API is ever asked. The proxy answers those in the same format, with a `code` of its own — the API returns neither:
+
+| Status | `code` | Meaning |
+|--------|--------|---------|
+| `413` | `proxy_incomplete_body` | The request body did not reach the API in full: it passed the dashboard's [request body ceiling](configuration.md#dashboard) and was truncated, or the client stopped sending part-way. |
+| `502` | `proxy_upstream_unreachable` | The proxy could not get an answer from the API — connection refused, DNS failure, a reset socket, or nothing within its 20-minute response timeout. |
+
+`details`, where present, carries the transport error code (`ECONNREFUSED`, `UND_ERR_SOCKET`, …) and never the underlying message, which can name the API's cluster-internal address.
+
 ## Next Steps
 
 - [Configuration Reference](configuration.md) — All environment variables

@@ -283,6 +283,8 @@ The dashboard (`decisionbox-dashboard`) is a Next.js application that proxies AP
 
 **Important:** `API_URL` is a runtime variable read by Next.js middleware on each request. It is NOT baked at build time. This means a single Docker image works across all environments — just change the environment variable.
 
+**Request body ceiling.** The proxy buffers each request body in full before forwarding it, up to `experimental.proxyClientMaxBodySize` in `ui/dashboard/next.config.ts` — **128 MB**. Unlike `API_URL` this one *is* fixed at build time: `output: "standalone"` resolves the Next.js configuration into the image, so there is no environment variable for it and changing it means rebuilding the dashboard. Next.js truncates a body past the ceiling and forwards it with its original `Content-Length`, so the proxy answers [`413 proxy_incomplete_body`](api.md#errors-from-the-dashboard-proxy) rather than letting a half-sent request reach the API. Each in-flight upload is held in the dashboard's memory up to this size, which is what to size a dashboard pod's memory limit against.
+
 ---
 
 ## Build metadata

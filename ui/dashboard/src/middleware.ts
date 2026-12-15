@@ -5,6 +5,7 @@ import {
   type BodyInit as UndiciBodyInit,
   type HeadersInit as UndiciHeadersInit,
 } from 'undici';
+import { proxyErrorResponse } from '@/lib/proxyError';
 
 // Runtime API proxy — reads API_URL env var at request time (not build
 // time). Proxies all /api/* requests to the backend API server-side
@@ -61,13 +62,28 @@ export async function middleware(request: NextRequest) {
   // multi-value headers (cookies in, `Set-Cookie` out) and streamed
   // request bodies (POST/PUT/PATCH) round-trip without lossy
   // conversion.
-  const response = await undiciFetch(targetUrl, {
-    method: request.method,
-    headers: headers as unknown as UndiciHeadersInit,
-    body: (request.body ?? undefined) as unknown as UndiciBodyInit | undefined,
-    duplex: 'half',
-    dispatcher: longRunningProxy,
-  });
+  //
+  // A rejection here — the API unreachable, a socket reset, a body that no
+  // longer matches the `Content-Length` sent with it — would otherwise escape
+  // the middleware and be answered by Next.js's generic plain-text 500 page,
+  // where every caller in lib/api.ts expects the API's JSON error shape. Map
+  // it to that shape instead (see lib/proxyError.ts).
+  let response: Awaited<ReturnType<typeof undiciFetch>>;
+  try {
+    response = await undiciFetch(targetUrl, {
+      method: request.method,
+      headers: headers as unknown as UndiciHeadersInit,
+      body: (request.body ?? undefined) as unknown as UndiciBodyInit | undefined,
+      duplex: 'half',
+      dispatcher: longRunningProxy,
+    });
+  } catch (err) {
+    // The client is told a code and nothing more, so this line is the only
+    // record of why a proxied request failed. Keep it in the dashboard's logs.
+    console.error(`API proxy ${request.method} ${pathname} failed:`, err);
+    const { status, body } = proxyErrorResponse(err);
+    return NextResponse.json(body, { status });
+  }
 
   // Forward the response back to the client. Construct the Headers
   // from the undici response directly so repeated headers (Set-Cookie
