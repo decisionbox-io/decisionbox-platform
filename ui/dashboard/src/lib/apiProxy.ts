@@ -5,7 +5,8 @@ import {
   type BodyInit as UndiciBodyInit,
   type HeadersInit as UndiciHeadersInit,
 } from 'undici';
-import { proxyErrorResponse } from '@/lib/proxyError';
+import { proxyErrorResponse, requestTooLargeResponse } from '@/lib/proxyError';
+import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
 
 // Server-side proxy for /api/*, called by the middleware. Reads API_URL at
 // request time (not build time) so the browser never talks to the API
@@ -39,19 +40,35 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
   const apiUrl = process.env.API_URL || 'http://localhost:8080';
   const targetUrl = `${apiUrl}${pathname}${search}`;
 
+  // Refuse a body the dashboard has already decided not to buffer rather than
+  // forwarding one Next.js is about to truncate. Past the cap the API would be
+  // asked to act on a body that cannot arrive whole, and a handler that
+  // answers before reading its body would act on the fragment. The declared
+  // length is the client's own claim — which is all undici has to go on too —
+  // so a body that under-runs it is still caught on the way out, below.
+  const declaredLength = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > PROXY_CLIENT_MAX_BODY_BYTES) {
+    const { status, body } = requestTooLargeResponse();
+    return NextResponse.json(body, { status });
+  }
+
   const headers = new Headers(request.headers);
   // Remove host header (will be set by fetch to the target)
   headers.delete('host');
-  // `Expect: 100-continue` is an agreement between the client and whoever
-  // reads its body — here, this dashboard, whose HTTP server has already
-  // answered the continue and buffered the body. Forwarding the expectation
-  // asks the API to negotiate a handshake for a body that is about to be sent
-  // unconditionally, and undici refuses to send such a request at all
-  // (`UND_ERR_NOT_SUPPORTED`), so any client that negotiates 100-continue —
-  // curl does for a body over 1 MB, as do several SDKs — could not upload
-  // through the proxy whatever the size cap allowed.
+  // `Expect: 100-continue` and `Transfer-Encoding: chunked` are both
+  // agreements about how a body reaches its immediate recipient — here, this
+  // dashboard, whose HTTP server has already settled both and buffered the
+  // body. undici frames the outgoing request itself and refuses one that
+  // arrives pre-framed: a forwarded expectation makes it throw
+  // `UND_ERR_NOT_SUPPORTED` and a forwarded transfer-encoding
+  // `UND_ERR_INVALID_ARG`, both before the request leaves. So an upload from
+  // any client that negotiates 100-continue (curl does for a body over 1 MB)
+  // or streams a body of unknown length (a `fetch` with a ReadableStream)
+  // could not get through the proxy at all, whatever the size cap allowed —
+  // and it was reported as an API that could not be reached. The response's
+  // own transfer-encoding is dropped further down for the same reason.
   headers.delete('expect');
-
+  headers.delete('transfer-encoding');
   // undici's HeadersInit / BodyInit types are nominally distinct from the
   // global lib.dom equivalents even though they accept the same runtime
   // values. The casts narrow the type mismatch only — we pass the `Headers`
@@ -76,8 +93,18 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
     });
   } catch (err) {
     // The client is told a code and nothing more, so this line is the only
-    // record of why a proxied request failed. Keep it in the dashboard's logs.
-    console.error(`API proxy ${request.method} ${pathname} failed:`, err);
+    // record of why a proxied request failed — keep it in the dashboard's
+    // logs. The request line is attacker-controlled, so strip `\r`, `\n` and
+    // the other control characters out of it first: a log line is read by
+    // people and by log tooling, and neither should be handed a forged second
+    // entry. (The URL parser percent-encodes these on the way in, so this is
+    // the belt to that brace, at the one point the path is interpolated into
+    // text nothing else will escape.)
+    const requestLine = `${request.method} ${pathname}`.replace(
+      /[\r\n\u0000-\u001F\u007F]/g,
+      '',
+    );
+    console.error(`API proxy ${requestLine} failed:`, err);
     const { status, body } = proxyErrorResponse(err);
     return NextResponse.json(body, { status });
   }

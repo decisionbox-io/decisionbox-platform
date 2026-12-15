@@ -1,3 +1,6 @@
+import type { ApiResponseBody } from '@/lib/api';
+import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
+
 /**
  * Error shaping for the dashboard's `/api/*` proxy.
  *
@@ -15,18 +18,24 @@
  * can still answer in one voice — and so the mapping is testable on its own.
  */
 
-/** The API's error response shape, as `lib/api.ts` reads it back. */
-export interface ProxyErrorBody {
+/**
+ * The API's error response shape. `error` and `code` are always populated
+ * here, which `ApiResponseBody` leaves optional because the API omits them on
+ * success.
+ */
+export type ProxyErrorBody = ApiResponseBody & {
   error: string;
   code: string;
-  details?: string;
-}
+};
 
 /** A status plus the body to send with it. The caller builds the response. */
 export interface ProxyErrorResponse {
   status: number;
   body: ProxyErrorBody;
 }
+
+/** The request was larger than the dashboard accepts; the API was not asked. */
+export const PROXY_ERROR_CODE_REQUEST_TOO_LARGE = 'proxy_request_too_large';
 
 /**
  * The forwarded body did not match the `Content-Length` sent with it, so the
@@ -47,6 +56,30 @@ export const PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE = 'proxy_upstream_unreachable
  * part-way reads the same from here, which is why the message names both.
  */
 const CONTENT_LENGTH_MISMATCH = 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH';
+
+/** Whole megabytes, for a message a person reads. */
+function megabytes(bytes: number): string {
+  return `${Math.floor(bytes / (1024 * 1024))} MB`;
+}
+
+/**
+ * The answer to a request whose declared `Content-Length` is over the cap.
+ *
+ * Refused before the API is contacted, so it is a plain "too large" — nothing
+ * was truncated and nothing was sent. A handler that answers before reading
+ * its body would otherwise have acted on a fragment of one.
+ */
+export function requestTooLargeResponse(): ProxyErrorResponse {
+  return {
+    status: 413,
+    body: {
+      error:
+        `This request is larger than the ${megabytes(PROXY_CLIENT_MAX_BODY_BYTES)} ` +
+        'the dashboard accepts, so it was not sent to the DecisionBox API.',
+      code: PROXY_ERROR_CODE_REQUEST_TOO_LARGE,
+    },
+  };
+}
 
 /**
  * Reads the transport error code off a rejected fetch. undici reports the
@@ -72,9 +105,10 @@ function transportCode(err: unknown): string | undefined {
  * Maps a rejected proxy fetch onto the API's error shape.
  *
  * A truncated or abandoned body answers `413`, not a gateway error: nothing is
- * wrong with the API, and it was never asked. Everything else — connection
- * refused, DNS failure, a reset socket, a timeout from the dispatcher — is a
- * `502`, because the request did leave and the API did not answer it.
+ * wrong with the API, and it never received the request the client made.
+ * Everything else — connection refused, DNS failure, a reset socket, a
+ * timeout from the dispatcher — is a `502`, because the request may well have
+ * left even though no answer came back.
  */
 export function proxyErrorResponse(err: unknown): ProxyErrorResponse {
   const code = transportCode(err);
@@ -96,9 +130,16 @@ export function proxyErrorResponse(err: unknown): ProxyErrorResponse {
   return {
     status: 502,
     body: {
+      // Deliberately not "try again": a socket that drops after the API has
+      // committed a write looks identical from here to one that never carried
+      // the request, and the API creates before it answers — so a retry on
+      // this message's word can duplicate what it already did. Say what is
+      // known, which is that no answer came back.
       error:
-        'The dashboard could not reach the DecisionBox API. Try again; if it keeps ' +
-        'happening, check that the API is running and reachable from the dashboard.',
+        'The dashboard got no answer from the DecisionBox API, so whether this ' +
+        'request was carried out is unknown — check before sending it again. If ' +
+        'it keeps happening, check that the API is running and reachable from ' +
+        'the dashboard.',
       code: PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
       ...(code ? { details: code } : {}),
     },

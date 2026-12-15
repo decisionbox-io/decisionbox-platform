@@ -29,6 +29,23 @@ export class ApiError extends Error {
 }
 
 /**
+ * The body the API sends with every non-2xx response
+ * (`services/api/internal/handler/response.go`), and the only fields
+ * `request()` reads off one. `data` rides along because a 2xx and a non-2xx
+ * come back through the same decode.
+ *
+ * Exported so anything else that has to produce this shape — the `/api/*`
+ * proxy answers a failure of its own in it, see `lib/proxyError.ts` — is held
+ * to the same declaration the decoder below reads, rather than its own copy.
+ */
+export interface ApiResponseBody {
+  data?: unknown;
+  error?: string;
+  code?: string;
+  details?: string;
+}
+
+/**
  * Machine-readable error codes the API returns on /ask. Keep this
  * union in sync with the constants exported from
  * services/api/internal/handler/response.go — the two pieces of code
@@ -185,7 +202,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   // res.json() throwing on either branch so the caller always sees a
   // meaningful ApiError instead of a silent `undefined` success or a
   // raw SyntaxError.
-  let json: { data?: unknown; error?: string; code?: string; details?: string } = {};
+  let json: ApiResponseBody = {};
   let parseFailed = false;
   try {
     json = await res.json();

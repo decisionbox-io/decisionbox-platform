@@ -12,13 +12,16 @@ import { NextRequest } from 'next/server';
 import { proxyApiRequest } from '@/lib/apiProxy';
 import {
   PROXY_ERROR_CODE_INCOMPLETE_BODY,
+  PROXY_ERROR_CODE_REQUEST_TOO_LARGE,
   PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
   proxyErrorResponse,
 } from '@/lib/proxyError';
+import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
 
 type TestServer = {
   port: number;
   bodyBytes: () => number;
+  requestCount: () => number;
   close: () => Promise<void>;
 };
 
@@ -31,7 +34,9 @@ const openServers: TestServer[] = [];
 function startApi(): Promise<TestServer> {
   return new Promise((resolve) => {
     let received = 0;
+    let requests = 0;
     const server = http.createServer((req, res) => {
+      requests += 1;
       req.on('data', (chunk: Buffer) => {
         received += chunk.length;
       });
@@ -51,6 +56,7 @@ function startApi(): Promise<TestServer> {
       const started: TestServer = {
         port: addr.port,
         bodyBytes: () => received,
+        requestCount: () => requests,
         close: () =>
           new Promise<void>((done) => {
             // Drop the proxy's keep-alive sockets explicitly: server.close()
@@ -162,6 +168,74 @@ describe('the /api/* proxy', () => {
     const body = await response.json();
     expect(body.code).toBe(PROXY_ERROR_CODE_INCOMPLETE_BODY);
     expect(body.details).toBe('UND_ERR_REQ_CONTENT_LENGTH_MISMATCH');
+  });
+
+  it('refuses a request over the body cap without contacting the API', async () => {
+    const api = await startApi();
+    process.env.API_URL = `http://127.0.0.1:${api.port}`;
+
+    // Declared over the cap, so Next.js would truncate the body and the API
+    // would be asked to act on a fragment of it.
+    const response = await proxyApiRequest(
+      truncatedUpload(PROXY_CLIENT_MAX_BODY_BYTES + 1, new Uint8Array(8)),
+    );
+    const body = await response.json();
+
+    expect(response.status).toBe(413);
+    expect(body.code).toBe(PROXY_ERROR_CODE_REQUEST_TOO_LARGE);
+    // Refused here: the message says so, and the API saw nothing.
+    expect(body.error).toContain('128 MB');
+    expect(api.requestCount()).toBe(0);
+    // Nothing failed upstream, so there is nothing to log.
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it('forwards a request right at the body cap rather than refusing it up front', async () => {
+    const api = await startApi();
+    process.env.API_URL = `http://127.0.0.1:${api.port}`;
+
+    // The cap itself is allowed — Next.js buffers up to and including it, so
+    // an off-by-one here would refuse a body it would have carried. This one
+    // does not deliver what it declares, so it comes back as the mismatch
+    // undici catches on the way out: a different code from the pre-flight
+    // refusal, which is what tells the two paths apart.
+    const response = await proxyApiRequest(
+      truncatedUpload(PROXY_CLIENT_MAX_BODY_BYTES, new Uint8Array(8)),
+    );
+    const body = await response.json();
+
+    expect(body.code).toBe(PROXY_ERROR_CODE_INCOMPLETE_BODY);
+    expect(consoleError).toHaveBeenCalled();
+  });
+
+  it('strips a client Transfer-Encoding so undici can frame the request itself', async () => {
+    const api = await startApi();
+    process.env.API_URL = `http://127.0.0.1:${api.port}`;
+
+    // A body of unknown length — a `fetch` with a ReadableStream — arrives
+    // chunked. Forwarded, undici throws UND_ERR_INVALID_ARG before the
+    // request leaves, which read as an API that could not be reached.
+    const upload = truncatedUpload(32, new Uint8Array(32));
+    upload.headers.delete('content-length');
+    upload.headers.set('transfer-encoding', 'chunked');
+
+    const response = await proxyApiRequest(upload);
+    const body = await response.json();
+
+    expect(consoleError).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(body).toEqual({ data: { ok: true } });
+  });
+
+  it('strips control characters out of the request line it logs', async () => {
+    process.env.API_URL = `http://127.0.0.1:${await closedPort()}`;
+
+    await proxyApiRequest(
+      new NextRequest('http://dashboard.test/api/v1/a%0D%0AFAKE%00'),
+    );
+
+    const logged = consoleError.mock.calls[0].join(' ');
+    expect(logged).not.toMatch(/[\r\n\u0000]/);
   });
 
   it('keeps the cause in the dashboard log while the client sees only a code', async () => {

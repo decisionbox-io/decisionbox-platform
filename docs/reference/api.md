@@ -1753,10 +1753,13 @@ The dashboard serves `/api/*` by proxying it to the API ([Architecture](../conce
 
 | Status | `code` | Meaning |
 |--------|--------|---------|
-| `413` | `proxy_incomplete_body` | The request body did not reach the API in full: it passed the dashboard's [request body ceiling](configuration.md#dashboard) and was truncated, or the client stopped sending part-way. |
-| `502` | `proxy_upstream_unreachable` | The proxy could not get an answer from the API — connection refused, DNS failure, a reset socket, or nothing within its 20-minute response timeout. |
+| `413` | `proxy_request_too_large` | The request declared a `Content-Length` over the dashboard's [request body ceiling](configuration.md#dashboard). Refused by the proxy; the API was not contacted. |
+| `413` | `proxy_incomplete_body` | The request body did not reach the API in full: it declared a length it then did not deliver, or the client stopped sending part-way. |
+| `502` | `proxy_upstream_unreachable` | The proxy got no answer from the API — connection refused, DNS failure, a reset socket, or nothing within its 20-minute response timeout. |
 
 `details`, where present, carries the transport error code (`ECONNREFUSED`, `UND_ERR_SOCKET`, …) and never the underlying message, which can name the API's cluster-internal address.
+
+A `502` does **not** mean the request was never carried out. A socket that drops after the API has committed a write is indistinguishable from one that never delivered the request, and the API writes before it answers — so a client that retries on a `502` can repeat a mutation the API already applied. Treat the outcome as unknown and check before resending a non-idempotent request.
 
 ## Next Steps
 
