@@ -5,8 +5,13 @@ import {
   type BodyInit as UndiciBodyInit,
   type HeadersInit as UndiciHeadersInit,
 } from 'undici';
-import { proxyErrorResponse, requestTooLargeResponse } from '@/lib/proxyError';
+import {
+  clientDisconnectedResponse,
+  proxyErrorResponse,
+  requestTooLargeResponse,
+} from '@/lib/proxyError';
 import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
+import { logSafe } from '@/lib/proxyRequest';
 
 // Server-side proxy for /api/*, called by the middleware. Reads API_URL at
 // request time (not build time) so the browser never talks to the API
@@ -41,11 +46,22 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
   const targetUrl = `${apiUrl}${pathname}${search}`;
 
   // Refuse a body the dashboard has already decided not to buffer rather than
-  // forwarding one Next.js is about to truncate. Past the cap the API would be
-  // asked to act on a body that cannot arrive whole, and a handler that
-  // answers before reading its body would act on the fragment. The declared
-  // length is the client's own claim — which is all undici has to go on too —
-  // so a body that under-runs it is still caught on the way out, below.
+  // forwarding one Next.js is about to truncate. Past the ceiling the API
+  // would be asked to act on a body that cannot arrive whole, and a handler
+  // that answers before reading its body would act on the fragment. A body
+  // that then under-runs the length it declared is caught on the way out, by
+  // undici, and answered as `proxy_incomplete_body`.
+  //
+  // This is the declared length, which is all the proxy has. A request that
+  // declares none — a chunked upload, a `fetch` with a `ReadableStream` —
+  // cannot be held to the ceiling here or anywhere downstream: Next.js
+  // truncates it before the middleware is reached (measured at 134,201,334
+  // bytes of a 160 MB upload, under the ceiling rather than at it), and
+  // because the proxy re-frames the outgoing request the API receives a short
+  // body with nothing marking it short. What stands between that and a stored
+  // fragment is the ceiling sitting above the largest body the API accepts, so
+  // a truncated one is over the API's own limit and refused by it. See
+  // docs/reference/configuration.md#dashboard and #653.
   const declaredLength = Number(request.headers.get('content-length'));
   if (Number.isFinite(declaredLength) && declaredLength > PROXY_CLIENT_MAX_BODY_BYTES) {
     const { status, body } = requestTooLargeResponse();
@@ -55,20 +71,26 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
   const headers = new Headers(request.headers);
   // Remove host header (will be set by fetch to the target)
   headers.delete('host');
-  // `Expect: 100-continue` and `Transfer-Encoding: chunked` are both
-  // agreements about how a body reaches its immediate recipient — here, this
-  // dashboard, whose HTTP server has already settled both and buffered the
-  // body. undici frames the outgoing request itself and refuses one that
-  // arrives pre-framed: a forwarded expectation makes it throw
-  // `UND_ERR_NOT_SUPPORTED` and a forwarded transfer-encoding
-  // `UND_ERR_INVALID_ARG`, both before the request leaves. So an upload from
-  // any client that negotiates 100-continue (curl does for a body over 1 MB)
-  // or streams a body of unknown length (a `fetch` with a ReadableStream)
-  // could not get through the proxy at all, whatever the size cap allowed —
-  // and it was reported as an API that could not be reached. The response's
-  // own transfer-encoding is dropped further down for the same reason.
-  headers.delete('expect');
-  headers.delete('transfer-encoding');
+  // Headers that describe this hop rather than the request: how the body is
+  // framed (`transfer-encoding`), whether its sending was negotiated
+  // (`expect`), how the connection is reused (`keep-alive`) and whether it is
+  // to become something else (`upgrade`). They were all settled with this
+  // dashboard, whose HTTP server has already answered them and buffered the
+  // body — and undici frames and pools the outgoing request itself, so it
+  // throws on every one of them (`UND_ERR_NOT_SUPPORTED` for the expectation,
+  // `UND_ERR_INVALID_ARG` for the other three) before the request ever leaves.
+  //
+  // Each therefore took out an entire class of client: one that negotiates
+  // 100-continue (curl, for any body over 1 MB), one that streams a body of
+  // unknown length (a `fetch` with a `ReadableStream`), one that spells out
+  // its keep-alive terms. None of them could reach the API at all, whatever
+  // the size cap allowed, and all of them read as an API that was down.
+  // Dropping them is also what RFC 9110 §7.6.1 asks a proxy to do. (The
+  // response's own transfer-encoding is dropped further down, for Next.js's
+  // sake rather than undici's.)
+  for (const hopByHop of ['expect', 'transfer-encoding', 'keep-alive', 'upgrade']) {
+    headers.delete(hopByHop);
+  }
   // undici's HeadersInit / BodyInit types are nominally distinct from the
   // global lib.dom equivalents even though they accept the same runtime
   // values. The casts narrow the type mismatch only — we pass the `Headers`
@@ -90,20 +112,30 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
       body: (request.body ?? undefined) as unknown as UndiciBodyInit | undefined,
       duplex: 'half',
       dispatcher: longRunningProxy,
+      // Carry the client's cancellation through to the API. Without it an
+      // upload or a long call the client abandoned ran to completion upstream
+      // with nobody left to read it — measured at 30s on a request the client
+      // dropped after 3. It does not cut a legitimate long response: a 40s
+      // answer still arrives whole, which is what the 20-minute dispatcher
+      // above exists for.
+      signal: request.signal,
     });
   } catch (err) {
+    const requestLine = logSafe(`${request.method} ${pathname}`);
+
+    // The client went away, so the signal above cancelled the upstream call
+    // rather than the API failing it. Nobody is left to read this response;
+    // what matters is that a hang-up is not written into the log as an API
+    // outage, which is the noise a real outage would then hide behind. 499 is
+    // nginx's "client closed request" — not an IANA status, but the
+    // conventional label for exactly this, and no client sees it.
+    if (request.signal.aborted) {
+      console.warn(`API proxy ${requestLine} cancelled: the client disconnected`);
+      return NextResponse.json(clientDisconnectedResponse().body, { status: 499 });
+    }
+
     // The client is told a code and nothing more, so this line is the only
-    // record of why a proxied request failed — keep it in the dashboard's
-    // logs. The request line is attacker-controlled, so strip `\r`, `\n` and
-    // the other control characters out of it first: a log line is read by
-    // people and by log tooling, and neither should be handed a forged second
-    // entry. (The URL parser percent-encodes these on the way in, so this is
-    // the belt to that brace, at the one point the path is interpolated into
-    // text nothing else will escape.)
-    const requestLine = `${request.method} ${pathname}`.replace(
-      /[\r\n\u0000-\u001F\u007F]/g,
-      '',
-    );
+    // record of why a proxied request failed. Keep it in the dashboard's logs.
     console.error(`API proxy ${requestLine} failed:`, err);
     const { status, body } = proxyErrorResponse(err);
     return NextResponse.json(body, { status });

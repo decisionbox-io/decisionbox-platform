@@ -265,18 +265,23 @@ func (h *ProvidersHandler) ListLiveLLMModelsForProject(w http.ResponseWriter, r 
 	}
 
 	// Body is optional — an empty body is the legacy {slot: "llm"} call.
+	//
+	// Decoded whatever length the request declares, none included. A request
+	// whose body is framed as chunked arrives with ContentLength -1, so
+	// guarding the decode on a positive length silently dropped every field
+	// such a request carried and answered for the default provider instead of
+	// the one it named.
+	//
+	// The absent body needs no guard of its own: io.EOF from Decode is the
+	// idiomatic empty-body signal, which is what already covered an empty
+	// `{}`. Use errors.Is rather than a string compare against "EOF" so any
+	// future error wrapping (or a different decoder error type that happens to
+	// stringify to "EOF") still routes correctly. Real malformed JSON falls
+	// through to the 400 below.
 	var body projectLiveModelsRequest
-	if r.ContentLength > 0 {
-		// Tolerate an empty `{}` body too: io.EOF from Decode is the
-		// idiomatic empty-body signal. Use errors.Is rather than a
-		// string compare against "EOF" so any future error wrapping
-		// (or a different decoder error type that happens to stringify
-		// to "EOF") still routes correctly. Real malformed JSON falls
-		// through to the 400 below.
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-			return
-		}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
 	}
 	slot := body.Slot
 	if slot == "" {

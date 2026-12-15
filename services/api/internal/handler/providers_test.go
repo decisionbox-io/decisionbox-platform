@@ -280,6 +280,50 @@ func TestProvidersHandler_ListLiveLLMModelsForProject_ProjectLoadError(t *testin
 	}
 }
 
+// A body framed as chunked arrives with ContentLength -1. The fields it
+// carries must still be read: guarding the decode on a positive length meant
+// the handler answered for the default provider instead of the one the request
+// named. An invalid slot is the cheapest discriminator — it is rejected before
+// the project is loaded, so a request whose body was read fails on the slot
+// and one whose body was ignored falls through to "project not found".
+func TestProvidersHandler_ListLiveLLMModelsForProject_ReadsABodyOfUnknownLength(t *testing.T) {
+	repo := &stubProjectRepo{project: nil}
+	h := NewProvidersHandlerWithProject(repo, nil)
+
+	req := httptest.NewRequest("POST", "/api/v1/projects/p/providers/llm/models/live",
+		strings.NewReader(`{"slot":"bogus"}`))
+	req.SetPathValue("id", "p")
+	// What net/http sets for a chunked request body.
+	req.ContentLength = -1
+	w := httptest.NewRecorder()
+
+	h.ListLiveLLMModelsForProject(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 — the body was not read", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "invalid slot: bogus") {
+		t.Errorf("expected the slot from the body to be rejected, got: %s", w.Body.String())
+	}
+}
+
+// The absent body is still the legacy {slot: "llm"} call: io.EOF from the
+// decoder covers it, with no length guard needed.
+func TestProvidersHandler_ListLiveLLMModelsForProject_AbsentBodyIsTheLegacyCall(t *testing.T) {
+	repo := &stubProjectRepo{project: nil}
+	h := NewProvidersHandlerWithProject(repo, nil)
+
+	req := httptest.NewRequest("POST", "/api/v1/projects/missing/providers/llm/models/live", nil)
+	req.SetPathValue("id", "missing")
+	w := httptest.NewRecorder()
+
+	h.ListLiveLLMModelsForProject(w, req)
+	// Past the slot and layer checks, failing only on the project — which is
+	// what an empty body has always done.
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+}
+
 func TestProvidersHandler_ListLiveLLMModelsForProject_EmptyProviderField(t *testing.T) {
 	repo := &stubProjectRepo{project: &models.Project{ID: "p"}}
 	h := NewProvidersHandlerWithProject(repo, nil)

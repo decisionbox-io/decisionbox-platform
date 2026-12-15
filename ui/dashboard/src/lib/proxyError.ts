@@ -46,6 +46,26 @@ export const PROXY_ERROR_CODE_INCOMPLETE_BODY = 'proxy_incomplete_body';
 /** The proxy could not complete a request to the API at all. */
 export const PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE = 'proxy_upstream_unreachable';
 
+/** The client went away, so the request to the API was cancelled. */
+export const PROXY_ERROR_CODE_CLIENT_DISCONNECTED = 'proxy_client_disconnected';
+
+/**
+ * The answer to a request the client abandoned.
+ *
+ * Carried for the shape's sake rather than for a reader: by the time this is
+ * built the socket it would travel on is gone. It exists so the one path that
+ * is nobody's fault is not logged and counted as an API that failed.
+ */
+export function clientDisconnectedResponse(): ProxyErrorResponse {
+  return {
+    status: 499,
+    body: {
+      error: 'The client disconnected before the DecisionBox API answered.',
+      code: PROXY_ERROR_CODE_CLIENT_DISCONNECTED,
+    },
+  };
+}
+
 /**
  * undici's identifier for "the request body length does not match the
  * Content-Length header". Behind this proxy the usual cause is the body being
@@ -68,6 +88,10 @@ function megabytes(bytes: number): string {
  * Refused before the API is contacted, so it is a plain "too large" — nothing
  * was truncated and nothing was sent. A handler that answers before reading
  * its body would otherwise have acted on a fragment of one.
+ *
+ * Only a request that declares its length can be refused this way; see
+ * `lib/apiProxy.ts` for what a body that declares none can and cannot be held
+ * to.
  */
 export function requestTooLargeResponse(): ProxyErrorResponse {
   return {
