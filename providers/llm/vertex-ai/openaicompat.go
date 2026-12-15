@@ -36,9 +36,11 @@ import (
 //
 // Both shapes authenticate with the same GCP bearer token as Gemini.
 func (p *VertexAIProvider) chatOpenAICompat(ctx context.Context, req gollm.ChatRequest) (*gollm.ChatResponse, error) {
-	// Vertex does not advertise SupportsStructuredOutput, so honour the
-	// ResponseFormat contract ("unsupported providers ignore it") rather
-	// than forwarding response_format to a MaaS backend that may reject it.
+	// Do NOT forward response_format on this wire. Vertex advertises
+	// SupportsStructuredOutput for its Gemini and Claude wires; MaaS open
+	// models are the same family Bedrock found corrupting their output
+	// under a json_schema response_format, and some reject it outright, so
+	// structured output is a safe no-op here and callers parse tolerantly.
 	req.ResponseFormat = nil
 	// A model the catalog knows is not a reasoning model rejects
 	// reasoning_effort outright, so the field is dropped for those rather

@@ -14,26 +14,22 @@ import (
 
 // chatAnthropic sends a request to a Claude model on Vertex AI.
 // Uses the Anthropic Messages API format via Vertex AI's rawPredict endpoint.
+//
+// Tools, tool results and structured output use the same block plumbing as
+// Bedrock and the direct Anthropic API (anthropicwire): they speak the same
+// Messages API, only the endpoint and the anthropic_version differ.
 func (p *VertexAIProvider) chatAnthropic(ctx context.Context, req gollm.ChatRequest) (*gollm.ChatResponse, error) {
-	// Tool-use on Vertex Claude wire would need the same block plumbing
-	// as Bedrock + direct Anthropic. Not yet implemented — tool-dependent
-	// flows should route to direct Anthropic or Bedrock.
-	if len(req.Tools) > 0 {
-		return nil, fmt.Errorf("vertex-ai/anthropic: %w (use direct Anthropic or Bedrock for tool-dependent flows)", gollm.ErrToolsNotSupported)
-	}
-	for _, m := range req.Messages {
-		if len(m.ToolResults) > 0 {
-			return nil, fmt.Errorf("vertex-ai/anthropic: tool_results in message but tools not supported: %w", gollm.ErrToolsNotSupported)
-		}
+	// Structured output: the Anthropic wire has no response_format field,
+	// so a ResponseFormat becomes a single forced tool. No-op when unset
+	// or the caller supplied its own tools.
+	req, structured := gollm.ApplyResponseFormatAsTool(req)
+	if gollm.RejectsForcedToolChoice(providerName, req.Model) {
+		req = gollm.RelaxForcedToolChoice(req)
 	}
 
-	// Build Anthropic Messages API request body
-	messages := make([]map[string]interface{}, 0, len(req.Messages))
-	for _, msg := range req.Messages {
-		messages = append(messages, map[string]interface{}{
-			"role":    msg.Role,
-			"content": msg.Content,
-		})
+	messages, err := anthropicwire.Messages(req.Messages)
+	if err != nil {
+		return nil, fmt.Errorf("vertex-ai/anthropic: %w", err)
 	}
 	if p.promptCache && anthropicwire.CacheConversationTail(len(messages)) {
 		anthropicwire.MarkLastMessage(messages)
@@ -56,6 +52,14 @@ func (p *VertexAIProvider) chatAnthropic(ctx context.Context, req gollm.ChatRequ
 
 	if req.Temperature > 0 {
 		body["temperature"] = req.Temperature
+	}
+	if len(req.Tools) > 0 {
+		body["tools"] = anthropicwire.Tools(req.Tools)
+	}
+	// The synthetic structured-output tool asks for a single object, so
+	// parallel tool use is disabled on it (DisableParallelToolUse).
+	if tc := anthropicwire.ToolChoice(req.ToolChoice, req.DisableParallelToolUse); tc != nil {
+		body["tool_choice"] = tc
 	}
 	if th := anthropicwire.ThinkingOff(req.ReasoningEffort, gollm.ThinkingOffType(providerName, req.Model)); th != nil {
 		body["thinking"] = th
@@ -95,6 +99,9 @@ func (p *VertexAIProvider) chatAnthropic(ctx context.Context, req gollm.ChatRequ
 
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
+	if p.useQuotaProjectHeader {
+		httpReq.Header.Set("X-Goog-User-Project", p.projectID)
+	}
 
 	httpResp, err := p.httpClient.Do(httpReq)
 	if err != nil {
@@ -115,7 +122,12 @@ func (p *VertexAIProvider) chatAnthropic(ctx context.Context, req gollm.ChatRequ
 	var anthropicResp struct {
 		Content []struct {
 			Type string `json:"type"`
-			Text string `json:"text"`
+			// text
+			Text string `json:"text,omitempty"`
+			// tool_use
+			ID    string          `json:"id,omitempty"`
+			Name  string          `json:"name,omitempty"`
+			Input json.RawMessage `json:"input,omitempty"`
 		} `json:"content"`
 		Model      string              `json:"model"`
 		StopReason string              `json:"stop_reason"`
@@ -131,16 +143,28 @@ func (p *VertexAIProvider) chatAnthropic(ctx context.Context, req gollm.ChatRequ
 	}
 
 	content := ""
+	var toolCalls []gollm.ToolCall
 	for _, block := range anthropicResp.Content {
-		if block.Type == "text" {
+		switch block.Type {
+		case "text":
 			content += block.Text
+		case "tool_use":
+			// Number-preserving, and a truncated input still yields the
+			// call (with a nil input) — see the Bedrock wire.
+			input, _ := gollm.DecodeToolInput(block.Input)
+			toolCalls = append(toolCalls, gollm.ToolCall{ID: block.ID, Name: block.Name, Input: input})
 		}
 	}
 
-	return &gollm.ChatResponse{
+	resp := &gollm.ChatResponse{
 		Content:    content,
 		Model:      anthropicResp.Model,
 		StopReason: anthropicResp.StopReason,
 		Usage:      anthropicResp.Usage.ToLLM(),
-	}, nil
+		ToolCalls:  toolCalls,
+	}
+	if err := gollm.NormalizeStructuredToolResponse(resp, structured, req.ResponseFormat); err != nil {
+		return nil, fmt.Errorf("vertex-ai/anthropic: %w", err)
+	}
+	return resp, nil
 }

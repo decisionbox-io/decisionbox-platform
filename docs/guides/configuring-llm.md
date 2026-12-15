@@ -19,7 +19,7 @@ Any HTTPS LLM endpoint fronted by a private / internal CA can be trusted without
 | **Claude (Anthropic)** | Claude Opus 4.8 / 5 / 5.5, Sonnet 5 / 5.5, Haiku 5.5, and the Claude 4.x line | API key | Best quality. Direct access, simple setup. |
 | **OpenAI** | GPT-5, GPT-4.1, GPT-4o, o3, o4-mini | API key | Widely used. Good alternative. |
 | **Ollama** | Llama 3.1, Qwen 2.5, Mistral, any GGUF | None (local) | Free, private, no API key needed. |
-| **Vertex AI** | Gemini, Claude, Llama MaaS, Qwen MaaS, DeepSeek MaaS, Mistral MaaS | GCP ADC | GCP users. Managed billing, IAM auth. |
+| **Vertex AI** | Gemini 4 / 2.x, Claude, Llama MaaS, Qwen MaaS, DeepSeek MaaS, Mistral MaaS | GCP ADC or service-account key | GCP users. Managed billing, IAM auth. |
 | **AWS Bedrock** | Claude, Qwen, DeepSeek, Mistral, Llama | AWS credentials | AWS users. Managed billing, IAM auth. |
 | **Azure AI Foundry** | Claude, GPT-5 / GPT-4.1 / GPT-4o, Mistral | API key | Azure users. Managed billing, Azure RBAC. |
 | **LiteLLM** | Any model the proxy routes | API key (optional) | Self-hosted OpenAI-compatible gateway; one endpoint for many upstreams. |
@@ -169,6 +169,8 @@ Off matters for models that think on every request unless told not to, such as Q
 
 SQL repair calls (fixing a column name in a failed query) always ask for as little thinking as the model allows, whatever the layer's setting, because the error already says what is wrong.
 
+A model that thinks bills its thinking inside the same output budget as its answer. Calls with a small fixed budget, such as Ask's datasource router (512 tokens) and each Ask step (4,096), get 16,000 more when their layer's model thinks (a model the catalog marks as reasoning, a layer with reasoning on, or Qwen 3), still capped at the model's own output limit. This holds whatever the Thinking setting says, because a model such as Gemini 4 cannot switch thinking off; a model that thinks less stops early and costs nothing extra.
+
 ### Quality Considerations
 
 Local models are significantly less capable than Claude or GPT-4o for complex data analysis. They work for:
@@ -197,18 +199,28 @@ gcloud auth application-default login
 
 1. Select **Vertex AI** as LLM provider
 2. Enter model name — examples from the shipped catalog:
-   - Gemini: `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.0-flash`
+   - Gemini: `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-2.5-pro`, `gemini-2.5-flash`
    - Claude: `claude-opus-4-6@20251101`, `claude-sonnet-4@20250514`
    - Llama MaaS: `meta/llama-3.3-70b-instruct-maas`
    - Qwen MaaS: `qwen/qwen3-coder-480b-a35b-instruct-maas`
 3. Set provider-specific config:
    - **Project ID**: Your GCP project ID
-   - **Location**: Region where the model is enabled (e.g., `us-east5` for Claude, `us-central1` for Gemini, `global` also supported)
+   - **Location**: Region where the model is enabled (e.g., `us-east5` for Claude, `us-central1` for Gemini 2.x, `global` for Gemini 4)
    - **Endpoint ID** (optional): leave blank for Model Garden models; set it to target a model you deployed yourself — see [Custom (user-deployed) endpoints](#custom-user-deployed-endpoints)
 
-### 3. No API Key Needed
+### 3. Credentials
 
-Vertex AI uses GCP Application Default Credentials (ADC). No LLM API key secret is needed.
+Vertex AI uses GCP Application Default Credentials (ADC) by default, so no LLM API key secret is needed on GKE Workload Identity or with `gcloud auth application-default login`. Elsewhere — an on-prem install, for example — choose **Service Account Key** as the auth method and paste the service account's JSON key. The account needs the **Vertex AI User** role (`roles/aiplatform.user`) on the project, and the Vertex AI API must be enabled there.
+
+### Tools, structured output and thinking on Vertex AI
+
+All three Vertex wires carry tools, so Ask, file ingestion and bots work on Gemini, Claude and the MaaS models alike.
+
+- **Gemini** receives each tool as a function declaration with its JSON Schema as `parametersJsonSchema`. Gemini 3 and later attach a *thought signature* to their function calls and reject the next request if it is missing; DecisionBox keeps it on the call and sends it back, so nothing needs configuring. Images a tool returns (a rendered page, an attached picture) go inside the function response on Gemini 3 and later.
+- **Discovery exploration** offers Gemini its actions (query, look up a schema, search tables, finish) as tools, because Gemini — Neon especially — answers a multi-turn exploration with function calls whether or not it is offered any. Other models keep writing the action as JSON.
+- **Structured output** (clarifying questions, reflection, recommendations, packs, bots, profiles) uses Gemini's `responseJsonSchema`, and a forced tool on Claude. The MaaS models parse free-form JSON, as on Bedrock. Discovery insights and recommendations are the exception on Gemini: their descriptions are multi-line Markdown, which Gemini flattens into one paragraph under an enforced schema, so they go out in JSON mode with the schema in the system instruction.
+- **Thinking** on Gemini 3 and later is set by level and cannot be switched off. A layer on **Model default** sends no level, so each model uses its own (Gemini 4 Carbon medium, Neon and Hydrogen high), unless the deployment sets `LLM_REASONING_EFFORT`. **On** sends the deployment's effort (high unless set), and **Off** sends the lowest level (`LOW`). Carbon at high can think past its whole output allowance on a large analysis prompt, so leave Carbon on Model default. Thinking tokens are billed as output and counted as output in usage. Gemini 2.5 keeps its own default.
+- **Output per request:** DecisionBox calls Gemini through the streaming endpoint, which gives every Gemini 4 model 65,536 output tokens per request, thinking included (Carbon stops at 32,768 on a non-streaming request).
 
 ### Model Name Format
 

@@ -47,7 +47,10 @@ const (
 
 // Pricing constants — match Anthropic's published list price for
 // Claude on Vertex (Google partner pricing mirrors anthropic.com) and
-// Google's published Gemini pricing.
+// Google's published Gemini pricing. Gemini 4 rows carry the standard
+// pay-as-you-go global-endpoint price, thinking billed as output, and the
+// implicit-cache read price (5% of input). Source:
+// https://cloud.google.com/model-garden/pricing#gemini-4
 const (
 	opus47In  = 5.0
 	opus47Out = 25.0
@@ -76,6 +79,12 @@ const (
 	sonnet4Max = 64000
 	haiku4Max  = 64000
 	geminiMax  = 65536
+
+	// Gemini 4 returns up to 65,536 tokens per streamed request, thinking
+	// included, which is how this provider calls it (Carbon stops at 32,768
+	// on a non-streaming one; longer output needs the v1beta1 continuation
+	// token).
+	gemini4Max = 65536
 )
 
 // Context-window caps. Claude on Vertex inherits Anthropic's 200K
@@ -83,8 +92,11 @@ const (
 // as well (Google publishes 1M for the entire 1.5 / 2.x line). MaaS
 // models vary — set per-entry below.
 const (
-	claude4InputWindow            = 200000
-	gemini1MInputWindow           = 1000000
+	claude4InputWindow  = 200000
+	gemini1MInputWindow = 1000000
+	// Gemini 4's 1,048,576 tokens are shared by input and output, so the
+	// input window leaves room for a full-size answer.
+	gemini4InputWindow            = 1048576 - 65536
 	llama3MaaSInputWindow         = 128000
 	llama4MaverickMaaSInputWindow = 1000000
 	llama4ScoutMaaSInputWindow    = 10000000
@@ -115,6 +127,47 @@ const (
 // model's primary identifier on Vertex.
 func buildVertexCatalog() []gollm.ModelEntry {
 	models := []gollm.ModelEntry{
+		// --- Google-native — Gemini 4 ---
+		// Reasoning: thinking is set by level (thinkingConfig.thinkingLevel)
+		// and cannot be switched off — LOW is the floor, which is what a
+		// layer's "Off" resolves to. AdaptiveThinking: the depth follows
+		// the task (a one-word answer spends a few dozen thought tokens),
+		// so the table-description layer accepts them. ImageInput: images
+		// are accepted inside a function response (Gemini 3 and later).
+		{
+			ID:               "gemini-4-carbon",
+			DisplayName:      "Gemini 4 Carbon (Vertex)",
+			Wire:             gollm.WireGoogleNative,
+			MaxOutputTokens:  gemini4Max,
+			MaxInputTokens:   gemini4InputWindow,
+			Pricing:          gollm.TokenPricing{InputPerMillion: 4.0, OutputPerMillion: 20.0, CacheReadPerMillion: 0.20},
+			Reasoning:        true,
+			AdaptiveThinking: true,
+			ImageInput:       true,
+		},
+		{
+			ID:               "gemini-4-neon",
+			DisplayName:      "Gemini 4 Neon (Vertex)",
+			Wire:             gollm.WireGoogleNative,
+			MaxOutputTokens:  gemini4Max,
+			MaxInputTokens:   gemini4InputWindow,
+			Pricing:          gollm.TokenPricing{InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.15},
+			Reasoning:        true,
+			AdaptiveThinking: true,
+			ImageInput:       true,
+		},
+		{
+			ID:               "gemini-4-hydrogen",
+			DisplayName:      "Gemini 4 Hydrogen (Vertex)",
+			Wire:             gollm.WireGoogleNative,
+			MaxOutputTokens:  gemini4Max,
+			MaxInputTokens:   gemini4InputWindow,
+			Pricing:          gollm.TokenPricing{InputPerMillion: 1.50, OutputPerMillion: 7.50, CacheReadPerMillion: 0.075},
+			Reasoning:        true,
+			AdaptiveThinking: true,
+			ImageInput:       true,
+		},
+
 		// --- Google-native — Gemini ---
 		{
 			ID:              "gemini-2.5-pro",

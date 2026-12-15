@@ -72,6 +72,22 @@ func (t *rewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return t.wrapped.RoundTrip(req)
 }
 
+// geminiTextResponse is a one-candidate generateContent reply carrying a
+// single text part.
+func geminiTextResponse(text, finishReason string, promptTokens, candidateTokens int) geminiResponse {
+	return geminiResponse{
+		Candidates: []geminiCandidate{{
+			Content:      geminiResponseContent{Role: "model", Parts: []geminiResponsePart{{Text: text}}},
+			FinishReason: finishReason,
+		}},
+		UsageMetadata: geminiUsage{
+			PromptTokenCount:     promptTokens,
+			CandidatesTokenCount: candidateTokens,
+			TotalTokenCount:      promptTokens + candidateTokens,
+		},
+	}
+}
+
 // --- Gemini tests ---
 
 func TestVertexAI_GeminiChat_Success(t *testing.T) {
@@ -92,40 +108,7 @@ func TestVertexAI_GeminiChat_Success(t *testing.T) {
 			t.Errorf("path = %q, expected publishers/google/models/gemini", r.URL.Path)
 		}
 
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "Hello from Gemini!"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-			UsageMetadata: struct {
-				PromptTokenCount     int `json:"promptTokenCount"`
-				CandidatesTokenCount int `json:"candidatesTokenCount"`
-				TotalTokenCount      int `json:"totalTokenCount"`
-			}{
-				PromptTokenCount:     10,
-				CandidatesTokenCount: 5,
-				TotalTokenCount:      15,
-			},
-		}
+		resp := geminiTextResponse("Hello from Gemini!", "STOP", 10, 5)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -148,8 +131,9 @@ func TestVertexAI_GeminiChat_Success(t *testing.T) {
 	if resp.Model != "gemini-2.5-pro" {
 		t.Errorf("model = %q, want gemini-2.5-pro", resp.Model)
 	}
-	if resp.StopReason != "STOP" {
-		t.Errorf("stop_reason = %q, want STOP", resp.StopReason)
+	// Stop reasons are lower-cased, matching the other wires' spelling.
+	if resp.StopReason != "stop" {
+		t.Errorf("stop_reason = %q, want stop", resp.StopReason)
 	}
 	if resp.Usage.InputTokens != 10 {
 		t.Errorf("input_tokens = %d, want 10", resp.Usage.InputTokens)
@@ -217,31 +201,7 @@ func TestVertexAI_GeminiChat_SystemPrompt(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		capturedBody = body
 
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "4"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-		}
+		resp := geminiTextResponse("4", "STOP", 0, 0)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -263,66 +223,25 @@ func TestVertexAI_GeminiChat_SystemPrompt(t *testing.T) {
 		t.Errorf("content = %q, want %q", resp.Content, "4")
 	}
 
-	// Verify system prompt was included as user+model turn in request body
+	// The system prompt travels as systemInstruction, not as a fake
+	// user turn and model acknowledgement (Gemini 4 rejects prefilled
+	// model turns).
 	var reqBody geminiRequest
 	if err := json.Unmarshal(capturedBody, &reqBody); err != nil {
 		t.Fatalf("failed to parse request body: %v", err)
 	}
-
-	// Gemini handles system prompts by prepending a user message + model ack
-	if len(reqBody.Contents) < 3 {
-		t.Fatalf("expected at least 3 contents (system-as-user, model-ack, user), got %d", len(reqBody.Contents))
+	if reqBody.SystemInstruction == nil || len(reqBody.SystemInstruction.Parts) != 1 ||
+		reqBody.SystemInstruction.Parts[0].Text != "You are a calculator. Only respond with numbers." {
+		t.Errorf("systemInstruction = %+v, want the system prompt", reqBody.SystemInstruction)
 	}
-	if reqBody.Contents[0].Role != "user" {
-		t.Errorf("first content role = %q, want user (system prompt)", reqBody.Contents[0].Role)
-	}
-	if len(reqBody.Contents[0].Parts) == 0 || reqBody.Contents[0].Parts[0].Text != "You are a calculator. Only respond with numbers." {
-		t.Errorf("first content text = %q, want system prompt", reqBody.Contents[0].Parts[0].Text)
-	}
-	if reqBody.Contents[1].Role != "model" {
-		t.Errorf("second content role = %q, want model (ack)", reqBody.Contents[1].Role)
-	}
-	if reqBody.Contents[2].Role != "user" {
-		t.Errorf("third content role = %q, want user", reqBody.Contents[2].Role)
+	if len(reqBody.Contents) != 1 || reqBody.Contents[0].Role != "user" {
+		t.Fatalf("contents = %+v, want the single user message", reqBody.Contents)
 	}
 }
 
 func TestVertexAI_GeminiChat_TokenCounting(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "A long response..."},
-						},
-					},
-					FinishReason: "MAX_TOKENS",
-				},
-			},
-			UsageMetadata: struct {
-				PromptTokenCount     int `json:"promptTokenCount"`
-				CandidatesTokenCount int `json:"candidatesTokenCount"`
-				TotalTokenCount      int `json:"totalTokenCount"`
-			}{
-				PromptTokenCount:     250,
-				CandidatesTokenCount: 100,
-				TotalTokenCount:      350,
-			},
-		}
+		resp := geminiTextResponse("A long response...", "MAX_TOKENS", 250, 100)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -345,8 +264,9 @@ func TestVertexAI_GeminiChat_TokenCounting(t *testing.T) {
 	if resp.Usage.OutputTokens != 100 {
 		t.Errorf("output_tokens = %d, want 100", resp.Usage.OutputTokens)
 	}
-	if resp.StopReason != "MAX_TOKENS" {
-		t.Errorf("stop_reason = %q, want MAX_TOKENS", resp.StopReason)
+	// "max_tokens" is the spelling every truncation check accepts.
+	if resp.StopReason != "max_tokens" {
+		t.Errorf("stop_reason = %q, want max_tokens", resp.StopReason)
 	}
 }
 
@@ -356,31 +276,7 @@ func TestVertexAI_GeminiChat_Temperature(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		capturedBody = body
 
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "creative response"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-		}
+		resp := geminiTextResponse("creative response", "STOP", 0, 0)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -416,31 +312,7 @@ func TestVertexAI_GeminiChat_DefaultMaxTokens(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		capturedBody = body
 
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "response"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-		}
+		resp := geminiTextResponse("response", "STOP", 0, 0)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -473,31 +345,7 @@ func TestVertexAI_GeminiChat_AssistantRoleMapping(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		capturedBody = body
 
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "next response"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-		}
+		resp := geminiTextResponse("next response", "STOP", 0, 0)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -1070,31 +918,7 @@ func TestVertexAI_Validate_APIError(t *testing.T) {
 
 func TestVertexAI_Validate_GeminiSuccess(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "hi"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-		}
+		resp := geminiTextResponse("hi", "STOP", 0, 0)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -1164,31 +988,7 @@ func TestVertexAI_GeminiEndpointURL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedPath = r.URL.Path
 
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "ok"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-		}
+		resp := geminiTextResponse("ok", "STOP", 0, 0)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -1205,7 +1005,9 @@ func TestVertexAI_GeminiEndpointURL(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	expectedPath := "/v1/projects/test-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+	// The streamed endpoint (alt=sse): Gemini 4 Carbon caps a non-streaming
+	// request at 32,768 output tokens.
+	expectedPath := "/v1/projects/test-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent"
 	if capturedPath != expectedPath {
 		t.Errorf("path = %q, want %q", capturedPath, expectedPath)
 	}
@@ -1315,31 +1117,7 @@ func TestVertexAI_GeminiChat_NoSystemPrompt(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		capturedBody = body
 
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "response"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-		}
+		resp := geminiTextResponse("response", "STOP", 0, 0)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
@@ -1378,31 +1156,7 @@ func TestVertexAI_GeminiChat_NoTemperature(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		capturedBody = body
 
-		resp := geminiResponse{
-			Candidates: []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-				FinishReason string `json:"finishReason"`
-			}{
-				{
-					Content: struct {
-						Parts []struct {
-							Text string `json:"text"`
-						} `json:"parts"`
-					}{
-						Parts: []struct {
-							Text string `json:"text"`
-						}{
-							{Text: "response"},
-						},
-					},
-					FinishReason: "STOP",
-				},
-			},
-		}
+		resp := geminiTextResponse("response", "STOP", 0, 0)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
