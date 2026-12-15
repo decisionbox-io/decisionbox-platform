@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
+	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	commonmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
+	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/testutil"
 )
 
@@ -343,5 +345,65 @@ func TestRouter_RespectsItsLayersOutputCeiling(t *testing.T) {
 	defer prov2.mu.Unlock()
 	if got := prov2.requests[0].MaxTokens; got != routeMaxOutputTokens {
 		t.Errorf("router asked for %d, want the %d reservation when the layer has no ceiling", got, routeMaxOutputTokens)
+	}
+}
+
+// A model that thinks bills its thinking inside max_tokens. On the fixed
+// reservations alone (512 for a route, 4,096 for a step), a model that cannot
+// switch thinking off spent the whole budget thinking: the route came back
+// with no decision and Ask steps were cut off. A thinking layer gets
+// llmlayer.ThinkingHeadroom on top of each, still clamped to its ceiling.
+func TestThinkingLayers_GetHeadroomOnRouteAndStep(t *testing.T) {
+	route, step := routeMaxOutputTokens, defaultStepOutputTokens
+	headroom := llmlayer.ThinkingHeadroom
+	cases := []struct {
+		name                string
+		configure           func(rt *ProjectRuntime, prov gollm.Provider)
+		wantRoute, wantStep int
+	}{
+		{"neither thinks", func(*ProjectRuntime, gollm.Provider) {}, route, step},
+		{"router on the answer client follows the ask layer", func(rt *ProjectRuntime, _ gollm.Provider) {
+			rt.Thinks = true
+		}, route + headroom, step + headroom},
+		{"own router layer that answers directly", func(rt *ProjectRuntime, prov gollm.Provider) {
+			rt.RouterClient, _ = ai.New(prov, "router-model")
+			rt.Thinks = true
+		}, route, step + headroom},
+		{"own router layer that thinks", func(rt *ProjectRuntime, prov gollm.Provider) {
+			rt.RouterClient, _ = ai.New(prov, "router-model")
+			rt.RouterThinks = true
+		}, route + headroom, step},
+		{"ceilings still win", func(rt *ProjectRuntime, _ gollm.Provider) {
+			rt.Thinks = true
+			rt.RouterOutputCap = 1000
+			rt.OutputCap = 8000
+		}, 1000, 8000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &recordingRouteProvider{scriptedProvider: &scriptedProvider{responses: []string{
+				`{"datasources":["wh_b"],"reason":"crm","confidence":0.9}`,
+				`{"query":"select 1"}`,
+				`{"answer":"done"}`,
+			}}}
+			rt := twoDatasourceRuntime(prov, testutil.NewMockWarehouseProvider("sales"), testutil.NewMockWarehouseProvider("crm"), nil, nil)
+			tc.configure(rt, prov)
+
+			runRouted(t, rt, "how many flagged CRM users?")
+
+			prov.mu.Lock()
+			defer prov.mu.Unlock()
+			if len(prov.requests) < 2 {
+				t.Fatalf("want a route and at least one step, got %d calls", len(prov.requests))
+			}
+			if got := prov.requests[0].MaxTokens; got != tc.wantRoute {
+				t.Errorf("route asked for %d, want %d", got, tc.wantRoute)
+			}
+			for i, req := range prov.requests[1:] {
+				if req.MaxTokens != tc.wantStep {
+					t.Errorf("step %d asked for %d, want %d", i+1, req.MaxTokens, tc.wantStep)
+				}
+			}
+		})
 	}
 }

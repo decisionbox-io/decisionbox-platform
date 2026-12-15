@@ -169,6 +169,8 @@ Off matters for models that think on every request unless told not to, such as Q
 
 SQL repair calls (fixing a column name in a failed query) always ask for as little thinking as the model allows, whatever the layer's setting, because the error already says what is wrong.
 
+A model that thinks bills its thinking inside the same output budget as its answer. Calls with a small fixed budget, such as Ask's datasource router (512 tokens) and each Ask step (4,096), get 16,000 more when their layer's model thinks (a model the catalog marks as reasoning, a layer with reasoning on, or Qwen 3), still capped at the model's own output limit. This holds whatever the Thinking setting says, because a model such as Gemini 4 cannot switch thinking off; a model that thinks less stops early and costs nothing extra.
+
 ### Quality Considerations
 
 Local models are significantly less capable than Claude or GPT-4o for complex data analysis. They work for:

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
 	applog "github.com/decisionbox-io/decisionbox/services/agent/internal/log"
 )
@@ -41,11 +42,20 @@ type ProjectRuntime struct {
 	// a failed route silently costs the turn its datasource decision. 0 ⇒ no
 	// known ceiling, so the reservation stands.
 	RouterOutputCap int
+	// RouterThinks says the router layer's model thinks before it answers
+	// (ai.LayerLLM.Thinks), so its reservation gets
+	// llmlayer.ThinkingHeadroom on top. Read only when RouterClient is set;
+	// otherwise the router runs on the answer client and Thinks applies.
+	RouterThinks bool
 	// OutputCap bounds one assistant message, from the `ask` layer's resolved
 	// budget. 0 ⇒ the package default. It replaced a hardcoded 4096, which
 	// silently truncated a model whose real cap was lower and wasted headroom
 	// on one whose cap was higher.
 	OutputCap int
+	// Thinks says the `ask` layer's model thinks before it answers, so one
+	// step gets llmlayer.ThinkingHeadroom on top of the default (see
+	// stepOutputCap).
+	Thinks bool
 	// InsightsProvider serves search_insights (semantic search over the
 	// project's discovered insights). Project-level and datasource-agnostic.
 	// May be nil when the project has no embedder / vector store.
@@ -122,7 +132,9 @@ type ProjectRuntimeOptions struct {
 	Model             string
 	RouterClient      *ai.Client
 	RouterOutputCap   int
+	RouterThinks      bool
 	OutputCap         int
+	Thinks            bool
 	InsightsProvider  ai.InsightsProvider
 	KnowledgeProvider KnowledgeProvider
 	MutationTools     []MutationTool
@@ -148,7 +160,9 @@ func NewProjectRuntime(opts ProjectRuntimeOptions) *ProjectRuntime {
 		Model:             opts.Model,
 		RouterClient:      opts.RouterClient,
 		RouterOutputCap:   opts.RouterOutputCap,
+		RouterThinks:      opts.RouterThinks,
 		OutputCap:         opts.OutputCap,
+		Thinks:            opts.Thinks,
 		InsightsProvider:  opts.InsightsProvider,
 		KnowledgeProvider: opts.KnowledgeProvider,
 		MutationTools:     opts.MutationTools,
@@ -366,9 +380,21 @@ func (r *ProjectRuntime) router() *ai.Client {
 	return r.AIClient
 }
 
+// routerThinks reports whether the model behind router() thinks before it
+// answers.
+func (r *ProjectRuntime) routerThinks() bool {
+	if r == nil {
+		return false
+	}
+	if r.RouterClient != nil {
+		return r.RouterThinks
+	}
+	return r.Thinks
+}
+
 // stepOutputCap bounds ONE assistant message.
 //
-// The ask layer's resolved cap only ever LOWERS the package default. The
+// The ask layer's resolved cap only ever LOWERS the step budget. The
 // resolved cap is the model's whole output ceiling, and for a model with no
 // catalogued ceiling that is the global fallback — 64K — which is not a
 // sane reservation for one step of a multi-step loop: it replaces a 4,096
@@ -376,9 +402,18 @@ func (r *ProjectRuntime) router() *ai.Client {
 // fit into overflow retries. What the layer's cap is good for is the
 // opposite case, a model that accepts LESS than the default and would
 // reject it.
+//
+// A model that thinks bills its thinking inside the same budget, so it gets
+// llmlayer.ThinkingHeadroom on top of the default: on 4,096 alone, Gemini 4
+// Neon (which cannot switch thinking off) was cut off on about a fifth of its
+// Ask steps, and one turn spent all its steps retrying cut-off answers.
 func (r *ProjectRuntime) stepOutputCap() int {
-	if r != nil && r.OutputCap > 0 && r.OutputCap < defaultStepOutputTokens {
+	step := defaultStepOutputTokens
+	if r != nil && r.Thinks {
+		step += llmlayer.ThinkingHeadroom
+	}
+	if r != nil && r.OutputCap > 0 && r.OutputCap < step {
 		return r.OutputCap
 	}
-	return defaultStepOutputTokens
+	return step
 }
