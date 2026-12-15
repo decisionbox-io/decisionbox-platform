@@ -46,6 +46,33 @@ export const PROXY_ERROR_CODE_INCOMPLETE_BODY = 'proxy_incomplete_body';
 /** The proxy could not complete a request to the API at all. */
 export const PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE = 'proxy_upstream_unreachable';
 
+/** The request named a transfer coding the proxy cannot forward. */
+export const PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING =
+  'proxy_unsupported_transfer_coding';
+
+/**
+ * The answer to a request whose `Transfer-Encoding` names more than `chunked`.
+ *
+ * Node decodes `chunked` and nothing else. Handed `gzip, chunked` it strips
+ * the chunk framing and passes the compressed bytes through with the header
+ * intact, so forwarding the body with that header removed would hand the API
+ * gzip described as whatever `Content-Type` says — and a handler that
+ * tolerates a decode error would act on its defaults instead of failing.
+ * Refused rather than mis-described. `501` is what RFC 9110 §15.6.2 gives a
+ * recipient that does not implement a coding it was sent.
+ */
+export function unsupportedTransferCodingResponse(): ProxyErrorResponse {
+  return {
+    status: 501,
+    body: {
+      error:
+        'This request uses a transfer coding the dashboard cannot forward. Only ' +
+        'chunked is supported; compress the body with Content-Encoding instead.',
+      code: PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING,
+    },
+  };
+}
+
 /** The client went away, so the request to the API was cancelled. */
 export const PROXY_ERROR_CODE_CLIENT_DISCONNECTED = 'proxy_client_disconnected';
 

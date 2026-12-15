@@ -9,9 +9,10 @@ import {
   clientDisconnectedResponse,
   proxyErrorResponse,
   requestTooLargeResponse,
+  unsupportedTransferCodingResponse,
 } from '@/lib/proxyError';
 import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
-import { logSafe } from '@/lib/proxyRequest';
+import { isDecodedTransferCoding, logSafe } from '@/lib/proxyRequest';
 
 // Server-side proxy for /api/*, called by the middleware. Reads API_URL at
 // request time (not build time) so the browser never talks to the API
@@ -88,6 +89,17 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
   // Dropping them is also what RFC 9110 §7.6.1 asks a proxy to do. (The
   // response's own transfer-encoding is dropped further down, for Next.js's
   // sake rather than undici's.)
+  // `transfer-encoding` may only be dropped once Node has decoded everything
+  // it names, and Node decodes `chunked` alone. A chain it does not implement
+  // arrives with the chunk framing stripped and the rest of the body as-is —
+  // so dropping the header would describe, say, gzip bytes as whatever
+  // `Content-Type` claims. undici refused such a request for us until this
+  // proxy began stripping the header; refuse it here instead of forwarding a
+  // body the API would read wrong.
+  if (!isDecodedTransferCoding(headers.get('transfer-encoding'))) {
+    const { status, body } = unsupportedTransferCodingResponse();
+    return NextResponse.json(body, { status });
+  }
   for (const hopByHop of ['expect', 'transfer-encoding', 'keep-alive', 'upgrade']) {
     headers.delete(hopByHop);
   }

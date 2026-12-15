@@ -1096,7 +1096,12 @@ func (m *fakeProjectDeleterSecretProvider) Set(_ context.Context, _, _, _ string
 func (m *fakeProjectDeleterSecretProvider) List(_ context.Context, _ string) ([]secretsapi.SecretEntry, error) {
 	return nil, nil
 }
-func (m *fakeProjectDeleterSecretProvider) DeleteAllForProject(_ context.Context, projectID string) error {
+// Honours cancellation the way a real secret store does; see the note on
+// mockProjectRepo.DeleteCascade.
+func (m *fakeProjectDeleterSecretProvider) DeleteAllForProject(ctx context.Context, projectID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.deleteCalled = append(m.deleteCalled, projectID)
 	return m.deleteErr
 }
@@ -1145,6 +1150,79 @@ func TestProjectsHandler_Delete_HappyPath_AllDepsFire(t *testing.T) {
 	data := resp.Data.(map[string]interface{})
 	if data["secrets_skipped"] != false {
 		t.Errorf("secrets_skipped = %v, want false (mongo-backed)", data["secrets_skipped"])
+	}
+}
+
+// net/http cancels the request context the moment a client disconnects, and
+// the destruction below is three steps with nothing transactional across them.
+// On the request's own context a browser tab closing partway would leave a
+// live project whose index and credentials are gone — so the destructive
+// phase runs detached, and an already-cancelled request must still complete
+// every step.
+//
+// Reachable from the dashboard since its proxy began forwarding the client's
+// cancellation (decisionbox-platform#558); reachable from a direct API client
+// all along.
+func TestProjectsHandler_Delete_CompletesThroughAClientDisconnect(t *testing.T) {
+	repo := newMockProjectRepo()
+	p := &models.Project{Name: "T", Domain: "gaming", Category: "match3"}
+	_ = repo.Create(context.Background(), p)
+
+	dropper := &mockDropper{}
+	secretsProv := &fakeProjectDeleterSecretProvider{}
+	h := NewProjectsHandler(repo, nil).WithDeleteCascadeDeps(dropper, secretsProv, nil)
+
+	// The client is already gone: exactly what net/http hands the handler
+	// after a disconnect.
+	gone, disconnect := context.WithCancel(context.Background())
+	disconnect()
+	req := httptest.NewRequest("DELETE", "/api/v1/projects/"+p.ID, nil).WithContext(gone)
+	req.SetPathValue("id", p.ID)
+	w := httptest.NewRecorder()
+	h.Delete(w, req)
+
+	if len(dropper.calls) != 1 {
+		t.Errorf("index drop ran %d times, want 1 — a disconnect must not skip it", len(dropper.calls))
+	}
+	if len(secretsProv.deleteCalled) != 1 {
+		t.Errorf("secret sweep ran %d times, want 1", len(secretsProv.deleteCalled))
+	}
+	// The one that matters: without this the project row outlives the
+	// credentials and index that were just destroyed.
+	if len(repo.cascadeCalls) != 1 || repo.cascadeCalls[0] != p.ID {
+		t.Errorf("DeleteCascade called with %v, want [%s] — the project would outlive its own credentials", repo.cascadeCalls, p.ID)
+	}
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+}
+
+// The detached phase is bounded: a backend that never answers must not pin the
+// goroutine, and the deadline is what the caller sees instead.
+func TestProjectsHandler_Delete_DetachedPhaseIsBounded(t *testing.T) {
+	repo := newMockProjectRepo()
+	p := &models.Project{Name: "T", Domain: "gaming", Category: "match3"}
+	_ = repo.Create(context.Background(), p)
+
+	original := projectDeleteTimeout
+	projectDeleteTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { projectDeleteTimeout = original })
+
+	// A dropper that outlives the deadline: the handler must come back on
+	// the context's expiry rather than waiting it out.
+	dropper := &mockDropper{block: 5 * time.Second}
+	h := NewProjectsHandler(repo, nil).WithDeleteCascadeDeps(dropper, nil, nil)
+
+	req := httptest.NewRequest("DELETE", "/api/v1/projects/"+p.ID, nil)
+	req.SetPathValue("id", p.ID)
+	w := httptest.NewRecorder()
+
+	start := time.Now()
+	h.Delete(w, req)
+	elapsed := time.Since(start)
+
+	if elapsed > 2*time.Second {
+		t.Errorf("Delete took %s — the detached context is not bounded", elapsed)
 	}
 }
 

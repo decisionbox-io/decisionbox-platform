@@ -104,10 +104,24 @@ func (m *mockProgress) Delete(_ context.Context, projectID string) error {
 type mockDropper struct {
 	calls []string
 	err   error
+	// block makes DropCollection wait, so a test can check that its caller
+	// bounds the call rather than waiting it out. The context still wins:
+	// that is what is being asserted.
+	block time.Duration
 }
 
-func (m *mockDropper) DropCollection(_ context.Context, projectID string) error {
+func (m *mockDropper) DropCollection(ctx context.Context, projectID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.calls = append(m.calls, projectID)
+	if m.block > 0 {
+		select {
+		case <-time.After(m.block):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	return m.err
 }
 

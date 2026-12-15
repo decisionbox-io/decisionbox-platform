@@ -258,7 +258,13 @@ func (m *mockProjectRepo) Delete(_ context.Context, id string) error {
 // drops the project — handler tests assert by inspecting cascadeCalls
 // and the projects map. The real cascade across child collections is
 // covered by the integration tests with a real Mongo TestContainer.
-func (m *mockProjectRepo) DeleteCascade(_ context.Context, id string) error {
+// Honours cancellation the way the real Mongo driver does — a test of what a
+// client disconnect does to a multi-step delete is meaningless against a mock
+// that ignores the context it is handed.
+func (m *mockProjectRepo) DeleteCascade(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cascadeCalls = append(m.cascadeCalls, id)

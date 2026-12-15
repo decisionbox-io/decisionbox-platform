@@ -10,9 +10,10 @@
 import http from 'node:http';
 import { NextRequest } from 'next/server';
 import { proxyApiRequest } from '@/lib/apiProxy';
-import { logSafe } from '@/lib/proxyRequest';
+import { isDecodedTransferCoding, logSafe } from '@/lib/proxyRequest';
 import {
   PROXY_ERROR_CODE_CLIENT_DISCONNECTED,
+  PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING,
   PROXY_ERROR_CODE_INCOMPLETE_BODY,
   PROXY_ERROR_CODE_REQUEST_TOO_LARGE,
   PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
@@ -223,6 +224,24 @@ describe('the /api/* proxy', () => {
     expect(body.details).toBe('UND_ERR_REQ_CONTENT_LENGTH_MISMATCH');
   });
 
+  it('refuses a transfer coding Node did not decode, rather than mis-describing the body', async () => {
+    const api = await startApi();
+    process.env.API_URL = `http://127.0.0.1:${api.port}`;
+
+    // Node decodes `chunked` and nothing else: handed `gzip, chunked` it
+    // strips the chunk framing and leaves the compressed bytes, header
+    // intact. Dropping that header would hand the API gzip described as JSON.
+    const upload = truncatedUpload(19, new Uint8Array(19));
+    upload.headers.set('transfer-encoding', 'gzip, chunked');
+
+    const response = await proxyApiRequest(upload);
+    const body = await response.json();
+
+    expect(response.status).toBe(501);
+    expect(body.code).toBe(PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING);
+    expect(api.requestCount()).toBe(0);
+  });
+
   it('refuses a request over the body cap without contacting the API', async () => {
     const api = await startApi();
     process.env.API_URL = `http://127.0.0.1:${api.port}`;
@@ -371,6 +390,23 @@ describe('the /api/* proxy', () => {
     expect(response.status).toBe(200);
     expect(body).toEqual({ data: { ok: true } });
     expect(api.bodyBytes()).toBe(32);
+  });
+});
+
+describe('isDecodedTransferCoding', () => {
+  it('accepts what Node has decoded, and nothing more', () => {
+    // Absent, blank, or chunked alone: nothing undecoded is left in the body.
+    expect(isDecodedTransferCoding(null)).toBe(true);
+    expect(isDecodedTransferCoding('')).toBe(true);
+    expect(isDecodedTransferCoding('chunked')).toBe(true);
+    expect(isDecodedTransferCoding('Chunked')).toBe(true);
+    expect(isDecodedTransferCoding(' chunked , chunked ')).toBe(true);
+
+    // A coding Node does not implement leaves the body transformed.
+    expect(isDecodedTransferCoding('gzip, chunked')).toBe(false);
+    expect(isDecodedTransferCoding('gzip')).toBe(false);
+    expect(isDecodedTransferCoding('deflate, chunked')).toBe(false);
+    expect(isDecodedTransferCoding('identity')).toBe(false);
   });
 });
 

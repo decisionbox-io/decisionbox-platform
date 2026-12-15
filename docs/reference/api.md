@@ -1756,6 +1756,7 @@ The dashboard serves `/api/*` by proxying it to the API ([Architecture](../conce
 | `413` | `proxy_request_too_large` | The request declared a `Content-Length` over the dashboard's [request body ceiling](configuration.md#dashboard). Refused by the proxy; the API was not contacted. |
 | `413` | `proxy_incomplete_body` | The request body did not reach the API in full: it declared a length it then did not deliver, or the client stopped sending part-way. |
 | `502` | `proxy_upstream_unreachable` | The proxy got no answer from the API — connection refused, DNS failure, a reset socket, or nothing within its 20-minute response timeout. |
+| `501` | `proxy_unsupported_transfer_coding` | The request's `Transfer-Encoding` names a coding the proxy cannot forward. Only `chunked` is supported; use `Content-Encoding` to compress a body. |
 | `499` | `proxy_client_disconnected` | The client went away before the API answered, so the proxy cancelled the upstream request. Not an IANA status; it is nginx's convention for this, and by definition no client receives it. |
 
 `details`, where present, carries the transport error code (`ECONNREFUSED`, `UND_ERR_SOCKET`, …) and never the underlying message, which can name the API's cluster-internal address.
