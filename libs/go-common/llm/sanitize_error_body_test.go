@@ -1,10 +1,12 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestSanitizeErrorBody_RedactsEchoedCredentials covers both shapes an
@@ -268,5 +270,52 @@ func TestSanitizeErrorBody_StopsAtAnEscapedBackslash(t *testing.T) {
 	want := `{"api-key":"[REDACTED]","next":"keep-me"}`
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestSanitizeErrorBody_BoundsWorkByMaxLen pins that a caller asking
+// for 300 bytes does not pay to scan megabytes. The list-models paths
+// read their bodies with an unbounded io.ReadAll, so the input is
+// whatever the upstream sent.
+func TestSanitizeErrorBody_BoundsWorkByMaxLen(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	big := append([]byte(`{"error":"unauthorized","headers":{"api-key":"`+secret+`"},"detail":"`),
+		bytes.Repeat([]byte("x"), 8<<20)...) // 8 MB
+
+	start := time.Now()
+	got := SanitizeErrorBody(big, 300)
+	elapsed := time.Since(start)
+
+	if elapsed > 250*time.Millisecond {
+		t.Errorf("took %v on an 8 MB body for a 300-byte snippet", elapsed)
+	}
+	if strings.Contains(got, secret) {
+		t.Errorf("credential survived: %q", got)
+	}
+	if len(got) > 303+len("...") {
+		t.Errorf("snippet is %d bytes, want at most maxLen plus the ellipsis", len(got))
+	}
+	if !strings.Contains(got, "unauthorized") {
+		t.Errorf("want the head of the body kept, got %q", got)
+	}
+}
+
+// TestSanitizeErrorBody_MasksACredentialStraddlingMaxLen is the reason
+// cutting the input first is safe: the marker that makes a credential
+// recognisable precedes it, so the head that survives the cut is still
+// matched and masked.
+func TestSanitizeErrorBody_MasksACredentialStraddlingMaxLen(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	for _, shape := range []string{
+		`{"api-key":"` + secret + `"}`,
+		"authorization: Bearer " + secret,
+		"key sk-live-" + secret,
+	} {
+		for cut := len(shape) - len(secret) + 1; cut < len(shape); cut++ {
+			got := SanitizeErrorBody([]byte(shape), cut)
+			if strings.Contains(got, secret[:8]) {
+				t.Fatalf("maxLen %d left a prefix of the credential: %q", cut, got)
+			}
+		}
 	}
 }

@@ -433,6 +433,26 @@ func TestErrorFactsForLog(t *testing.T) {
 		}
 	})
 
+	t.Run("reads_a_typed_status_from_a_wrapped_sdk_error", func(t *testing.T) {
+		// The AWS SDK's response error carries HTTPStatusCode(), and
+		// the bedrock provider wraps it with %w — so a throttle must
+		// report 429 rather than reading as a transport failure.
+		err := fmt.Errorf("bedrock embedding: failed on input 3: %w",
+			fmt.Errorf("InvokeModel failed: %w", &fakeStatusError{status: 429}))
+		if status, _ := errorFactsForLog(err); status != 429 {
+			t.Errorf("status = %d, want 429 from the wrapped typed error", status)
+		}
+	})
+
+	t.Run("reads_the_sdk_text_status_shape", func(t *testing.T) {
+		// And when a wrapping has flattened the typed error away, the
+		// SDK's own rendering still carries it.
+		err := errors.New("bedrock embedding: failed on input 3: operation error BedrockRuntime: InvokeModel, https response error StatusCode: 429, RequestID: abc, ThrottlingException")
+		if status, _ := errorFactsForLog(err); status != 429 {
+			t.Errorf("status = %d, want 429 from the SDK text shape", status)
+		}
+	})
+
 	t.Run("bounded_work_on_a_huge_error", func(t *testing.T) {
 		// Bounding the scanned input is what bounds the work: this runs
 		// synchronously, before the cancellable wait, and a provider
@@ -462,3 +482,11 @@ func TestErrorFactsForLog(t *testing.T) {
 		}
 	})
 }
+
+// fakeStatusError stands in for the AWS SDK's response error: the only
+// thing that matters here is that it exposes HTTPStatusCode(), which
+// is how gollm.WrapUpstream reads a status without an SDK import too.
+type fakeStatusError struct{ status int }
+
+func (e *fakeStatusError) Error() string       { return "https response error" }
+func (e *fakeStatusError) HTTPStatusCode() int { return e.status }

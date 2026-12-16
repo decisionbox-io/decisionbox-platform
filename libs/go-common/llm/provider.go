@@ -378,12 +378,27 @@ var quotedSecretEchoPattern = regexp.MustCompile(
 	`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*)` +
 		`(?:\[\s*(?:` + jsonStringAtom + `\s*,?\s*)*\]?|` + jsonStringAtom + `)`)
 
-// SanitizeErrorBody trims whitespace, truncates to maxLen runes, and
+// SanitizeErrorBody trims whitespace, truncates to maxLen bytes, and
 // masks sequences that look like API keys or Authorization headers so
 // the snippet can safely be included in user-facing error messages.
 // Intended for provider ListModels and Chat error paths that include
 // the raw upstream response body for debuggability.
+//
+// With a positive maxLen the input is cut to that length BEFORE the
+// masking passes, so the work is bounded by what the caller asked to
+// see rather than by what the upstream sent: these bodies are read
+// with an unbounded io.ReadAll in several list-models paths, and
+// running two regexes over megabytes to show 300 bytes of it is work
+// nobody asked for. Nothing escapes the mask that way — content past
+// the cut cannot reach the output either, and a credential straddling
+// the cut keeps the marker that makes it recognisable, so its
+// surviving head is still masked. Masking can lengthen the string (a
+// short value becomes "[REDACTED]"), which is why the truncation below
+// still runs after it.
 func SanitizeErrorBody(body []byte, maxLen int) string {
+	if maxLen > 0 && len(body) > maxLen {
+		body = body[:maxLen]
+	}
 	s := strings.TrimSpace(string(body))
 	s = quotedSecretEchoPattern.ReplaceAllString(s, "${1}\"[REDACTED]\"")
 	s = secretEchoPattern.ReplaceAllString(s, "[REDACTED]")

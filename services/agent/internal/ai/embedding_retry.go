@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strconv"
 	"time"
@@ -274,28 +275,55 @@ func fitsBeforeDeadline(ctx context.Context, need time.Duration) bool {
 var embeddingHTTPStatusRegex = regexp.MustCompile(`\(HTTP (\d{3})\)`)
 
 // errorFactsForLog returns what can be said about err without quoting
-// any of it: the HTTP status the provider formatted (0 when it did
-// not, which is itself the signal that the connection failed rather
+// any of it: the HTTP status the provider reported (0 when it reported
+// none, which is itself the signal that the connection failed rather
 // than the server answering) and the error's size in bytes.
 //
-// The status is read from the head of the message only. A provider
-// writes its own prefix first and appends any body after it, so the
-// status is always within the first few hundred bytes — and bounding
-// the input bounds the work, which matters when the body can be 40 MiB
-// and this runs before the cancellable wait.
+// The status is looked for three ways, because the providers do not
+// agree on one:
+//
+//   - the typed interface first. The AWS SDK's response error carries
+//     HTTPStatusCode() int, so a Bedrock throttle arrives with its 429
+//     and no SDK import is needed — the same assertion, for the same
+//     reason, as gollm.WrapUpstream.
+//   - then "(HTTP NNN)", the HTTP providers' own shape.
+//   - then "StatusCode: NNN", which is how the AWS SDK renders it in
+//     text, for a wrapping that lost the typed error.
+//
+// Without the first two of those, every Bedrock failure logged status
+// 0 and read as a transport failure, which is precisely the
+// distinction this field exists to make.
+//
+// The text forms are read from the head of the message only. A
+// provider writes its own prefix first and appends any body after it,
+// so the status is always within the first few hundred bytes — and
+// bounding the input bounds the work, which matters when the body can
+// be 40 MiB and this runs before the cancellable wait.
 func errorFactsForLog(err error) (status, size int) {
 	if err == nil {
 		return 0, 0
 	}
-	msg := err.Error()
-	head := msg
+	size = len(err.Error())
+
+	var withStatus interface{ HTTPStatusCode() int }
+	if errors.As(err, &withStatus) {
+		if s := withStatus.HTTPStatusCode(); s > 0 {
+			return s, size
+		}
+	}
+
+	head := err.Error()
 	if len(head) > errorHeadBytesForStatus {
 		head = head[:errorHeadBytesForStatus]
 	}
 	if m := embeddingHTTPStatusRegex.FindStringSubmatch(head); len(m) == 2 {
 		status, _ = strconv.Atoi(m[1])
+		return status, size
 	}
-	return status, len(msg)
+	if m := sdkStatusRegex.FindStringSubmatch(head); len(m) == 2 {
+		status, _ = strconv.Atoi(m[1])
+	}
+	return status, size
 }
 
 // errorHeadBytesForStatus bounds how much of an error is scanned for a
