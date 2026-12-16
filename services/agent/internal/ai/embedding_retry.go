@@ -59,9 +59,15 @@ const DefaultEmbeddingRetryMaxAttempts = 3
 // the motivating failure is a dropped connection, which the next
 // attempt resolves by dialling a new one, so the wait is there to
 // ride out a brief upstream blip rather than to drain a queue.
-// Worst case with the default budget is ~6s added to a call that
-// was going to fail anyway — which includes the dashboard's
-// embedding connection test, bounded by its own 30s context.
+//
+// The backoff is NOT the added latency. A retried attempt also
+// re-runs the call, whose duration is bounded per HTTP request by
+// the provider's own client timeout (60s for most, 120s for
+// Ollama) — so against a hanging endpoint the default budget
+// costs ~6s of backoff plus two more executions, and what
+// actually caps it is the caller's context: 30s for the
+// index-schema pre-flight and the dashboard's connection test,
+// DISCOVERY_MAX_DURATION for a run.
 //
 // Not operator-tunable: with the attempt budget bounded there is
 // no deployment this number is wrong for, and an unused knob is a
@@ -120,6 +126,18 @@ func WithEmbeddingRetry(provider goembedding.Provider) goembedding.Provider {
 // failure cost it, and those warnings quote the provider error —
 // an "exhausted N attempts" prefix would only push the useful part
 // of the message further from the start of the line.
+//
+// A retry re-issues the WHOLE batch. Providers that split one
+// internally — openai chunks at 96 inputs, bedrock issues one
+// request per input — therefore pay again for the sub-requests
+// that already succeeded, bounded by the attempt budget. Nothing
+// at this boundary can do better: Embed returns no partial result,
+// so the decorator cannot know which inputs landed, and it has no
+// safe chunk size of its own. Retrying inside each provider's own
+// request loop is the fix and is tracked in issue #664; until then
+// the trade-off is paying for part of a large batch twice against
+// losing the whole index, and EMBEDDING_RETRY_MAX_ATTEMPTS=1 is
+// the way out for a deployment that prefers the latter.
 func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float64, error) {
 	var lastErr error
 	for attempt := 1; ; attempt++ {
