@@ -89,10 +89,15 @@ func CallAttributionFrom(ctx context.Context) (CallAttribution, bool) {
 }
 
 // SetCallAttributionHeaders writes the attribution on ctx into h — but only
-// when apiKey is a DecisionBox AI gateway key. Who a call is for is never
-// sent to anyone else: a self-hosted deployment pointing the same provider at
-// a third-party API sends exactly what it sent before. Values that are not
-// plain single-line ids are left out rather than sent mangled.
+// when apiKey is a DecisionBox AI gateway key. A self-hosted deployment
+// pointing the same provider at a third-party API with that API's own key
+// sends exactly what it sent before. Values that are not plain single-line
+// ids are left out rather than sent mangled.
+//
+// The key decides, not the URL. A deployment that points a DecisionBox AI
+// key at some other endpoint is already sending that endpoint the key
+// itself, the credential that matters; the ids next to it add nothing worth
+// a second guard.
 func SetCallAttributionHeaders(ctx context.Context, h http.Header, apiKey string) {
 	if !strings.HasPrefix(apiKey, DecisionBoxAIKeyPrefix) {
 		return
