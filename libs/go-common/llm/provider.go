@@ -338,8 +338,15 @@ var secretEchoPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]+|Bearer\s+[A-
 // it reaches here, and a value cut mid-token would otherwise match
 // nothing and travel on as a partial key. The replacement always
 // closes the quote it opened, so a clipped snippet still reads as the
-// JSON it came from.
-var quotedSecretEchoPattern = regexp.MustCompile(`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*")[^"]*"?`)
+// JSON it came from. The optional "[" covers the array a marshalled
+// http.Header produces — `{"Api-Key":["…"]}` — since a gateway that
+// echoes the request as JSON echoes the header map as Go holds it.
+//
+// Best-effort by nature: this masks the shapes an upstream has been
+// seen to echo, and a shape nobody has thought of is not caught. The
+// structural fix is a provider not quoting a raw upstream body into an
+// error at all, which is issue #665.
+var quotedSecretEchoPattern = regexp.MustCompile(`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*\[?\s*")[^"]*"?`)
 
 // SanitizeErrorBody trims whitespace, truncates to maxLen runes, and
 // masks sequences that look like API keys or Authorization headers so

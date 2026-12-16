@@ -1,6 +1,8 @@
 package llm
 
 import (
+	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -89,6 +91,43 @@ func TestSanitizeErrorBody_RedactsATruncatedJSONValue(t *testing.T) {
 		}
 		if !strings.Contains(got, "[REDACTED]") {
 			t.Errorf("cut at %d was not masked: %q", cut, got)
+		}
+	}
+}
+
+// TestSanitizeErrorBody_RedactsAMarshalledHeaderMap covers the shape a
+// Go gateway echoing the request produces: http.Header is a
+// map[string][]string, so each value marshals as an ARRAY and the
+// quote no longer follows the colon directly.
+func TestSanitizeErrorBody_RedactsAMarshalledHeaderMap(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	header := http.Header{}
+	header.Set("Api-Key", secret)
+	header.Set("Authorization", "Bearer "+secret)
+	header.Set("Content-Type", "application/json")
+
+	marshalled, err := json.Marshal(map[string]any{"error": "unauthorized", "headers": header})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	got := SanitizeErrorBody(marshalled, 0)
+	if strings.Contains(got, secret) {
+		t.Errorf("credential survived sanitization: %q", got)
+	}
+	if !strings.Contains(got, "unauthorized") {
+		t.Errorf("want the diagnostic to survive, got %q", got)
+	}
+	if !strings.Contains(got, "Content-Type") {
+		t.Errorf("want innocuous headers untouched, got %q", got)
+	}
+
+	// And the same body clipped mid-value, as the agent's embedding
+	// retry hands it over.
+	for _, cut := range []int{len(marshalled) - 30, len(marshalled) - 12, len(marshalled) - 3} {
+		clipped := SanitizeErrorBody(marshalled[:cut], 0)
+		if strings.Contains(clipped, secret[:8]) {
+			t.Errorf("cut at %d left a prefix of the credential: %q", cut, clipped)
 		}
 	}
 }
