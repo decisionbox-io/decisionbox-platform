@@ -55,6 +55,9 @@ import (
 // same caveat retry.go carries for Chat — worst-case total
 // attempts = outer × inner. Operators who care about the blast
 // radius should lower this knob.
+//
+// The budget is a ceiling, not a promise: a caller whose context
+// cannot hold another attempt gets fewer (see Embed).
 const DefaultEmbeddingRetryMaxAttempts = 3
 
 // DefaultEmbeddingRetryBaseBackoff is the first retry's delay,
@@ -161,11 +164,13 @@ func WithEmbeddingRetry(provider goembedding.Provider) goembedding.Provider {
 func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float64, error) {
 	var lastErr error
 	for attempt := 1; ; attempt++ {
+		started := time.Now()
 		vectors, err := r.inner.Embed(ctx, texts)
 		if err == nil {
 			return vectors, nil
 		}
 		lastErr = err
+		spent := time.Since(started)
 
 		// A dead parent context ends the loop whichever flavour it
 		// is — Canceled (the operator or the run gave up) or
@@ -184,6 +189,31 @@ func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 		}
 
 		backoff := backoffDuration(r.baseBackoff, attempt)
+
+		// Don't start an attempt the budget cannot hold. Every caller
+		// here is inside a context shared with work that follows the
+		// embedding — Phase 9's persistence budget also pays for the
+		// attempt record and the superseded-result cleanup, and the
+		// reflection hop's DISCOVERY_REFLECTION_TIMEOUT also pays for
+		// the ledger writes. An attempt that cannot finish spends that
+		// budget and returns ctx.Err() anyway, so starting it trades
+		// the work after it for nothing. Giving up here instead leaves
+		// the caller with the provider's error and whatever time it had
+		// left, which is what it would have had before this retry
+		// existed. The previous attempt's duration is the estimate for
+		// the next one; a context with no deadline is not bounded at
+		// all and always retries.
+		if !fitsBeforeDeadline(ctx, spent+backoff) {
+			logger.WithFields(logger.Fields{
+				"attempt":   attempt,
+				"max":       r.maxAttempts,
+				"needed_ms": (spent + backoff).Milliseconds(),
+				"texts":     len(texts),
+				"error":     boundedErrorForLog(err),
+			}).Warn("Embedding call failed; not enough budget left for another attempt")
+			break
+		}
+
 		logger.WithFields(logger.Fields{
 			"attempt":    attempt,
 			"max":        r.maxAttempts,
@@ -209,38 +239,58 @@ func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 	return nil, lastErr
 }
 
-// boundedErrorForLog renders err for a log field: credentials masked,
-// then clipped to maxLoggedErrorBytes and cut back to a rune boundary
-// so the line stays valid UTF-8 whatever the provider quoted into it.
-// The count of dropped bytes is kept, because "the body was enormous"
-// is itself the diagnostic when a gateway answers with a page instead
-// of JSON.
+// fitsBeforeDeadline reports whether need still fits before ctx's
+// deadline. A context without one (context.Background, or a run with
+// DISCOVERY_MAX_DURATION disabled) is unbounded, so everything fits.
+func fitsBeforeDeadline(ctx context.Context, need time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(deadline) > need
+}
+
+// boundedErrorForLog renders err for a log field: clipped to
+// maxLoggedErrorBytes at a rune boundary, then masked for credentials
+// through the shared gollm.SanitizeErrorBody. The count of dropped
+// bytes is kept, because "the body was enormous" is itself the
+// diagnostic when a gateway answers with a page instead of JSON.
 //
-// Masking comes first, and uses the shared gollm.SanitizeErrorBody
-// rather than a second copy of its pattern. Some gateways echo the
-// request headers into a 4xx body, and the providers quote that body
-// into the error verbatim — so without this a bearer token could
-// reach the agent log, which the runner tails into the dashboard.
-// Masking BEFORE clipping matters: clipping first can leave the head
-// of a key past the cut, in the part that is kept.
+// Clipping comes FIRST so the work is bounded too, not just the
+// output. The sanitizer copies its input and runs a regex over all of
+// it; against the 40 MiB an embedding provider will quote that is tens
+// of millions of bytes of allocation and seconds of CPU, spent
+// synchronously before the cancellable wait, on a log line nobody may
+// even have enabled.
 //
-// The error returned to the caller is untouched either way, so each
-// phase's own warning still carries the provider's text as it does
-// today.
+// Clipping first is safe for exactly this pattern family, which is why
+// the order can be chosen on cost. Every credential it matches is
+// introduced by a marker that precedes it ("sk-", "Bearer ",
+// `"api-key":`), and the clip keeps a PREFIX — so a key inside the
+// kept text keeps its marker, and a key straddling the cut keeps its
+// marker plus a head the pattern still matches, since each alternative
+// matches one or more value characters rather than a whole token. What
+// the cut can remove is value characters, never the marker that makes
+// them recognisable. Pinned by TestBoundedErrorForLog.
+//
+// The error returned to the caller is untouched, so each phase's own
+// warning still carries the provider's text as it does today.
 func boundedErrorForLog(err error) string {
 	if err == nil {
 		return ""
 	}
-	// maxLen 0 = no truncation; the rune-safe clip below does that.
-	msg := gollm.SanitizeErrorBody([]byte(err.Error()), 0)
+	msg := err.Error()
 	if len(msg) <= maxLoggedErrorBytes {
-		return msg
+		return gollm.SanitizeErrorBody([]byte(msg), 0)
 	}
 	cut := maxLoggedErrorBytes
 	for cut > 0 && !utf8.RuneStart(msg[cut]) {
 		cut--
 	}
-	return fmt.Sprintf("%s… (%d bytes truncated)", msg[:cut], len(msg)-cut)
+	// maxLen 0: the clip above already bounded it, and a second cut
+	// inside the sanitizer would not respect the rune boundary.
+	return fmt.Sprintf("%s… (%d bytes truncated)",
+		gollm.SanitizeErrorBody([]byte(msg[:cut]), 0), len(msg)-cut)
 }
 
 // Dimensions passes through — it reports the model's vector width

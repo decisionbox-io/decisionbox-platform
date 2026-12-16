@@ -375,15 +375,58 @@ func TestBoundedErrorForLog(t *testing.T) {
 		}
 	})
 
-	t.Run("masks_before_clipping", func(t *testing.T) {
-		// Clipping first would leave the head of a key in the part that
-		// is kept. Put the credential just inside the cut and pad past
-		// it, so a clip-then-mask order would expose a prefix of it.
-		key := "sk-live-" + strings.Repeat("9", 64)
-		err := fmt.Errorf("litellm embedding: API error (HTTP 401): authorization: Bearer %s%s", key, strings.Repeat("-", maxLoggedErrorBytes))
+	t.Run("masks_a_credential_straddling_the_cut", func(t *testing.T) {
+		// The clip runs BEFORE the mask, so the case that decides
+		// whether that is safe is a credential the cut lands in the
+		// middle of: the part that survives must still be recognised.
+		// Each shape is positioned so the cut falls inside its value,
+		// with enough of the value past the cut that a miss would be
+		// unmistakable.
+		secret := strings.Repeat("9", 400)
+		shapes := []struct {
+			name string
+			tail string
+		}{
+			{"bearer", "authorization: Bearer " + secret},
+			{"openai_prefix", "key sk-live-" + secret},
+			{"json_api_key", `{"headers":{"api-key":"` + secret + `"}}`},
+			{"header_line", "api-key: " + secret},
+		}
+		for _, sh := range shapes {
+			t.Run(sh.name, func(t *testing.T) {
+				// Pad so the cut lands ~200 bytes into the value.
+				pad := maxLoggedErrorBytes - len(sh.tail) + 200
+				if pad < 0 {
+					t.Fatalf("shape %q is longer than the cap", sh.name)
+				}
+				err := fmt.Errorf("litellm embedding: API error (HTTP 401): %s%s",
+					strings.Repeat("x", pad), sh.tail)
+				got := boundedErrorForLog(err)
+				if strings.Contains(got, strings.Repeat("9", 16)) {
+					t.Errorf("the surviving head of the credential was not masked: %q", got[len(got)-320:])
+				}
+				if !strings.Contains(got, "[REDACTED]") {
+					t.Errorf("want the straddling credential masked, got the tail %q", got[len(got)-320:])
+				}
+			})
+		}
+	})
+
+	t.Run("clips_before_sanitizing", func(t *testing.T) {
+		// The cost of producing the line has to be bounded, not just
+		// the line: the sanitizer copies its input and runs a regex
+		// over all of it, and a provider will quote up to 40 MiB. The
+		// proxy for "the regex never saw the whole thing" is wall
+		// clock — sanitizing 40 MiB takes seconds, clipping first
+		// takes microseconds.
+		err := fmt.Errorf("openai embedding: API error (HTTP 502): %s", strings.Repeat("<html>gateway</html>", 2<<20)) // ~42 MB
+		start := time.Now()
 		got := boundedErrorForLog(err)
-		if strings.Contains(got, "sk-live-9") {
-			t.Errorf("a prefix of the credential survived the clip: %q", got[:200])
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("boundedErrorForLog took %v on a 42 MB error — the whole body is being processed", elapsed)
+		}
+		if len(got) > maxLoggedErrorBytes+64 {
+			t.Errorf("logged error is %d bytes, want at most ~%d", len(got), maxLoggedErrorBytes)
 		}
 	})
 
@@ -397,4 +440,93 @@ func TestBoundedErrorForLog(t *testing.T) {
 			t.Error("the error returned to the caller must be the provider's own, in full")
 		}
 	})
+}
+
+// TestFitsBeforeDeadline pins the predicate that decides whether
+// another attempt is affordable, deterministically — the loop test
+// below can only exercise it through real clocks.
+func TestFitsBeforeDeadline(t *testing.T) {
+	t.Run("no_deadline_always_fits", func(t *testing.T) {
+		if !fitsBeforeDeadline(context.Background(), time.Hour) {
+			t.Error("a context with no deadline is unbounded; everything must fit")
+		}
+	})
+
+	t.Run("comfortable_budget_fits", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if !fitsBeforeDeadline(ctx, time.Second) {
+			t.Error("1s needed against a 1m budget must fit")
+		}
+	})
+
+	t.Run("budget_shorter_than_needed_does_not_fit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if fitsBeforeDeadline(ctx, time.Minute) {
+			t.Error("1m needed against a 1s budget must not fit")
+		}
+	})
+
+	t.Run("expired_budget_does_not_fit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+		defer cancel()
+		<-ctx.Done()
+		if fitsBeforeDeadline(ctx, time.Nanosecond) {
+			t.Error("an expired budget holds nothing")
+		}
+	})
+}
+
+// TestEmbeddingRetry_StopsWhenTheBudgetCannotHoldAnotherAttempt is the
+// reason the predicate exists. Every caller sits inside a context
+// shared with work that follows the embedding — Phase 9's persistence
+// budget also pays for the attempt record and the superseded-result
+// cleanup, the reflection hop's budget also pays for the ledger writes
+// — so an attempt that cannot finish would spend that budget, return
+// ctx.Err() anyway, and take the following work down with it. The
+// retry gives up instead, leaving the caller the provider's error and
+// the time it had left: what it had before this decorator existed.
+func TestEmbeddingRetry_StopsWhenTheBudgetCannotHoldAnotherAttempt(t *testing.T) {
+	// One attempt takes 300ms against a 450ms budget, so a second
+	// (300ms + backoff) cannot fit in the ~150ms left.
+	const attemptDuration = 300 * time.Millisecond
+	sentinel := errors.New("openai embedding: request failed: i/o timeout")
+	inner := &retryFakeEmbedder{
+		scripted: []embedScript{{err: sentinel}},
+		onCall:   func() { time.Sleep(attemptDuration) },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), attemptDuration+150*time.Millisecond)
+	defer cancel()
+
+	_, err := fastRetryEmbedder(inner, 3).Embed(ctx, []string{"a"})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("want the provider's own error, got %v", err)
+	}
+	if calls := atomic.LoadInt64(&inner.calls); calls != 1 {
+		t.Errorf("embedder called %d times, want 1 — the budget could not hold a second attempt", calls)
+	}
+	if ctx.Err() != nil {
+		t.Error("the retry should have given up with budget left, not consumed it")
+	}
+}
+
+// TestEmbeddingRetry_RetriesWhenTheBudgetIsAmple is the other side of
+// the same gate: a generous deadline must not make the retry timid.
+func TestEmbeddingRetry_RetriesWhenTheBudgetIsAmple(t *testing.T) {
+	inner := &retryFakeEmbedder{scripted: []embedScript{
+		{err: errors.New("openai embedding: GOAWAY")},
+		{vectors: [][]float64{{1, 2, 3}}},
+	}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	if _, err := fastRetryEmbedder(inner, 3).Embed(ctx, []string{"a"}); err != nil {
+		t.Fatalf("expected success after one retry; got %v", err)
+	}
+	if calls := atomic.LoadInt64(&inner.calls); calls != 2 {
+		t.Errorf("embedder called %d times, want 2", calls)
+	}
 }

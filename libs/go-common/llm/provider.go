@@ -321,6 +321,26 @@ type ModelLister interface {
 // the caller's bearer token into the dashboard.
 var secretEchoPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9_\-\.]+|x-api-key[:=]\s*[A-Za-z0-9_\-\.]+|api-key[:=]\s*[A-Za-z0-9_\-\.]+)`)
 
+// quotedSecretEchoPattern catches the same echoed headers when the
+// upstream renders them as JSON rather than as a header line —
+// `{"headers":{"api-key":"…"}}`. secretEchoPattern cannot: it requires
+// the name to be followed directly by ":" or "=", and in JSON the quote
+// comes between them. The gap mattered for a key with no recognisable
+// prefix: an Azure OpenAI key is 32 hex characters, so neither the
+// "sk-" nor the "Bearer" branch reaches it, and a gateway echoing the
+// request as JSON surfaced it intact.
+//
+// The name is kept and only the value replaced, so the snippet still
+// says which header was echoed — which is the actionable half, and the
+// half an operator needs to go and rotate something.
+//
+// The closing quote is optional because a body is often clipped before
+// it reaches here, and a value cut mid-token would otherwise match
+// nothing and travel on as a partial key. The replacement always
+// closes the quote it opened, so a clipped snippet still reads as the
+// JSON it came from.
+var quotedSecretEchoPattern = regexp.MustCompile(`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*")[^"]*"?`)
+
 // SanitizeErrorBody trims whitespace, truncates to maxLen runes, and
 // masks sequences that look like API keys or Authorization headers so
 // the snippet can safely be included in user-facing error messages.
@@ -328,6 +348,7 @@ var secretEchoPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]+|Bearer\s+[A-
 // the raw upstream response body for debuggability.
 func SanitizeErrorBody(body []byte, maxLen int) string {
 	s := strings.TrimSpace(string(body))
+	s = quotedSecretEchoPattern.ReplaceAllString(s, "${1}[REDACTED]\"")
 	s = secretEchoPattern.ReplaceAllString(s, "[REDACTED]")
 	if maxLen > 0 && len(s) > maxLen {
 		s = s[:maxLen] + "..."

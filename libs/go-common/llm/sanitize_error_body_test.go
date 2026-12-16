@@ -1,0 +1,94 @@
+package llm
+
+import (
+	"strings"
+	"testing"
+)
+
+// TestSanitizeErrorBody_RedactsEchoedCredentials covers both shapes an
+// upstream echoes a credential in: a header line, and the same header
+// rendered as JSON. The JSON shape is the one that used to survive —
+// the header-line pattern needs the name followed directly by ":" or
+// "=", and JSON puts a quote between them — and it mattered for a key
+// with no recognisable prefix, such as an Azure OpenAI key's 32 hex
+// characters, which neither the "sk-" nor the "Bearer" branch reaches.
+func TestSanitizeErrorBody_RedactsEchoedCredentials(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	cases := []struct {
+		name string
+		body string
+		// keep is a fragment that must survive, so redaction does not
+		// swallow the diagnostic along with the credential.
+		keep string
+	}{
+		{"json_api_key", `{"error":"unauthorized","headers":{"api-key":"` + secret + `"}}`, "unauthorized"},
+		{"json_api_key_underscore", `{"headers":{"api_key":"` + secret + `"}}`, "api_key"},
+		{"json_x_api_key", `{"headers":{"x-api-key":"` + secret + `"}}`, "x-api-key"},
+		{"json_authorization", `{"headers":{"authorization":"` + secret + `"}}`, "authorization"},
+		{"json_access_token", `{"headers":{"access_token":"` + secret + `"}}`, "access_token"},
+		{"json_mixed_case_name", `{"headers":{"Api-Key":"` + secret + `"}}`, "Api-Key"},
+		{"json_spaced_colon", `{"headers":{"api-key" : "` + secret + `"}}`, "headers"},
+		{"header_line", "api-key: " + secret, ""},
+		{"bearer_header", `{"headers":{"authorization":"Bearer ` + secret + `"}}`, "authorization"},
+		{"openai_style_key", "invalid key sk-live-" + secret, "invalid key"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := SanitizeErrorBody([]byte(c.body), 0)
+			if strings.Contains(got, secret) {
+				t.Errorf("credential survived sanitization: %q", got)
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("want the credential masked, got %q", got)
+			}
+			if c.keep != "" && !strings.Contains(got, c.keep) {
+				t.Errorf("want %q to survive, got %q", c.keep, got)
+			}
+		})
+	}
+}
+
+// TestSanitizeErrorBody_LeavesInnocuousBodiesAlone keeps the sanitizer
+// from eating the error it exists to show. A body that merely mentions
+// a key by name, with no value beside it, is the common 401 shape.
+func TestSanitizeErrorBody_LeavesInnocuousBodiesAlone(t *testing.T) {
+	body := `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}`
+	if got := SanitizeErrorBody([]byte(body), 0); got != body {
+		t.Errorf("innocuous body was altered:\n got %q\nwant %q", got, body)
+	}
+}
+
+// TestSanitizeErrorBody_TruncatesAfterRedacting pins the order: a
+// credential past maxLen is removed from the string before the string
+// is cut, so no caller can be handed a half-masked key.
+func TestSanitizeErrorBody_TruncatesAfterRedacting(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	body := strings.Repeat("x", 100) + `{"api-key":"` + secret + `"}`
+	got := SanitizeErrorBody([]byte(body), 120)
+	if strings.Contains(got, secret[:8]) {
+		t.Errorf("a prefix of the credential survived: %q", got)
+	}
+	if len(got) > 130 {
+		t.Errorf("maxLen not honoured: %d bytes", len(got))
+	}
+}
+
+// TestSanitizeErrorBody_RedactsATruncatedJSONValue covers the body that
+// was clipped before it got here — the agent's embedding retry bounds a
+// provider error before logging it, so the value can arrive without its
+// closing quote. A pattern that insisted on one would match nothing and
+// pass the partial key straight through.
+func TestSanitizeErrorBody_RedactsATruncatedJSONValue(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	full := `{"error":"unauthorized","headers":{"api-key":"` + secret + `"}}`
+	for _, cut := range []int{len(full) - 20, len(full) - 10, len(full) - 2} {
+		got := SanitizeErrorBody([]byte(full[:cut]), 0)
+		if strings.Contains(got, secret[:8]) {
+			t.Errorf("cut at %d left a prefix of the credential: %q", cut, got)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("cut at %d was not masked: %q", cut, got)
+		}
+	}
+}
