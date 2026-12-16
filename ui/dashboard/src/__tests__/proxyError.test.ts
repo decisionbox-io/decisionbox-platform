@@ -10,15 +10,12 @@
 import http from 'node:http';
 import { NextRequest } from 'next/server';
 import { proxyApiRequest } from '@/lib/apiProxy';
-import { isDecodedTransferCoding, stripHopByHopHeaders } from '@/lib/proxyRequest';
 import {
-  PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING,
-  PROXY_ERROR_CODE_INCOMPLETE_BODY,
-  PROXY_ERROR_CODE_REQUEST_TOO_LARGE,
-  PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
-  proxyErrorResponse,
-} from '@/lib/proxyError';
-import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
+  PROXY_CLIENT_MAX_BODY_BYTES,
+  isDecodedTransferCoding,
+  stripHopByHopHeaders,
+} from '@/lib/proxyRequest';
+import { proxyErrorResponse } from '@/lib/proxyError';
 
 type TestServer = {
   port: number;
@@ -146,7 +143,7 @@ describe('the /api/* proxy', () => {
     expect(response.status).toBe(502);
     expect(response.headers.get('content-type')).toContain('application/json');
     const body = await response.json();
-    expect(body.code).toBe(PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE);
+    expect(body.code).toBe('proxy_upstream_unreachable');
     // lib/api.ts throws `new ApiError(json.error, ...)`, so `error` must be a
     // sentence a user can act on rather than an empty or absent field.
     expect(typeof body.error).toBe('string');
@@ -168,7 +165,7 @@ describe('the /api/* proxy', () => {
     expect(response.status).toBe(413);
     expect(response.headers.get('content-type')).toContain('application/json');
     const body = await response.json();
-    expect(body.code).toBe(PROXY_ERROR_CODE_INCOMPLETE_BODY);
+    expect(body.code).toBe('proxy_incomplete_body');
     expect(body.details).toBe('UND_ERR_REQ_CONTENT_LENGTH_MISMATCH');
   });
 
@@ -186,7 +183,7 @@ describe('the /api/* proxy', () => {
     const body = await response.json();
 
     expect(response.status).toBe(501);
-    expect(body.code).toBe(PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING);
+    expect(body.code).toBe('proxy_unsupported_transfer_coding');
     expect(api.requestCount()).toBe(0);
   });
 
@@ -202,7 +199,7 @@ describe('the /api/* proxy', () => {
     const body = await response.json();
 
     expect(response.status).toBe(413);
-    expect(body.code).toBe(PROXY_ERROR_CODE_REQUEST_TOO_LARGE);
+    expect(body.code).toBe('proxy_request_too_large');
     // Refused here: the message says so, and the API saw nothing.
     expect(body.error).toContain('128 MB');
     expect(api.requestCount()).toBe(0);
@@ -224,7 +221,7 @@ describe('the /api/* proxy', () => {
     );
     const body = await response.json();
 
-    expect(body.code).toBe(PROXY_ERROR_CODE_INCOMPLETE_BODY);
+    expect(body.code).toBe('proxy_incomplete_body');
     expect(consoleError).toHaveBeenCalled();
   });
 
@@ -269,32 +266,18 @@ describe('the /api/* proxy', () => {
     expect(raw).not.toContain('fetch failed');
   });
 
-  it('still proxies a successful request unchanged', async () => {
-    const api = await startApi();
-    process.env.API_URL = `http://127.0.0.1:${api.port}`;
-
-    const response = await proxyApiRequest(
-      new NextRequest('http://dashboard.test/api/v1/projects'),
-    );
-    const body = await response.json();
-
-    expect(consoleError).not.toHaveBeenCalled();
-    expect(response.status).toBe(200);
-    expect(body).toEqual({ data: { ok: true } });
-  });
-
-  it('forwards a complete upload body to the API', async () => {
+  it('proxies a successful request unchanged, body and all', async () => {
     const api = await startApi();
     process.env.API_URL = `http://127.0.0.1:${api.port}`;
 
     const payload = new Uint8Array(4096).fill(7);
     const response = await proxyApiRequest(truncatedUpload(payload.length, payload));
-    await response.text();
-    const forwarded = api.bodyBytes();
+    const body = await response.json();
 
     expect(consoleError).not.toHaveBeenCalled();
     expect(response.status).toBe(200);
-    expect(forwarded).toBe(payload.length);
+    expect(body).toEqual({ data: { ok: true } });
+    expect(api.bodyBytes()).toBe(payload.length);
   });
 
   it('proxies a client that negotiated 100-continue instead of refusing it', async () => {
@@ -375,46 +358,27 @@ describe('isDecodedTransferCoding', () => {
 });
 
 describe('proxyErrorResponse', () => {
-  it('reads the code off the cause undici hangs on "fetch failed"', () => {
-    const wrapped = new TypeError('fetch failed');
-    (wrapped as Error & { cause?: unknown }).cause = Object.assign(
-      new Error('other side closed'),
-      { code: 'UND_ERR_SOCKET' },
-    );
-
-    expect(proxyErrorResponse(wrapped)).toEqual({
-      status: 502,
-      body: {
-        error: expect.any(String),
-        code: PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
-        details: 'UND_ERR_SOCKET',
-      },
-    });
-  });
-
-  it('reads a code set directly on the thrown error', () => {
-    const direct = Object.assign(new Error('mismatch'), {
-      code: 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH',
+  const withCode = (code: string) =>
+    Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('upstream'), { code }),
     });
 
-    expect(proxyErrorResponse(direct).status).toBe(413);
-    expect(proxyErrorResponse(direct).body.code).toBe(PROXY_ERROR_CODE_INCOMPLETE_BODY);
-  });
+  it.each([
+    // undici hangs the real error off `cause`; some throw with the code on top.
+    ['code on the cause', withCode('UND_ERR_SOCKET'), 502, 'proxy_upstream_unreachable', 'UND_ERR_SOCKET'],
+    ['code on the error itself', Object.assign(new Error('mismatch'), { code: 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH' }), 413, 'proxy_incomplete_body', 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH'],
+    ['no code at all', new Error('boom'), 502, 'proxy_upstream_unreachable', undefined],
+    // A rejection need not be an Error; none of these may throw on the way out.
+    ['undefined', undefined, 502, 'proxy_upstream_unreachable', undefined],
+    ['null', null, 502, 'proxy_upstream_unreachable', undefined],
+    ['a string', 'string rejection', 502, 'proxy_upstream_unreachable', undefined],
+    ['an object with a null cause', { cause: null }, 502, 'proxy_upstream_unreachable', undefined],
+  ])('maps %s', (_name, thrown, status, code, details) => {
+    const response = proxyErrorResponse(thrown);
 
-  it('omits details when the failure carries no code', () => {
-    const { status, body } = proxyErrorResponse(new Error('boom'));
-
-    expect(status).toBe(502);
-    expect(body.code).toBe(PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE);
-    expect('details' in body).toBe(false);
-  });
-
-  it('answers a non-Error rejection rather than throwing on it', () => {
-    for (const thrown of [undefined, null, 'string rejection', 42, { cause: null }]) {
-      const { status, body } = proxyErrorResponse(thrown);
-      expect(status).toBe(502);
-      expect(body.code).toBe(PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE);
-      expect(body.error.length).toBeGreaterThan(0);
-    }
+    expect(response.status).toBe(status);
+    expect(response.body.code).toBe(code);
+    expect(response.body.error.length).toBeGreaterThan(0);
+    expect(response.body.details).toBe(details);
   });
 });

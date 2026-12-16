@@ -1,5 +1,5 @@
 import type { ApiResponseBody } from '@/lib/api';
-import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
+import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyRequest';
 
 /**
  * Error shaping for the dashboard's `/api/*` proxy.
@@ -9,32 +9,16 @@ import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
  * `code` / `details` off the API's own JSON. These map one onto the other.
  */
 /** The API's error shape, with the two fields a failure always sets. */
-export type ProxyErrorBody = ApiResponseBody & {
+type ProxyErrorBody = ApiResponseBody & {
   error: string;
   code: string;
 };
 
 /** A status plus the body to send with it. The caller builds the response. */
-export interface ProxyErrorResponse {
+interface ProxyErrorResponse {
   status: number;
   body: ProxyErrorBody;
 }
-
-/** The request was larger than the dashboard accepts; the API was not asked. */
-export const PROXY_ERROR_CODE_REQUEST_TOO_LARGE = 'proxy_request_too_large';
-
-/**
- * The forwarded body did not match the `Content-Length` sent with it, so the
- * API never received the request the client made.
- */
-export const PROXY_ERROR_CODE_INCOMPLETE_BODY = 'proxy_incomplete_body';
-
-/** The proxy could not complete a request to the API at all. */
-export const PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE = 'proxy_upstream_unreachable';
-
-/** The request named a transfer coding the proxy cannot forward. */
-export const PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING =
-  'proxy_unsupported_transfer_coding';
 
 /**
  * `501` is what RFC 9110 §15.6.2 gives a recipient that does not implement a
@@ -48,7 +32,7 @@ export function unsupportedTransferCodingResponse(): ProxyErrorResponse {
       error:
         'This request uses a transfer coding the dashboard cannot forward. Only ' +
         'chunked is supported; send the body uncompressed.',
-      code: PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING,
+      code: 'proxy_unsupported_transfer_coding',
     },
   };
 }
@@ -56,11 +40,6 @@ export function unsupportedTransferCodingResponse(): ProxyErrorResponse {
 // undici's code for a body that did not match its `Content-Length`. Usually a
 // body Next.js truncated at the ceiling; an abandoned upload reads the same.
 const CONTENT_LENGTH_MISMATCH = 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH';
-
-/** Whole megabytes, for a message a person reads. */
-function megabytes(bytes: number): string {
-  return `${Math.floor(bytes / (1024 * 1024))} MB`;
-}
 
 /**
  * Refused before the API is contacted, so nothing was truncated and nothing
@@ -71,9 +50,9 @@ export function requestTooLargeResponse(): ProxyErrorResponse {
     status: 413,
     body: {
       error:
-        `This request is larger than the ${megabytes(PROXY_CLIENT_MAX_BODY_BYTES)} ` +
+        `This request is larger than the ${PROXY_CLIENT_MAX_BODY_BYTES / 1024 / 1024} MB ` +
         'the dashboard accepts, so it was not sent to the DecisionBox API.',
-      code: PROXY_ERROR_CODE_REQUEST_TOO_LARGE,
+      code: 'proxy_request_too_large',
     },
   };
 }
@@ -84,14 +63,9 @@ export function requestTooLargeResponse(): ProxyErrorResponse {
  * the message can carry the API's cluster-internal address.
  */
 function transportCode(err: unknown): string | undefined {
-  const cause = (err as { cause?: unknown } | null | undefined)?.cause;
-  for (const candidate of [err, cause]) {
-    const code = (candidate as { code?: unknown } | null | undefined)?.code;
-    if (typeof code === 'string' && code !== '') {
-      return code;
-    }
-  }
-  return undefined;
+  const at = (v: unknown) => (v as { code?: unknown } | null | undefined)?.code;
+  const code = at(err) ?? at((err as { cause?: unknown } | null | undefined)?.cause);
+  return typeof code === 'string' && code !== '' ? code : undefined;
 }
 
 /**
@@ -109,7 +83,7 @@ export function proxyErrorResponse(err: unknown): ProxyErrorResponse {
           'The request body did not reach the DecisionBox API in full. An upload ' +
           'larger than the dashboard accepts is the usual cause; an upload that ' +
           'was interrupted before it finished is the other.',
-        code: PROXY_ERROR_CODE_INCOMPLETE_BODY,
+        code: 'proxy_incomplete_body',
         details: code,
       },
     };
@@ -125,7 +99,7 @@ export function proxyErrorResponse(err: unknown): ProxyErrorResponse {
         'request was carried out is unknown — check before sending it again. If ' +
         'it keeps happening, check that the API is running and reachable from ' +
         'the dashboard.',
-      code: PROXY_ERROR_CODE_UPSTREAM_UNREACHABLE,
+      code: 'proxy_upstream_unreachable',
       ...(code ? { details: code } : {}),
     },
   };

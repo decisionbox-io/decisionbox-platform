@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 import { version as pkgVersion } from "./package.json";
-import { PROXY_CLIENT_MAX_BODY_BYTES } from "./src/lib/proxyLimits";
+import { PROXY_CLIENT_MAX_BODY_BYTES } from "./src/lib/proxyRequest";
 
 // Build metadata for the System page. The Docker build sets
 // DASHBOARD_VERSION / DASHBOARD_BUILD_DATE; outside Docker (local

@@ -10,8 +10,11 @@ import {
   requestTooLargeResponse,
   unsupportedTransferCodingResponse,
 } from '@/lib/proxyError';
-import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
-import { isDecodedTransferCoding, stripHopByHopHeaders } from '@/lib/proxyRequest';
+import {
+  PROXY_CLIENT_MAX_BODY_BYTES,
+  isDecodedTransferCoding,
+  stripHopByHopHeaders,
+} from '@/lib/proxyRequest';
 
 // Server-side proxy for /api/*, called by the middleware. Reads API_URL per
 // request, not at build time, so one image works in every environment. Lives
