@@ -335,12 +335,55 @@ func TestBoundedErrorForLog(t *testing.T) {
 	})
 
 	t.Run("clips_on_a_rune_boundary", func(t *testing.T) {
-		// A multi-byte rune straddling the cut must not be halved —
-		// zap would then emit an invalid UTF-8 log line.
-		err := errors.New(strings.Repeat("é", maxLoggedErrorBytes))
+		// A multi-byte rune straddling the cut must not be halved — zap
+		// would then emit an invalid UTF-8 log line. The rune is three
+		// bytes and maxLoggedErrorBytes is not a multiple of three, so
+		// the cut lands INSIDE a character: with the boundary walk-back
+		// removed this case fails, which a two-byte rune would not do.
+		if maxLoggedErrorBytes%3 == 0 {
+			t.Fatalf("maxLoggedErrorBytes (%d) is a multiple of 3, so this case no longer splits a rune", maxLoggedErrorBytes)
+		}
+		err := errors.New(strings.Repeat("€", maxLoggedErrorBytes))
 		got := boundedErrorForLog(err)
 		if !utf8.ValidString(got) {
-			t.Errorf("clipped message is not valid UTF-8: %q", got[maxLoggedErrorBytes-4:])
+			t.Errorf("clipped message is not valid UTF-8: %q", got)
+		}
+		head, _, _ := strings.Cut(got, "…")
+		if len(head) >= maxLoggedErrorBytes {
+			t.Errorf("kept %d bytes, want fewer than %d — the cut was not walked back to a boundary", len(head), maxLoggedErrorBytes)
+		}
+		if len(head)%3 != 0 {
+			t.Errorf("kept %d bytes, which is not a whole number of 3-byte runes", len(head))
+		}
+	})
+
+	t.Run("masks_an_echoed_credential", func(t *testing.T) {
+		// Some gateways echo the request headers into a 4xx body and the
+		// providers quote that body verbatim, so the logged field must
+		// not carry a bearer token — the runner tails agent logs into
+		// the dashboard.
+		err := errors.New(`litellm embedding: API error (HTTP 401): {"request":{"headers":{"authorization":"Bearer sk-live-abcdef0123456789"}}}`)
+		got := boundedErrorForLog(err)
+		if strings.Contains(got, "sk-live-abcdef0123456789") {
+			t.Errorf("the logged field still carries the credential: %q", got)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("want the credential masked, got %q", got)
+		}
+		if !strings.Contains(got, "HTTP 401") {
+			t.Errorf("masking must leave the diagnostic intact, got %q", got)
+		}
+	})
+
+	t.Run("masks_before_clipping", func(t *testing.T) {
+		// Clipping first would leave the head of a key in the part that
+		// is kept. Put the credential just inside the cut and pad past
+		// it, so a clip-then-mask order would expose a prefix of it.
+		key := "sk-live-" + strings.Repeat("9", 64)
+		err := fmt.Errorf("litellm embedding: API error (HTTP 401): authorization: Bearer %s%s", key, strings.Repeat("-", maxLoggedErrorBytes))
+		got := boundedErrorForLog(err)
+		if strings.Contains(got, "sk-live-9") {
+			t.Errorf("a prefix of the credential survived the clip: %q", got[:200])
 		}
 	})
 

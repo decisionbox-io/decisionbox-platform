@@ -8,6 +8,7 @@ import (
 
 	"github.com/decisionbox-io/decisionbox/libs/go-common/config"
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
+	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	logger "github.com/decisionbox-io/decisionbox/services/agent/internal/log"
 )
 
@@ -95,8 +96,9 @@ const EmbeddingRetryMaxAttemptsEnv = "EMBEDDING_RETRY_MAX_ATTEMPTS"
 // to the caller is never touched.
 //
 // The providers themselves are left alone: six of them quote an
-// unbounded body into the error, and the phase warnings that already
-// log it in full predate this retry — issue #665, not this change.
+// unbounded, unredacted body into the error, and the phase warnings
+// that already log it in full predate this retry — issue #665, not
+// this change.
 const maxLoggedErrorBytes = 2048
 
 // retryingEmbedder decorates a goembedding.Provider with the
@@ -207,16 +209,30 @@ func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 	return nil, lastErr
 }
 
-// boundedErrorForLog renders err for a log field, clipped to
-// maxLoggedErrorBytes and cut back to a rune boundary so the line
-// stays valid UTF-8 whatever the provider quoted into it. The count
-// of dropped bytes is kept, because "the body was enormous" is itself
-// the diagnostic when a gateway answers with a page instead of JSON.
+// boundedErrorForLog renders err for a log field: credentials masked,
+// then clipped to maxLoggedErrorBytes and cut back to a rune boundary
+// so the line stays valid UTF-8 whatever the provider quoted into it.
+// The count of dropped bytes is kept, because "the body was enormous"
+// is itself the diagnostic when a gateway answers with a page instead
+// of JSON.
+//
+// Masking comes first, and uses the shared gollm.SanitizeErrorBody
+// rather than a second copy of its pattern. Some gateways echo the
+// request headers into a 4xx body, and the providers quote that body
+// into the error verbatim — so without this a bearer token could
+// reach the agent log, which the runner tails into the dashboard.
+// Masking BEFORE clipping matters: clipping first can leave the head
+// of a key past the cut, in the part that is kept.
+//
+// The error returned to the caller is untouched either way, so each
+// phase's own warning still carries the provider's text as it does
+// today.
 func boundedErrorForLog(err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := err.Error()
+	// maxLen 0 = no truncation; the rune-safe clip below does that.
+	msg := gollm.SanitizeErrorBody([]byte(err.Error()), 0)
 	if len(msg) <= maxLoggedErrorBytes {
 		return msg
 	}
