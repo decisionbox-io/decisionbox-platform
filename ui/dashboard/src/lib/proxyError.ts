@@ -4,25 +4,11 @@ import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
 /**
  * Error shaping for the dashboard's `/api/*` proxy.
  *
- * `lib/apiProxy.ts` forwards every dashboard request to the API with undici.
- * When that call rejects — the API is unreachable, the connection drops
- * mid-request, or the forwarded body did not match its declared
- * `Content-Length` — the rejection escapes the middleware and Next.js answers
- * with its generic plain-text 500 page. Every caller in `lib/api.ts` reads
- * `error` / `code` / `details` off the API's own JSON response shape
- * (`services/api/internal/handler/response.go`), so a plain-text body reaches
- * the user as a bare "API error: 500" with nothing to act on.
- *
- * This module maps a thrown proxy error onto that same shape. It is kept
- * apart from the forwarding itself so a deployment that ships its own proxy
- * can still answer in one voice — and so the mapping is testable on its own.
+ * A rejected upstream call escapes the middleware and Next.js answers with its
+ * plain-text 500 page, where every caller in `lib/api.ts` reads `error` /
+ * `code` / `details` off the API's own JSON. These map one onto the other.
  */
-
-/**
- * The API's error response shape. `error` and `code` are always populated
- * here, which `ApiResponseBody` leaves optional because the API omits them on
- * success.
- */
+/** The API's error shape, with the two fields a failure always sets. */
 export type ProxyErrorBody = ApiResponseBody & {
   error: string;
   code: string;
@@ -51,19 +37,9 @@ export const PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING =
   'proxy_unsupported_transfer_coding';
 
 /**
- * The answer to a request whose `Transfer-Encoding` names more than `chunked`.
- *
- * Node decodes `chunked` and nothing else. Handed `gzip, chunked` it strips
- * the chunk framing and passes the compressed bytes through with the header
- * intact, so forwarding the body with that header removed would hand the API
- * gzip described as whatever `Content-Type` says — and a handler that
- * tolerates a decode error would act on its defaults instead of failing.
- * Refused rather than mis-described. `501` is what RFC 9110 §15.6.2 gives a
- * recipient that does not implement a coding it was sent.
- *
- * The message says to send the body uncompressed, not to move the compression
- * to `Content-Encoding`: nothing between here and the API decompresses a
- * request body either, so that advice would only move the failure.
+ * `501` is what RFC 9110 §15.6.2 gives a recipient that does not implement a
+ * coding it was sent. The message says to send the body uncompressed rather
+ * than to use `Content-Encoding`: nothing downstream decompresses one either.
  */
 export function unsupportedTransferCodingResponse(): ProxyErrorResponse {
   return {
@@ -77,15 +53,8 @@ export function unsupportedTransferCodingResponse(): ProxyErrorResponse {
   };
 }
 
-/**
- * undici's identifier for "the request body length does not match the
- * Content-Length header". Behind this proxy the usual cause is the body being
- * truncated before it ever left the dashboard: Next.js buffers the body of a
- * middleware-matched request up to `experimental.proxyClientMaxBodySize`
- * (`next.config.ts`) and forwards a truncated body — still carrying the
- * original `Content-Length` — past that cap. An upload the client abandoned
- * part-way reads the same from here, which is why the message names both.
- */
+// undici's code for a body that did not match its `Content-Length`. Usually a
+// body Next.js truncated at the ceiling; an abandoned upload reads the same.
 const CONTENT_LENGTH_MISMATCH = 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH';
 
 /** Whole megabytes, for a message a person reads. */
@@ -94,15 +63,8 @@ function megabytes(bytes: number): string {
 }
 
 /**
- * The answer to a request whose declared `Content-Length` is over the cap.
- *
- * Refused before the API is contacted, so it is a plain "too large" — nothing
- * was truncated and nothing was sent. A handler that answers before reading
- * its body would otherwise have acted on a fragment of one.
- *
- * Only a request that declares its length can be refused this way; see
- * `lib/apiProxy.ts` for what a body that declares none can and cannot be held
- * to.
+ * Refused before the API is contacted, so nothing was truncated and nothing
+ * sent — only a declared length can be caught this way (see `lib/apiProxy.ts`).
  */
 export function requestTooLargeResponse(): ProxyErrorResponse {
   return {
@@ -117,13 +79,9 @@ export function requestTooLargeResponse(): ProxyErrorResponse {
 }
 
 /**
- * Reads the transport error code off a rejected fetch. undici reports the
- * failure as `TypeError: fetch failed` and hangs the real error off `cause`,
- * so the code sits on either the thrown value or that cause.
- *
- * Only the code is ever returned. The message is not: it can carry the API's
- * cluster-internal address, which belongs in the dashboard's logs rather than
- * in a response to a browser.
+ * undici reports a failure as `TypeError: fetch failed` with the real error on
+ * `cause`, so the code sits on either. Only the code travels to the client —
+ * the message can carry the API's cluster-internal address.
  */
 function transportCode(err: unknown): string | undefined {
   const cause = (err as { cause?: unknown } | null | undefined)?.cause;
@@ -137,13 +95,8 @@ function transportCode(err: unknown): string | undefined {
 }
 
 /**
- * Maps a rejected proxy fetch onto the API's error shape.
- *
- * A truncated or abandoned body answers `413`, not a gateway error: nothing is
- * wrong with the API, and it never received the request the client made.
- * Everything else — connection refused, DNS failure, a reset socket, a
- * timeout from the dispatcher — is a `502`, because the request may well have
- * left even though no answer came back.
+ * A truncated or abandoned body is `413`, not a gateway error: the API was
+ * never asked. Everything else is `502` — the request may well have left.
  */
 export function proxyErrorResponse(err: unknown): ProxyErrorResponse {
   const code = transportCode(err);
@@ -165,11 +118,8 @@ export function proxyErrorResponse(err: unknown): ProxyErrorResponse {
   return {
     status: 502,
     body: {
-      // Deliberately not "try again": a socket that drops after the API has
-      // committed a write looks identical from here to one that never carried
-      // the request, and the API creates before it answers — so a retry on
-      // this message's word can duplicate what it already did. Say what is
-      // known, which is that no answer came back.
+      // Deliberately not "try again": the API writes before it answers, so a
+      // dropped socket may already have committed. Say only what is known.
       error:
         'The dashboard got no answer from the DecisionBox API, so whether this ' +
         'request was carried out is unknown — check before sending it again. If ' +
