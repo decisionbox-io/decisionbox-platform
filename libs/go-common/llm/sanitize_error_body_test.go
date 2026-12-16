@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // TestSanitizeErrorBody_RedactsEchoedCredentials covers both shapes an
@@ -316,6 +317,25 @@ func TestSanitizeErrorBody_MasksACredentialStraddlingMaxLen(t *testing.T) {
 			if strings.Contains(got, secret[:8]) {
 				t.Fatalf("maxLen %d left a prefix of the credential: %q", cut, got)
 			}
+		}
+	}
+}
+
+// TestSanitizeErrorBody_CutsOnRuneBoundaries keeps a non-ASCII body
+// readable. These snippets travel into JSON error responses and logs,
+// and a halved character shows up as a replacement glyph in the middle
+// of the upstream complaint someone is trying to read.
+func TestSanitizeErrorBody_CutsOnRuneBoundaries(t *testing.T) {
+	// Three-byte runes against caps that are not multiples of three, so
+	// both the input cut and the output cut land inside a character.
+	body := strings.Repeat("ü", 200) + "€" + strings.Repeat("ß", 200)
+	for _, maxLen := range []int{1, 2, 7, 50, 101, 299, 300} {
+		got := SanitizeErrorBody([]byte(body), maxLen)
+		if !utf8.ValidString(got) {
+			t.Errorf("maxLen %d produced invalid UTF-8: %q", maxLen, got)
+		}
+		if len(got) > maxLen+len("...") {
+			t.Errorf("maxLen %d produced %d bytes", maxLen, len(got))
 		}
 	}
 }

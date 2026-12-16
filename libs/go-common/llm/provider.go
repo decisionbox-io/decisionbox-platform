@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Provider abstracts LLM chat operations.
@@ -397,15 +398,30 @@ var quotedSecretEchoPattern = regexp.MustCompile(
 // still runs after it.
 func SanitizeErrorBody(body []byte, maxLen int) string {
 	if maxLen > 0 && len(body) > maxLen {
-		body = body[:maxLen]
+		body = body[:runeBoundaryBefore(string(body), maxLen)]
 	}
 	s := strings.TrimSpace(string(body))
 	s = quotedSecretEchoPattern.ReplaceAllString(s, "${1}\"[REDACTED]\"")
 	s = secretEchoPattern.ReplaceAllString(s, "[REDACTED]")
 	if maxLen > 0 && len(s) > maxLen {
-		s = s[:maxLen] + "..."
+		s = s[:runeBoundaryBefore(s, maxLen)] + "..."
 	}
 	return s
+}
+
+// runeBoundaryBefore returns the largest index at or below n that
+// starts a rune, so a cut never halves a multi-byte character. These
+// snippets travel into JSON error responses and logs, where a broken
+// character shows up as a replacement glyph in a message someone is
+// trying to read an upstream's complaint out of.
+func runeBoundaryBefore(s string, n int) int {
+	if n >= len(s) {
+		return len(s)
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return n
 }
 
 // RemoteModel is one row returned by an upstream list endpoint.
