@@ -315,11 +315,22 @@ type ModelLister interface {
 	ListModels(ctx context.Context) ([]RemoteModel, error)
 }
 
+// echoedValueChars is the character class an echoed credential is
+// matched with. Wide on purpose: a bearer token may be standard
+// base64, which carries "+", "/" and "=" padding, as well as the
+// base64url and dotted JWT forms. A class that stopped at
+// [A-Za-z0-9_-.] left `Bearer +Abc123/def==` untouched — the leading
+// "+" alone was enough to end the match.
+const echoedValueChars = `[A-Za-z0-9_\-\.\+/=~]+`
+
 // secretEchoPattern strips strings that look like API keys echoed back
 // from an upstream's error response. Some gateways include the request
 // headers in 4xx bodies; without this, a 401 "live_error" could leak
 // the caller's bearer token into the dashboard.
-var secretEchoPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9_\-\.]+|x-api-key[:=]\s*[A-Za-z0-9_\-\.]+|api-key[:=]\s*[A-Za-z0-9_\-\.]+)`)
+var secretEchoPattern = regexp.MustCompile(`(?i)(sk-` + echoedValueChars +
+	`|Bearer\s+` + echoedValueChars +
+	`|x-api-key[:=]\s*` + echoedValueChars +
+	`|api-key[:=]\s*` + echoedValueChars + `)`)
 
 // quotedSecretEchoPattern catches the same echoed headers when the
 // upstream renders them as JSON rather than as a header line —

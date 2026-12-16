@@ -172,3 +172,32 @@ func TestSanitizeErrorBody_RedactsEveryValueInAHeaderArray(t *testing.T) {
 		}
 	}
 }
+
+// TestSanitizeErrorBody_MasksABase64BearerToken covers the alphabet a
+// bearer token actually uses. Standard base64 carries "+", "/" and "="
+// padding, and a class that stopped at word characters ended the match
+// on the first of them — leaving the token in the string it was meant
+// to be removed from.
+func TestSanitizeErrorBody_MasksABase64BearerToken(t *testing.T) {
+	cases := []struct {
+		name  string
+		body  string
+		token string
+	}{
+		{"base64_with_plus_and_padding", "upstream rejected: Authorization: Bearer +Abc123/def==", "+Abc123/def=="},
+		{"base64_padding_only", `{"headers":{"authorization":"Bearer YWJjZGVmZ2hpamts=="}}`, "YWJjZGVmZ2hpamts=="},
+		{"api_key_header_line_padded", "api-key: YWJjZGVmZ2hpamts==", "YWJjZGVmZ2hpamts=="},
+		{"jwt", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc-_123", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc-_123"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := SanitizeErrorBody([]byte(c.body), 0)
+			if strings.Contains(got, c.token) {
+				t.Errorf("token survived sanitization: %q", got)
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("want the token masked, got %q", got)
+			}
+		})
+	}
+}
