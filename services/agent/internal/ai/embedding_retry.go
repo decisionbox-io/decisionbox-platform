@@ -183,9 +183,16 @@ func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 		// the work after it for nothing. Giving up here instead leaves
 		// the caller with the provider's error and whatever time it had
 		// left, which is what it would have had before this retry
-		// existed. The previous attempt's duration is the estimate for
-		// the next one; a context with no deadline is not bounded at
-		// all and always retries.
+		// existed. A context with no deadline is not bounded at all
+		// and always retries.
+		//
+		// The previous attempt's duration is an estimate, not a bound:
+		// a failure that returns instantly and a retry that then hangs
+		// slip through it. Nothing here can bound that, because the
+		// FIRST attempt takes the caller's whole context too — which is
+		// the shape of the problem and why bounding a best-effort
+		// embedding against a shared deadline belongs with the caller
+		// that owns the deadline. Issue #666.
 		if !fitsBeforeDeadline(ctx, spent+backoff) {
 			status, size := errorFactsForLog(err)
 			logger.WithFields(logger.Fields{
