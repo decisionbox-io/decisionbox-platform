@@ -201,3 +201,72 @@ func TestSanitizeErrorBody_MasksABase64BearerToken(t *testing.T) {
 		})
 	}
 }
+
+// TestSanitizeErrorBody_RespectsJSONStringBoundaries covers the
+// delimiters that can appear INSIDE a value. Matching "everything up
+// to the next ]" ended an array early at a bracket in the first value
+// and left the ones after it in the clear; matching "everything up to
+// the next quote" ended a string early at an escaped quote.
+func TestSanitizeErrorBody_RespectsJSONStringBoundaries(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	cases := []struct {
+		name string
+		body string
+		keep string
+	}{
+		{
+			"bracket_in_the_first_array_value",
+			`{"Api-Key":["[REDACTED]","` + secret + `"],"Content-Type":["application/json"]}`,
+			"Content-Type",
+		},
+		{
+			"bracket_inside_a_value",
+			`{"Api-Key":["a]b","` + secret + `"],"Content-Type":["application/json"]}`,
+			"Content-Type",
+		},
+		{
+			"escaped_quote_in_a_scalar_value",
+			`{"api-key":"ab\"` + secret + `","error":"unauthorized"}`,
+			"unauthorized",
+		},
+		{
+			"escaped_quote_in_an_array_value",
+			`{"api-key":["ab\"` + secret + `"],"error":"unauthorized"}`,
+			"unauthorized",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := SanitizeErrorBody([]byte(c.body), 0)
+			if strings.Contains(got, secret) {
+				t.Errorf("credential survived sanitization: %q", got)
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("want the value masked, got %q", got)
+			}
+			if c.keep != "" && !strings.Contains(got, c.keep) {
+				t.Errorf("want %q to survive, got %q", c.keep, got)
+			}
+			// Every clip through the value must leave nothing usable.
+			for cut := len(c.body); cut > strings.Index(c.body, ":")+1; cut-- {
+				if clipped := SanitizeErrorBody([]byte(c.body[:cut]), 0); strings.Contains(clipped, secret[:8]) {
+					t.Fatalf("cut at %d left a prefix of the credential: %q", cut, clipped)
+				}
+			}
+		})
+	}
+}
+
+// TestSanitizeErrorBody_StopsAtAnEscapedBackslash pins the other half
+// of escape handling: a value ending in an escaped backslash ends
+// there, so the mask must not run on and swallow the fields after it.
+// The pair of cases matters — an atom that mishandles escapes either
+// stops too early (leaking) or too late (eating the diagnostic).
+func TestSanitizeErrorBody_StopsAtAnEscapedBackslash(t *testing.T) {
+	got := SanitizeErrorBody([]byte(`{"api-key":"ab\\","next":"keep-me"}`), 0)
+	want := `{"api-key":"[REDACTED]","next":"keep-me"}`
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

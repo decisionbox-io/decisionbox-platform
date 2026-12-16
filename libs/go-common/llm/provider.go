@@ -349,21 +349,34 @@ var secretEchoPattern = regexp.MustCompile(`(?i)(sk-` + echoedValueChars +
 // http.Header is a map[string][]string, so a gateway that echoes the
 // request as JSON echoes the header map as Go holds it, and a header
 // carrying two values — `{"Api-Key":["first","…"]}` — would otherwise
-// have had only the first masked. One alternative covers the array
-// whatever its arity, the other the plain string.
+// have had only the first masked. Which of a header's values is the
+// live credential is not something a sanitizer can know.
 //
-// Both closing delimiters are optional because a body is often clipped
-// before it reaches here, and a value cut mid-token would otherwise
-// match nothing and travel on as a partial key. The replacement is
-// always a closed string, so a clipped snippet still reads as the JSON
-// it came from, an array rendered as the string "[REDACTED]".
+// The value is matched as JSON strings rather than as "everything up
+// to the next delimiter", because a delimiter can appear INSIDE one: a
+// value containing "]" ended an array match early and left the values
+// after it in the clear, and an escaped quote ended a string match
+// early. jsonStringAtom is the standard idiom for one JSON string with
+// its escapes, and the array alternative is a sequence of those.
 //
-// Best-effort by nature: this masks the shapes an upstream has been
-// seen to echo, and a shape nobody has thought of is not caught — a
-// credential nested in an object under one of these names, say. The
-// structural fix is a provider not quoting a raw upstream body into an
-// error at all, which is issue #665.
-var quotedSecretEchoPattern = regexp.MustCompile(`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*)(?:\[[^\]]*\]?|"[^"]*"?)`)
+// Both closing delimiters are optional, and so is the atom's own
+// closing quote, because a body is often clipped before it reaches
+// here and a value cut mid-token would otherwise match nothing and
+// travel on as a partial key. The replacement is always a closed
+// string, so a clipped snippet still reads as the JSON it came from,
+// an array rendered as the string "[REDACTED]".
+//
+// Best-effort even so: this masks a credential that appears as the
+// value of a header it recognises by name, in JSON or as a header
+// line. A credential nested further — inside an object under one of
+// these names, in XML, in form encoding — needs its own pattern, and
+// what closes the class instead is a provider not quoting a raw
+// upstream body into an error at all, which is issue #665.
+const jsonStringAtom = `"[^"\\]*(?:\\.[^"\\]*)*"?`
+
+var quotedSecretEchoPattern = regexp.MustCompile(
+	`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*)` +
+		`(?:\[\s*(?:` + jsonStringAtom + `\s*,?\s*)*\]?|` + jsonStringAtom + `)`)
 
 // SanitizeErrorBody trims whitespace, truncates to maxLen runes, and
 // masks sequences that look like API keys or Authorization headers so
