@@ -2,7 +2,9 @@ package ai
 
 import (
 	"context"
+	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/decisionbox-io/decisionbox/libs/go-common/config"
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
@@ -80,6 +82,22 @@ const DefaultEmbeddingRetryBaseBackoff = 2 * time.Second
 // LLM_RETRY_MAX_ATTEMPTS. Set to 1 to disable retries entirely
 // (initial attempt only).
 const EmbeddingRetryMaxAttemptsEnv = "EMBEDDING_RETRY_MAX_ATTEMPTS"
+
+// maxLoggedErrorBytes bounds the provider error quoted in the retry
+// warning. Not housekeeping: several embedding providers put the raw
+// response body in the error (openai/provider.go reads up to 40 MiB
+// before quoting it), which a gateway returning an HTML page makes
+// large and a transient 5xx makes likely — and the subprocess runner
+// reads agent stderr with a bufio.Scanner capped at 512 KiB per line,
+// so one oversized log line stops the pump, fills the pipe and blocks
+// the next write the agent makes, past any context. 2 KiB keeps a
+// real diagnostic and the line far below that cap. The error RETURNED
+// to the caller is never touched.
+//
+// The providers themselves are left alone: six of them quote an
+// unbounded body into the error, and the phase warnings that already
+// log it in full predate this retry — issue #665, not this change.
+const maxLoggedErrorBytes = 2048
 
 // retryingEmbedder decorates a goembedding.Provider with the
 // retry above. Everything but Embed delegates untouched.
@@ -169,7 +187,7 @@ func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 			"max":        r.maxAttempts,
 			"backoff_ms": backoff.Milliseconds(),
 			"texts":      len(texts),
-			"error":      err.Error(),
+			"error":      boundedErrorForLog(err),
 		}).Warn("Embedding call failed; retrying")
 
 		timer := time.NewTimer(backoff)
@@ -187,6 +205,26 @@ func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 	}
 
 	return nil, lastErr
+}
+
+// boundedErrorForLog renders err for a log field, clipped to
+// maxLoggedErrorBytes and cut back to a rune boundary so the line
+// stays valid UTF-8 whatever the provider quoted into it. The count
+// of dropped bytes is kept, because "the body was enormous" is itself
+// the diagnostic when a gateway answers with a page instead of JSON.
+func boundedErrorForLog(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if len(msg) <= maxLoggedErrorBytes {
+		return msg
+	}
+	cut := maxLoggedErrorBytes
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s… (%d bytes truncated)", msg[:cut], len(msg)-cut)
 }
 
 // Dimensions passes through — it reports the model's vector width

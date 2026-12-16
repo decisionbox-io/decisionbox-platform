@@ -3,9 +3,12 @@ package ai
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
 )
@@ -294,4 +297,61 @@ func TestWithEmbeddingRetry_HonoursEnvBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBoundedErrorForLog pins that the retry warning can't carry an
+// unbounded provider error. Several embedding providers quote the raw
+// response body into the error (openai reads up to 40 MiB before
+// quoting it), and the subprocess runner reads agent stderr with a
+// 512 KiB-per-line scanner: one oversized line stops that pump and the
+// agent blocks on its next write, past any context.
+func TestBoundedErrorForLog(t *testing.T) {
+	t.Run("nil", func(t *testing.T) {
+		if got := boundedErrorForLog(nil); got != "" {
+			t.Errorf("got %q, want empty", got)
+		}
+	})
+
+	t.Run("short_error_untouched", func(t *testing.T) {
+		err := errors.New("openai embedding: API error (HTTP 502)")
+		if got := boundedErrorForLog(err); got != err.Error() {
+			t.Errorf("got %q, want %q", got, err.Error())
+		}
+	})
+
+	t.Run("large_body_clipped", func(t *testing.T) {
+		body := strings.Repeat("<html>gateway</html>", 1<<16) // ~1.3 MB
+		err := fmt.Errorf("openai embedding: API error (HTTP 502): %s", body)
+		got := boundedErrorForLog(err)
+		if len(got) > maxLoggedErrorBytes+64 {
+			t.Errorf("logged error is %d bytes, want at most ~%d", len(got), maxLoggedErrorBytes)
+		}
+		if !strings.HasPrefix(got, "openai embedding: API error (HTTP 502): <html>") {
+			t.Errorf("the start of the message must survive; got %q", got[:60])
+		}
+		if !strings.Contains(got, "bytes truncated") {
+			t.Errorf("the dropped size must be reported; got the tail %q", got[len(got)-40:])
+		}
+	})
+
+	t.Run("clips_on_a_rune_boundary", func(t *testing.T) {
+		// A multi-byte rune straddling the cut must not be halved —
+		// zap would then emit an invalid UTF-8 log line.
+		err := errors.New(strings.Repeat("é", maxLoggedErrorBytes))
+		got := boundedErrorForLog(err)
+		if !utf8.ValidString(got) {
+			t.Errorf("clipped message is not valid UTF-8: %q", got[maxLoggedErrorBytes-4:])
+		}
+	})
+
+	t.Run("returned_error_is_not_truncated", func(t *testing.T) {
+		// The clip is for the log field only: a caller that logs the
+		// returned error itself still gets the provider's full text.
+		sentinel := fmt.Errorf("openai embedding: %s", strings.Repeat("x", maxLoggedErrorBytes*2))
+		inner := &retryFakeEmbedder{scripted: []embedScript{{err: sentinel}}}
+		_, err := fastRetryEmbedder(inner, 2).Embed(context.Background(), []string{"a"})
+		if err == nil || err.Error() != sentinel.Error() {
+			t.Error("the error returned to the caller must be the provider's own, in full")
+		}
+	})
 }
