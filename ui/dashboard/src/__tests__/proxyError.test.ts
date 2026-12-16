@@ -10,7 +10,7 @@
 import http from 'node:http';
 import { NextRequest } from 'next/server';
 import { proxyApiRequest } from '@/lib/apiProxy';
-import { isDecodedTransferCoding } from '@/lib/proxyRequest';
+import { isDecodedTransferCoding, stripHopByHopHeaders } from '@/lib/proxyRequest';
 import {
   PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING,
   PROXY_ERROR_CODE_INCOMPLETE_BODY,
@@ -257,6 +257,11 @@ describe('the /api/* proxy', () => {
     const raw = await response.text();
 
     expect(consoleError).toHaveBeenCalled();
+    // The transport code is in the log line's own arguments, not left on the
+    // error's non-enumerable `cause` — some runtimes' console formatters drop
+    // that, printing `Error: fetch failed` with no ECONNREFUSED in sight, and
+    // then this line cannot tell a refused connection from a short body.
+    expect(consoleError.mock.calls[0]).toContain('ECONNREFUSED');
     // The API's address is cluster-internal; it belongs in the pod log and
     // nowhere in a response to a browser.
     expect(raw).not.toContain(String(port));
@@ -310,6 +315,45 @@ describe('the /api/* proxy', () => {
     expect(response.status).toBe(200);
     expect(body).toEqual({ data: { ok: true } });
     expect(api.bodyBytes()).toBe(32);
+  });
+});
+
+describe('stripHopByHopHeaders', () => {
+  it('drops the fixed set and whatever Connection nominates', () => {
+    const headers = new Headers({
+      'content-type': 'application/json',
+      authorization: 'Bearer t',
+      connection: 'keep-alive, X-Custom-Hop',
+      'keep-alive': 'timeout=5, max=100',
+      te: 'trailers',
+      trailer: 'Expires',
+      upgrade: 'websocket',
+      expect: '100-continue',
+      'transfer-encoding': 'chunked',
+      'x-custom-hop': 'ends here',
+    });
+
+    stripHopByHopHeaders(headers);
+
+    for (const gone of [
+      'connection', 'keep-alive', 'te', 'trailer', 'upgrade', 'expect',
+      'transfer-encoding',
+      // Connection named this one, so it ends at this hop too.
+      'x-custom-hop',
+    ]) {
+      expect(headers.get(gone)).toBeNull();
+    }
+    // End-to-end headers are untouched: the proxy forwards the request, not a
+    // sanitised shadow of it.
+    expect(headers.get('content-type')).toBe('application/json');
+    expect(headers.get('authorization')).toBe('Bearer t');
+  });
+
+  it('is a no-op on a request that names no hop-by-hop headers', () => {
+    const headers = new Headers({ 'content-type': 'application/json', cookie: 'a=1' });
+    stripHopByHopHeaders(headers);
+    expect(headers.get('content-type')).toBe('application/json');
+    expect(headers.get('cookie')).toBe('a=1');
   });
 });
 

@@ -11,7 +11,7 @@ import {
   unsupportedTransferCodingResponse,
 } from '@/lib/proxyError';
 import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
-import { isDecodedTransferCoding } from '@/lib/proxyRequest';
+import { isDecodedTransferCoding, stripHopByHopHeaders } from '@/lib/proxyRequest';
 
 // Server-side proxy for /api/*, called by the middleware. Reads API_URL at
 // request time (not build time) so the browser never talks to the API
@@ -101,9 +101,7 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
     const { status, body } = unsupportedTransferCodingResponse();
     return NextResponse.json(body, { status });
   }
-  for (const hopByHop of ['expect', 'transfer-encoding', 'keep-alive', 'upgrade']) {
-    headers.delete(hopByHop);
-  }
+  stripHopByHopHeaders(headers);
   // undici's HeadersInit / BodyInit types are nominally distinct from the
   // global lib.dom equivalents even though they accept the same runtime
   // values. The casts narrow the type mismatch only — we pass the `Headers`
@@ -147,8 +145,20 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
     // verbatim, newlines included, so this is not what would stop a forged
     // entry. What does is that `nextUrl.pathname` arrives percent-encoded and
     // the URL parser drops a raw CR/LF outright, so neither can reach here.
-    console.error('API proxy %s %s failed:', request.method, pathname, err);
     const { status, body } = proxyErrorResponse(err);
+    // The transport code goes in the line itself, not left to the formatter to
+    // dig out of the error: a rejected fetch carries it on a non-enumerable
+    // `cause`, which the Edge runtime's console formatter drops entirely —
+    // printing `Error: fetch failed` and a stack, with no ECONNREFUSED in
+    // sight. Without it the one record of why a proxied request failed cannot
+    // tell a refused connection from a body that did not match its length.
+    console.error(
+      'API proxy %s %s failed (%s):',
+      request.method,
+      pathname,
+      body.details ?? body.code,
+      err,
+    );
     return NextResponse.json(body, { status });
   }
 
