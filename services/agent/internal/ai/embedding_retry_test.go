@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
 )
@@ -299,149 +298,6 @@ func TestWithEmbeddingRetry_HonoursEnvBudget(t *testing.T) {
 	}
 }
 
-// TestBoundedErrorForLog pins that the retry warning can't carry an
-// unbounded provider error. Several embedding providers quote the raw
-// response body into the error (openai reads up to 40 MiB before
-// quoting it), and the subprocess runner reads agent stderr with a
-// 512 KiB-per-line scanner: one oversized line stops that pump and the
-// agent blocks on its next write, past any context.
-func TestBoundedErrorForLog(t *testing.T) {
-	t.Run("nil", func(t *testing.T) {
-		if got := boundedErrorForLog(nil); got != "" {
-			t.Errorf("got %q, want empty", got)
-		}
-	})
-
-	t.Run("short_error_untouched", func(t *testing.T) {
-		err := errors.New("openai embedding: API error (HTTP 502)")
-		if got := boundedErrorForLog(err); got != err.Error() {
-			t.Errorf("got %q, want %q", got, err.Error())
-		}
-	})
-
-	t.Run("large_body_clipped", func(t *testing.T) {
-		body := strings.Repeat("<html>gateway</html>", 1<<16) // ~1.3 MB
-		err := fmt.Errorf("openai embedding: API error (HTTP 502): %s", body)
-		got := boundedErrorForLog(err)
-		if len(got) > maxLoggedErrorBytes+64 {
-			t.Errorf("logged error is %d bytes, want at most ~%d", len(got), maxLoggedErrorBytes)
-		}
-		if !strings.HasPrefix(got, "openai embedding: API error (HTTP 502): <html>") {
-			t.Errorf("the start of the message must survive; got %q", got[:60])
-		}
-		if !strings.Contains(got, "bytes truncated") {
-			t.Errorf("the dropped size must be reported; got the tail %q", got[len(got)-40:])
-		}
-	})
-
-	t.Run("clips_on_a_rune_boundary", func(t *testing.T) {
-		// A multi-byte rune straddling the cut must not be halved — zap
-		// would then emit an invalid UTF-8 log line. The rune is three
-		// bytes and maxLoggedErrorBytes is not a multiple of three, so
-		// the cut lands INSIDE a character: with the boundary walk-back
-		// removed this case fails, which a two-byte rune would not do.
-		if maxLoggedErrorBytes%3 == 0 {
-			t.Fatalf("maxLoggedErrorBytes (%d) is a multiple of 3, so this case no longer splits a rune", maxLoggedErrorBytes)
-		}
-		err := errors.New(strings.Repeat("€", maxLoggedErrorBytes))
-		got := boundedErrorForLog(err)
-		if !utf8.ValidString(got) {
-			t.Errorf("clipped message is not valid UTF-8: %q", got)
-		}
-		head, _, _ := strings.Cut(got, "…")
-		if len(head) >= maxLoggedErrorBytes {
-			t.Errorf("kept %d bytes, want fewer than %d — the cut was not walked back to a boundary", len(head), maxLoggedErrorBytes)
-		}
-		if len(head)%3 != 0 {
-			t.Errorf("kept %d bytes, which is not a whole number of 3-byte runes", len(head))
-		}
-	})
-
-	t.Run("masks_an_echoed_credential", func(t *testing.T) {
-		// Some gateways echo the request headers into a 4xx body and the
-		// providers quote that body verbatim, so the logged field must
-		// not carry a bearer token — the runner tails agent logs into
-		// the dashboard.
-		err := errors.New(`litellm embedding: API error (HTTP 401): {"request":{"headers":{"authorization":"Bearer sk-live-abcdef0123456789"}}}`)
-		got := boundedErrorForLog(err)
-		if strings.Contains(got, "sk-live-abcdef0123456789") {
-			t.Errorf("the logged field still carries the credential: %q", got)
-		}
-		if !strings.Contains(got, "[REDACTED]") {
-			t.Errorf("want the credential masked, got %q", got)
-		}
-		if !strings.Contains(got, "HTTP 401") {
-			t.Errorf("masking must leave the diagnostic intact, got %q", got)
-		}
-	})
-
-	t.Run("masks_a_credential_straddling_the_cut", func(t *testing.T) {
-		// The clip runs BEFORE the mask, so the case that decides
-		// whether that is safe is a credential the cut lands in the
-		// middle of: the part that survives must still be recognised.
-		// Each shape is positioned so the cut falls inside its value,
-		// with enough of the value past the cut that a miss would be
-		// unmistakable.
-		secret := strings.Repeat("9", 400)
-		shapes := []struct {
-			name string
-			tail string
-		}{
-			{"bearer", "authorization: Bearer " + secret},
-			{"openai_prefix", "key sk-live-" + secret},
-			{"json_api_key", `{"headers":{"api-key":"` + secret + `"}}`},
-			{"header_line", "api-key: " + secret},
-		}
-		for _, sh := range shapes {
-			t.Run(sh.name, func(t *testing.T) {
-				// Pad so the cut lands ~200 bytes into the value.
-				pad := maxLoggedErrorBytes - len(sh.tail) + 200
-				if pad < 0 {
-					t.Fatalf("shape %q is longer than the cap", sh.name)
-				}
-				err := fmt.Errorf("litellm embedding: API error (HTTP 401): %s%s",
-					strings.Repeat("x", pad), sh.tail)
-				got := boundedErrorForLog(err)
-				if strings.Contains(got, strings.Repeat("9", 16)) {
-					t.Errorf("the surviving head of the credential was not masked: %q", got[len(got)-320:])
-				}
-				if !strings.Contains(got, "[REDACTED]") {
-					t.Errorf("want the straddling credential masked, got the tail %q", got[len(got)-320:])
-				}
-			})
-		}
-	})
-
-	t.Run("clips_before_sanitizing", func(t *testing.T) {
-		// The cost of producing the line has to be bounded, not just
-		// the line: the sanitizer copies its input and runs a regex
-		// over all of it, and a provider will quote up to 40 MiB. The
-		// proxy for "the regex never saw the whole thing" is wall
-		// clock — sanitizing 40 MiB takes seconds, clipping first
-		// takes microseconds.
-		err := fmt.Errorf("openai embedding: API error (HTTP 502): %s", strings.Repeat("<html>gateway</html>", 2<<20)) // ~42 MB
-		start := time.Now()
-		got := boundedErrorForLog(err)
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Errorf("boundedErrorForLog took %v on a 42 MB error — the whole body is being processed", elapsed)
-		}
-		if len(got) > maxLoggedErrorBytes+64 {
-			t.Errorf("logged error is %d bytes, want at most ~%d", len(got), maxLoggedErrorBytes)
-		}
-	})
-
-	t.Run("returned_error_is_not_truncated", func(t *testing.T) {
-		// The clip is for the log field only: a caller that logs the
-		// returned error itself still gets the provider's full text.
-		sentinel := fmt.Errorf("openai embedding: %s", strings.Repeat("x", maxLoggedErrorBytes*2))
-		inner := &retryFakeEmbedder{scripted: []embedScript{{err: sentinel}}}
-		_, err := fastRetryEmbedder(inner, 2).Embed(context.Background(), []string{"a"})
-		if err == nil || err.Error() != sentinel.Error() {
-			t.Error("the error returned to the caller must be the provider's own, in full")
-		}
-	})
-}
-
 // TestFitsBeforeDeadline pins the predicate that decides whether
 // another attempt is affordable, deterministically — the loop test
 // below can only exercise it through real clocks.
@@ -529,4 +385,80 @@ func TestEmbeddingRetry_RetriesWhenTheBudgetIsAmple(t *testing.T) {
 	if calls := atomic.LoadInt64(&inner.calls); calls != 2 {
 		t.Errorf("embedder called %d times, want 2", calls)
 	}
+}
+
+// TestErrorFactsForLog pins what the retry warning is allowed to say
+// about a failure: a status when the provider formatted one, the
+// error's size, and no text from it at all. A provider quotes the raw
+// response body into its error — up to 40 MiB of it — so a line that
+// quoted any of that would be carrying whatever the upstream put
+// there, credentials included, on paths that previously discarded the
+// error entirely.
+func TestErrorFactsForLog(t *testing.T) {
+	t.Run("nil", func(t *testing.T) {
+		if status, size := errorFactsForLog(nil); status != 0 || size != 0 {
+			t.Errorf("got (%d, %d), want (0, 0)", status, size)
+		}
+	})
+
+	t.Run("reads_the_embedding_providers_status_shape", func(t *testing.T) {
+		for _, code := range []int{400, 401, 429, 500, 502, 503} {
+			err := fmt.Errorf("openai embedding: API error (HTTP %d): upstream said no", code)
+			status, size := errorFactsForLog(err)
+			if status != code {
+				t.Errorf("status = %d, want %d", status, code)
+			}
+			if size != len(err.Error()) {
+				t.Errorf("size = %d, want %d", size, len(err.Error()))
+			}
+		}
+	})
+
+	t.Run("transport_failure_has_no_status", func(t *testing.T) {
+		// The motivating failure: the server never answered, so the
+		// absence of a status is itself the diagnostic.
+		err := errors.New("openai embedding: failed to read response: http2: server sent GOAWAY and closed the connection")
+		if status, _ := errorFactsForLog(err); status != 0 {
+			t.Errorf("status = %d, want 0 for a transport failure", status)
+		}
+	})
+
+	t.Run("ignores_a_status_buried_in_the_body", func(t *testing.T) {
+		// Only the head is scanned, which is where a provider writes
+		// its own prefix. A number the upstream echoed deep in a body
+		// is not this error's status.
+		err := fmt.Errorf("openai embedding: failed to read response: %s(HTTP 418)", strings.Repeat("x", errorHeadBytesForStatus))
+		if status, _ := errorFactsForLog(err); status != 0 {
+			t.Errorf("status = %d, want 0 — only the head is scanned", status)
+		}
+	})
+
+	t.Run("bounded_work_on_a_huge_error", func(t *testing.T) {
+		// Bounding the scanned input is what bounds the work: this runs
+		// synchronously, before the cancellable wait, and a provider
+		// will hand over tens of megabytes.
+		err := fmt.Errorf("openai embedding: API error (HTTP 502): %s", strings.Repeat("<html>gateway</html>", 2<<20)) // ~42 MB
+		start := time.Now()
+		status, size := errorFactsForLog(err)
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Errorf("took %v on a 42 MB error — more than the head is being scanned", elapsed)
+		}
+		if status != 502 {
+			t.Errorf("status = %d, want 502", status)
+		}
+		if size != len(err.Error()) {
+			t.Errorf("size = %d, want the error's full length %d", size, len(err.Error()))
+		}
+	})
+
+	t.Run("returned_error_is_untouched", func(t *testing.T) {
+		// The caller still gets the provider's own error in full — the
+		// phase that owns the work logs it when the attempts are spent.
+		sentinel := fmt.Errorf("openai embedding: API error (HTTP 401): %s", strings.Repeat("x", 4096))
+		inner := &retryFakeEmbedder{scripted: []embedScript{{err: sentinel}}}
+		_, err := fastRetryEmbedder(inner, 2).Embed(context.Background(), []string{"a"})
+		if err == nil || err.Error() != sentinel.Error() {
+			t.Error("the error returned to the caller must be the provider's own, in full")
+		}
+	})
 }

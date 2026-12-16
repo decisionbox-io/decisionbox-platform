@@ -2,13 +2,12 @@ package ai
 
 import (
 	"context"
-	"fmt"
+	"regexp"
+	"strconv"
 	"time"
-	"unicode/utf8"
 
 	"github.com/decisionbox-io/decisionbox/libs/go-common/config"
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
-	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	logger "github.com/decisionbox-io/decisionbox/services/agent/internal/log"
 )
 
@@ -86,23 +85,6 @@ const DefaultEmbeddingRetryBaseBackoff = 2 * time.Second
 // LLM_RETRY_MAX_ATTEMPTS. Set to 1 to disable retries entirely
 // (initial attempt only).
 const EmbeddingRetryMaxAttemptsEnv = "EMBEDDING_RETRY_MAX_ATTEMPTS"
-
-// maxLoggedErrorBytes bounds the provider error quoted in the retry
-// warning. Not housekeeping: several embedding providers put the raw
-// response body in the error (openai/provider.go reads up to 40 MiB
-// before quoting it), which a gateway returning an HTML page makes
-// large and a transient 5xx makes likely — and the subprocess runner
-// reads agent stderr with a bufio.Scanner capped at 512 KiB per line,
-// so one oversized log line stops the pump, fills the pipe and blocks
-// the next write the agent makes, past any context. 2 KiB keeps a
-// real diagnostic and the line far below that cap. The error RETURNED
-// to the caller is never touched.
-//
-// The providers themselves are left alone: six of them quote an
-// unbounded, unredacted body into the error, and the phase warnings
-// that already log it in full predate this retry — issue #665, not
-// this change.
-const maxLoggedErrorBytes = 2048
 
 // retryingEmbedder decorates a goembedding.Provider with the
 // retry above. Everything but Embed delegates untouched.
@@ -204,22 +186,26 @@ func (r *retryingEmbedder) Embed(ctx context.Context, texts []string) ([][]float
 		// the next one; a context with no deadline is not bounded at
 		// all and always retries.
 		if !fitsBeforeDeadline(ctx, spent+backoff) {
+			status, size := errorFactsForLog(err)
 			logger.WithFields(logger.Fields{
-				"attempt":   attempt,
-				"max":       r.maxAttempts,
-				"needed_ms": (spent + backoff).Milliseconds(),
-				"texts":     len(texts),
-				"error":     boundedErrorForLog(err),
+				"attempt":     attempt,
+				"max":         r.maxAttempts,
+				"needed_ms":   (spent + backoff).Milliseconds(),
+				"texts":       len(texts),
+				"http_status": status,
+				"error_bytes": size,
 			}).Warn("Embedding call failed; not enough budget left for another attempt")
 			break
 		}
 
+		status, size := errorFactsForLog(err)
 		logger.WithFields(logger.Fields{
-			"attempt":    attempt,
-			"max":        r.maxAttempts,
-			"backoff_ms": backoff.Milliseconds(),
-			"texts":      len(texts),
-			"error":      boundedErrorForLog(err),
+			"attempt":     attempt,
+			"max":         r.maxAttempts,
+			"backoff_ms":  backoff.Milliseconds(),
+			"texts":       len(texts),
+			"http_status": status,
+			"error_bytes": size,
 		}).Warn("Embedding call failed; retrying")
 
 		timer := time.NewTimer(backoff)
@@ -250,48 +236,72 @@ func fitsBeforeDeadline(ctx context.Context, need time.Duration) bool {
 	return time.Until(deadline) > need
 }
 
-// boundedErrorForLog renders err for a log field: clipped to
-// maxLoggedErrorBytes at a rune boundary, then masked for credentials
-// through the shared gollm.SanitizeErrorBody. The count of dropped
-// bytes is kept, because "the body was enormous" is itself the
-// diagnostic when a gateway answers with a page instead of JSON.
+// The retry warning deliberately carries NO text from the error, only
+// facts about it: the HTTP status, when the provider formatted one,
+// and the error's size.
 //
-// Clipping comes FIRST so the work is bounded too, not just the
-// output. The sanitizer copies its input and runs a regex over all of
-// it; against the 40 MiB an embedding provider will quote that is tens
-// of millions of bytes of allocation and seconds of CPU, spent
-// synchronously before the cancellable wait, on a log line nobody may
-// even have enabled.
+// That is a decision about what this layer can promise rather than a
+// style choice. Several embedding providers quote the raw response
+// body into the error — openai/provider.go reads up to 40 MiB under an
+// io.LimitReader before formatting it — and a gateway answering a
+// transient 5xx with a page, or echoing the request it rejected, puts
+// upstream-controlled bytes in that body. Masking them is pattern
+// work, and pattern work over an arbitrary body has no end: a review
+// of this file walked an echoed credential through a header line, a
+// JSON string, a marshalled header array, a multi-valued array and a
+// base64 alphabet, and the next encoding is always available. Logging
+// no body closes the question instead of narrowing it.
 //
-// Clipping first is safe for exactly this pattern family, which is why
-// the order can be chosen on cost. Every credential it matches is
-// introduced by a marker that precedes it ("sk-", "Bearer ",
-// `"api-key":`), and the clip keeps a PREFIX — so a key inside the
-// kept text keeps its marker, and a key straddling the cut keeps its
-// marker plus a head the pattern still matches, since each alternative
-// matches one or more value characters rather than a whole token. What
-// the cut can remove is value characters, never the marker that makes
-// them recognisable. Pinned by TestBoundedErrorForLog.
+// Nothing is lost where it matters. The error is returned to the
+// caller untouched, so the phase that owns the work still logs it in
+// full when the attempts are spent — which is the case that costs a
+// phase its work and the one #572 is about. What this line drops is a
+// reason string for a transient that was absorbed, on paths that
+// either log the same error anyway or, like ask-serve's router
+// (askserve/router.go:61), discard it entirely.
 //
-// The error returned to the caller is untouched, so each phase's own
-// warning still carries the provider's text as it does today.
-func boundedErrorForLog(err error) string {
+// Two integers answer most of what an operator asks of a retry line.
+// A status says the server answered and how; its absence says the
+// connection failed before it did, which is the shape of the GOAWAY
+// that motivated all this.
+
+// embeddingHTTPStatusRegex matches the status as the embedding
+// providers format it — "(HTTP 502)" — which is their own shape,
+// different from the "status NNN" / "(NNN)" the LLM providers use and
+// that extractHTTPStatus reads. Kept separate rather than widening
+// that one: it feeds the LLM retry's classifier, where matching a new
+// shape would change which Chat errors retry.
+var embeddingHTTPStatusRegex = regexp.MustCompile(`\(HTTP (\d{3})\)`)
+
+// errorFactsForLog returns what can be said about err without quoting
+// any of it: the HTTP status the provider formatted (0 when it did
+// not, which is itself the signal that the connection failed rather
+// than the server answering) and the error's size in bytes.
+//
+// The status is read from the head of the message only. A provider
+// writes its own prefix first and appends any body after it, so the
+// status is always within the first few hundred bytes — and bounding
+// the input bounds the work, which matters when the body can be 40 MiB
+// and this runs before the cancellable wait.
+func errorFactsForLog(err error) (status, size int) {
 	if err == nil {
-		return ""
+		return 0, 0
 	}
 	msg := err.Error()
-	if len(msg) <= maxLoggedErrorBytes {
-		return gollm.SanitizeErrorBody([]byte(msg), 0)
+	head := msg
+	if len(head) > errorHeadBytesForStatus {
+		head = head[:errorHeadBytesForStatus]
 	}
-	cut := maxLoggedErrorBytes
-	for cut > 0 && !utf8.RuneStart(msg[cut]) {
-		cut--
+	if m := embeddingHTTPStatusRegex.FindStringSubmatch(head); len(m) == 2 {
+		status, _ = strconv.Atoi(m[1])
 	}
-	// maxLen 0: the clip above already bounded it, and a second cut
-	// inside the sanitizer would not respect the rune boundary.
-	return fmt.Sprintf("%s… (%d bytes truncated)",
-		gollm.SanitizeErrorBody([]byte(msg[:cut]), 0), len(msg)-cut)
+	return status, len(msg)
 }
+
+// errorHeadBytesForStatus bounds how much of an error is scanned for a
+// status code. Generous next to any provider prefix, trivial next to
+// the body one of them can carry.
+const errorHeadBytesForStatus = 512
 
 // Dimensions passes through — it reports the model's vector width
 // from local configuration and makes no call.
