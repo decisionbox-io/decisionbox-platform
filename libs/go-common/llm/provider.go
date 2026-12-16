@@ -112,6 +112,16 @@ type ResponseFormat struct {
 	// false and every key required). Providers that cannot honour strict
 	// simply treat it as best-effort.
 	Strict bool
+
+	// Prose marks a format whose string fields carry long, multi-line
+	// Markdown (discovery insight and recommendation descriptions). A
+	// provider whose schema mode is enforced decoding sends JSON mode with
+	// the schema as instructions instead: under Gemini's enforced
+	// responseJsonSchema, Gemini 4 Carbon wrote those descriptions as one
+	// paragraph with no line breaks, while JSON mode with the same schema
+	// in the system instruction kept the headings, lists and tables the
+	// prompt asks for. Providers without enforced decoding ignore it.
+	Prose bool
 }
 
 // ReasoningEffort* are the documented values for
@@ -204,6 +214,15 @@ type ToolCall struct {
 	ID    string
 	Name  string
 	Input map[string]interface{}
+
+	// Signature is an opaque token some providers attach to a call and
+	// require back, unchanged, when the call is replayed in the next
+	// request's history: Gemini 3 and later reject a turn whose function
+	// call lost its thought signature. Callers never read it; copying
+	// ChatResponse.ToolCalls into Message.ToolCalls verbatim (which every
+	// tool loop already does) is all it takes. Empty on providers that
+	// have no such token.
+	Signature string
 }
 
 // ToolResult carries the output of executing a tool. Content is a plain

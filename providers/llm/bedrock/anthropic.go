@@ -32,7 +32,7 @@ func (p *BedrockProvider) chatAnthropic(ctx context.Context, req gollm.ChatReque
 		req = gollm.RelaxForcedToolChoice(req)
 	}
 
-	messages, err := buildAnthropicMessages(req.Messages)
+	messages, err := anthropicwire.Messages(req.Messages)
 	if err != nil {
 		return nil, fmt.Errorf("bedrock/anthropic: %w", err)
 	}
@@ -60,7 +60,7 @@ func (p *BedrockProvider) chatAnthropic(ctx context.Context, req gollm.ChatReque
 	}
 
 	if len(req.Tools) > 0 {
-		body["tools"] = buildAnthropicTools(req.Tools)
+		body["tools"] = anthropicwire.Tools(req.Tools)
 	}
 	// The synthetic structured-output tool asks for a single object, so
 	// parallel tool use is disabled on it (DisableParallelToolUse).
@@ -146,77 +146,4 @@ func (p *BedrockProvider) chatAnthropic(ctx context.Context, req gollm.ChatReque
 		return nil, fmt.Errorf("bedrock/anthropic: %w", err)
 	}
 	return resp, nil
-}
-
-// buildAnthropicMessages translates the neutral Message shape into
-// Anthropic's content-block format. Simple text messages stay as a
-// {role, content: "text"} pair; tool-result messages expand into a
-// content-array with tool_result blocks; and assistant messages with
-// ToolCalls populated are echoed back as tool_use content blocks so
-// Anthropic can correlate the next turn's tool_result.tool_use_id.
-func buildAnthropicMessages(msgs []gollm.Message) ([]map[string]interface{}, error) {
-	out := make([]map[string]interface{}, 0, len(msgs))
-	for _, m := range msgs {
-		if len(m.ToolResults) > 0 {
-			if m.Role != "user" {
-				return nil, fmt.Errorf("tool_results may only accompany role=user, got %q", m.Role)
-			}
-			blocks := make([]map[string]interface{}, 0, len(m.ToolResults)+1)
-			for _, r := range m.ToolResults {
-				b := map[string]interface{}{
-					"type":        "tool_result",
-					"tool_use_id": r.CallID,
-					"content":     anthropicwire.ToolResultContent(r),
-				}
-				if r.IsError {
-					b["is_error"] = true
-				}
-				blocks = append(blocks, b)
-			}
-			if m.Content != "" {
-				blocks = append(blocks, map[string]interface{}{"type": "text", "text": m.Content})
-			}
-			out = append(out, map[string]interface{}{"role": m.Role, "content": blocks})
-			continue
-		}
-
-		if len(m.ToolCalls) > 0 {
-			if m.Role != "assistant" {
-				return nil, fmt.Errorf("tool_calls may only accompany role=assistant, got %q", m.Role)
-			}
-			blocks := make([]map[string]interface{}, 0, len(m.ToolCalls)+1)
-			if m.Content != "" {
-				blocks = append(blocks, map[string]interface{}{"type": "text", "text": m.Content})
-			}
-			for _, call := range m.ToolCalls {
-				input := call.Input
-				if input == nil {
-					input = map[string]interface{}{}
-				}
-				blocks = append(blocks, map[string]interface{}{
-					"type":  "tool_use",
-					"id":    call.ID,
-					"name":  call.Name,
-					"input": input,
-				})
-			}
-			out = append(out, map[string]interface{}{"role": m.Role, "content": blocks})
-			continue
-		}
-
-		out = append(out, map[string]interface{}{"role": m.Role, "content": m.Content})
-	}
-	return out, nil
-}
-
-func buildAnthropicTools(tools []gollm.ToolDefinition) []map[string]interface{} {
-	out := make([]map[string]interface{}, len(tools))
-	for i, t := range tools {
-		out[i] = map[string]interface{}{
-			"name":         t.Name,
-			"description":  t.Description,
-			"input_schema": t.InputSchema,
-		}
-	}
-	return out
 }

@@ -1,30 +1,14 @@
 package vertexai
 
 import (
-	"context"
-	"errors"
 	"testing"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 )
 
-// The Gemini and Claude paths on Vertex carry no tool results, so images on
-// one are refused, never dropped.
-func TestChat_ToolResultImages_RejectedOnNativeWires(t *testing.T) {
-	msg := gollm.Message{Role: "user", ToolResults: []gollm.ToolResult{{
-		CallID: "c1",
-		Images: []gollm.Image{{MediaType: "image/png", Data: []byte("x")}},
-	}}}
-	for _, model := range []string{"gemini-2.5-pro", "claude-sonnet-4-6"} {
-		_, err := newTestProvider("http://unused", model).Chat(context.Background(), gollm.ChatRequest{
-			Messages: []gollm.Message{msg},
-		})
-		if !errors.Is(err, gollm.ErrToolsNotSupported) {
-			t.Errorf("%s: err = %v, want ErrToolsNotSupported", model, err)
-		}
-	}
-}
-
+// Claude takes images on a tool result on every row (as on Bedrock), Gemini
+// from version 3 on (images inside a function response), Gemini 2.5 and the
+// MaaS rows not unless the catalog says so.
 func TestSupportsImages_VertexAI(t *testing.T) {
 	cases := []struct {
 		model string
@@ -32,8 +16,12 @@ func TestSupportsImages_VertexAI(t *testing.T) {
 		want  bool
 	}{
 		{"gemini-2.5-pro", nil, false},
-		{"claude-sonnet-4-6", nil, false},
+		{"gemini-4-carbon", nil, true},
+		{"gemini-4-neon", nil, true},
+		{"gemini-4-hydrogen", nil, true},
+		{"claude-sonnet-4-6", nil, true},
 		{"meta/llama-3.3-70b-instruct-maas", nil, false},
+		{"gemini-4-hydrogen", gollm.ProviderConfig{gollm.ImageInputKey: "false"}, false},
 		{"my-deployed-model", gollm.ProviderConfig{"endpoint_id": "123"}, false},
 		{"my-deployed-model", gollm.ProviderConfig{"endpoint_id": "123", gollm.ImageInputKey: "true"}, true},
 	}

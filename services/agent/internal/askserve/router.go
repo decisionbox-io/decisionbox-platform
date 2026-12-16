@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
+	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	commonmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
 	applog "github.com/decisionbox-io/decisionbox/services/agent/internal/log"
@@ -20,6 +21,9 @@ const (
 	// index to ground the routing decision.
 	routeRetrievalTopK = 8
 	// routeMaxOutputTokens bounds the router's reasoning output (one small JSON).
+	// A router model that thinks gets llmlayer.ThinkingHeadroom on top: on
+	// 512 alone, Gemini 4 Neon spent the whole budget thinking on a third of
+	// its routes and returned no decision.
 	routeMaxOutputTokens = 512
 )
 
@@ -206,6 +210,9 @@ func (r *runner) decideRoute(ctx context.Context, st *turnState, evidence string
 	// decision about how much JSON a route needs, and a model that accepts
 	// less rejects the call outright — which costs the turn its routing.
 	budget := routeMaxOutputTokens
+	if st.routerThinks {
+		budget += llmlayer.ThinkingHeadroom
+	}
 	if cap := st.routerOutputCap; cap > 0 && cap < budget {
 		budget = cap
 	}

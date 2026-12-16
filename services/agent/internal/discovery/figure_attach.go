@@ -40,7 +40,12 @@ func (w figureWriter) attachFigureVerdicts(insights []models.Insight, stepByID m
 		if len(ins.Figures) == 0 {
 			continue
 		}
-		verdicts := w.EvaluateFigures(ins.Figures, quantifierEvidence(*ins, stepByID))
+		evidence := quantifierEvidence(*ins, stepByID)
+		verdicts := w.EvaluateFigures(ins.Figures, evidence)
+		// Before anything reads the values: a percentage written as its fraction is
+		// restated in percent here, so the prose, the corrections and the validator all
+		// see 54.2% rather than "0.5%". See figure_fraction_percent.go.
+		ins.FigureCorrections = append(ins.FigureCorrections, w.rescaleFractionPercents(ins.Figures, verdicts, evidence)...)
 		ins.FigureVerdicts = verdicts
 		for _, v := range verdicts {
 			if v.Status != models.FigureFails {
