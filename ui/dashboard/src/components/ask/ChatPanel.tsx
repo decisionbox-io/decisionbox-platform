@@ -7,7 +7,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import CitationsFooter, { sourceHref } from '@/components/citations/CitationsFooter';
 import { CitationLink } from '@/components/citations/CitationLink';
-import { api, AskSession, SearchResultItem, SeedContext, askErrorMessage, askSessionLoadErrorMessage } from '@/lib/api';
+import { api, AskSession, SearchResultItem, SeedContext, askErrorMessage } from '@/lib/api';
 
 // ChatPanel is the single source of truth for the Ask conversation UI. It is
 // rendered full-bleed by the Ask page (showHistory) and inside the global chat
@@ -142,24 +142,9 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
         output_tokens: m.output_tokens,
         timestamp: m.created_at,
       })));
-    } catch (err) {
-      // Opening a saved conversation is a READ. This used to fall through to
-      // `handleAsk(session.title)`, which asked the model the session's title
-      // as a brand-new question — a billable call nobody requested, from a
-      // click that meant "show me what I already asked". It is also the exact
-      // duplicate the proxy's unknown-outcome message sends people here to
-      // avoid: after a lost response, following that advice on a connection
-      // that is still intermittent would ask the question again.
-      //
-      // Say it did not load, and leave re-asking to the person.
-      setSessionId(null);
-      setMessages([{
-        question: session.title,
-        answer: askSessionLoadErrorMessage(err),
-        sources: [],
-        model: '',
-        timestamp: new Date().toISOString(),
-      }]);
+    } catch {
+      startNewChat();
+      handleAsk(session.title);
     }
   };
 

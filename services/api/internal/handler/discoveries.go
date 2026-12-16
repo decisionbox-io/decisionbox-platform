@@ -190,15 +190,7 @@ func (h *DiscoveriesHandler) TriggerDiscovery(w http.ResponseWriter, r *http.Req
 		MaxSteps int      `json:"max_steps,omitempty"` // optional: override exploration steps (default 100)
 		MinSteps *int     `json:"min_steps,omitempty"` // optional: reject premature completion (default 60% of max_steps)
 	}
-	// The body is optional, but a body that is PRESENT and will not decode is
-	// not the same as no body at all. Discarding the error silently dropped
-	// `areas`, `effort` and the step budget and started a full default
-	// discovery instead — a longer and more expensive run than the caller
-	// asked for, reported as a success. See decodeOptionalJSON for what
-	// "optional" has to mean to be safe here.
-	if !decodeOptionalJSON(w, r, &body) {
-		return
-	}
+	_ = decodeJSON(r, &body) // body is optional
 
 	res, err := h.StartRun(r.Context(), discoverytrigger.Options{
 		ProjectID: projectID,

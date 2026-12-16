@@ -2,11 +2,7 @@ package handler
 
 import (
 	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
-
-	apilog "github.com/decisionbox-io/decisionbox/services/api/internal/log"
 )
 
 // APIResponse is the standard response wrapper.
@@ -59,102 +55,6 @@ func writeErrorCode(w http.ResponseWriter, status int, code, msg, details string
 func decodeJSON(r *http.Request, v interface{}) error {
 	defer r.Body.Close()
 	return json.NewDecoder(r.Body).Decode(v)
-}
-
-// optionalJSONBodyLimit bounds a body whose shape is a handful of selector
-// fields. Large enough that no legitimate caller meets it, small enough that an
-// arbitrarily long stream cannot be buffered on the way to being rejected:
-// json.Decoder reads a whole value, unknown fields included, before unmarshalling
-// it, and a chunked request declares no length for anything to check up front.
-const optionalJSONBodyLimit = 64 * 1024
-
-// decodeOptionalJSON reads exactly one JSON value from a request body that the
-// endpoint treats as optional, and answers the caller itself when it cannot.
-// Returns true when v is ready to use — including when no body was sent, which
-// leaves v at its zero value.
-//
-// Written once because getting it right takes more than one line and two
-// handlers were getting it wrong in different ways:
-//
-//   - A body that is PRESENT and will not parse is not an absent body. Reading
-//     the decode error as "no body" silently dropped whatever the caller sent
-//     and ran the endpoint's default instead.
-//   - io.EOF is the absent-body signal, but json.Decoder also returns it for a
-//     body of nothing but whitespace, which is fine to treat the same way: it
-//     names no field either.
-//   - Decode reads ONE value and stops. `{}{"max_steps":5}` therefore
-//     succeeded on the empty object and ignored the rest, so a caller's
-//     settings could be dropped by a body that parsed.
-//   - A truncated value is io.ErrUnexpectedEOF, not a SyntaxError, so reading
-//     "is this the caller's fault?" off the error type alone gets it wrong.
-//   - The error from Decode is not always about the body. When the server's
-//     ReadTimeout expires mid-upload it is a transport error whose message
-//     carries both socket addresses ("read tcp <server>:<port>-><client>:<port>:
-//     i/o timeout"), and the server's address has no business in a response.
-func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, v interface{}) bool {
-	defer r.Body.Close()
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, optionalJSONBodyLimit))
-
-	if err := dec.Decode(v); err != nil {
-		if errors.Is(err, io.EOF) {
-			return true // no body, or only whitespace: the optional case
-		}
-		writeBodyError(w, err)
-		return false
-	}
-
-	// Anything after the first value means the first was a prefix of something
-	// else, not the request the caller meant to send. But "not io.EOF" is not
-	// the same as "there is another value": this read can fail on the body
-	// limit or the transport too, and reporting 65 KB of trailing whitespace
-	// as "multiple JSON objects" would be both wrong and a different status
-	// from the same body with the whitespace in front of it.
-	switch err := dec.Decode(new(json.RawMessage)); {
-	case errors.Is(err, io.EOF):
-		return true
-	case err == nil:
-		writeError(w, http.StatusBadRequest,
-			"invalid JSON: expected a single JSON object and nothing after it")
-		return false
-	default:
-		writeBodyError(w, err)
-		return false
-	}
-}
-
-// writeBodyError answers a request whose body could not be read or parsed,
-// without putting the reason in the response unless the reason is the body.
-//
-// A json.SyntaxError or json.UnmarshalTypeError describes what the caller sent
-// and is the most useful thing to tell them. Everything else is the transport
-// or the limit, and is logged rather than echoed.
-func writeBodyError(w http.ResponseWriter, err error) {
-	var syntax *json.SyntaxError
-	var unmarshalType *json.UnmarshalTypeError
-	if errors.As(err, &syntax) || errors.As(err, &unmarshalType) {
-		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
-		return
-	}
-
-	// A value that simply stops — `{"slot":"blu` — is io.ErrUnexpectedEOF
-	// rather than a SyntaxError, and is the shape a truncated upload arrives
-	// in, so it is worth naming as such. Its own message carries nothing but
-	// "unexpected EOF", so this says what it means instead.
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		writeError(w, http.StatusBadRequest,
-			"invalid JSON: the body ends part-way through a value")
-		return
-	}
-
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		writeError(w, http.StatusRequestEntityTooLarge,
-			"request body exceeds the limit for this endpoint")
-		return
-	}
-
-	apilog.WithError(err).Warn("Request body could not be read")
-	writeError(w, http.StatusBadRequest, "request body could not be read")
 }
 
 // Machine-readable error codes returned by Ask and any other

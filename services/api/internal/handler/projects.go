@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -907,21 +906,6 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 // step that didn't land.
 //
 // DELETE /api/v1/projects/{id}
-// Budgets for the detached destructive phase of a project delete. Each step
-// gets its own, so a best-effort step that hangs cannot spend the budget the
-// mandatory one needs: the Mongo cascade is what actually removes the project,
-// and a Qdrant drop or a secret sweep waiting out a wedged backend must not be
-// able to leave the row behind. Short enough, individually and together, that
-// no backend can pin the goroutine indefinitely.
-//
-// Vars rather than consts only so tests can shrink them; nothing in production
-// reassigns them. Mirrors cleanupTimeout in discoveries.go.
-var (
-	projectDropTimeout    = 30 * time.Second
-	projectSecretsTimeout = 30 * time.Second
-	projectCascadeTimeout = 60 * time.Second
-)
-
 func (h *ProjectsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if id == "" {
@@ -947,45 +931,12 @@ func (h *ProjectsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The destruction below is three steps with nothing transactional
-	// across them, and net/http cancels the request context the moment the
-	// client disconnects. On the request's own context a browser tab closing
-	// between those steps decides how much of a project is left: the index
-	// dropped and the credentials swept, the Mongo document still there — a
-	// live project nobody can run, whose warehouse and LLM credentials are
-	// gone. Each step therefore runs detached from the client, the way
-	// cleanupContext does for discovery's tail-end writes, and on its own
-	// deadline so a wedged backend can neither pin the goroutine nor spend
-	// the budget a later step needs.
-	//
-	// The checks above deliberately stay on the request context: refusing to
-	// start is the right answer for a client that has left. Enforced here
-	// rather than trusted to them, because a lookup can return successfully on
-	// a context cancelled while it was decoding the document — so without this
-	// the boundary between "never started" and "finish what you started"
-	// depends on where in the driver the disconnect landed.
-	if err := r.Context().Err(); err != nil {
-		apilog.WithField("project_id", id).Info("Project delete abandoned before it began: client disconnected")
-		// Written rather than returned bare: a bare return leaves net/http to
-		// send 200, so a client that only half-closed its write side would read
-		// success for a delete that never happened, and the request log would
-		// record one too. 499 is nginx's "client closed request" — not an IANA
-		// status, but the conventional label, and the one thing this is not is
-		// a success.
-		writeError(w, 499, "client disconnected before the delete began; nothing was deleted")
-		return
-	}
-	detached := context.WithoutCancel(r.Context())
-
 	// Drop Qdrant collection (best-effort). On failure we log and
 	// continue: BuildIndex drops on entry next time, so a leftover
 	// collection isn't catastrophic — but the user gets the audit
 	// log line so they know cleanup is partial.
 	if h.dropper != nil {
-		dropCtx, cancelDrop := context.WithTimeout(detached, projectDropTimeout)
-		err := h.dropper.DropCollection(dropCtx, id)
-		cancelDrop()
-		if err != nil {
+		if err := h.dropper.DropCollection(r.Context(), id); err != nil {
 			apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Warn("Project delete: Qdrant drop failed; cascade continues")
 		}
 	}
@@ -997,10 +948,7 @@ func (h *ProjectsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	secretsSkipped := true
 	if h.secretProvider != nil {
 		if del, ok := h.secretProvider.(secrets.ProjectDeleter); ok {
-			secretsCtx, cancelSecrets := context.WithTimeout(detached, projectSecretsTimeout)
-			err := del.DeleteAllForProject(secretsCtx, id)
-			cancelSecrets()
-			if err != nil {
+			if err := del.DeleteAllForProject(r.Context(), id); err != nil {
 				apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Warn("Project delete: secret sweep failed; cascade continues")
 			} else {
 				secretsSkipped = false
@@ -1008,9 +956,7 @@ func (h *ProjectsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cascadeCtx, cancelCascade := context.WithTimeout(detached, projectCascadeTimeout)
-	defer cancelCascade()
-	if err := h.repo.DeleteCascade(cascadeCtx, id); err != nil {
+	if err := h.repo.DeleteCascade(r.Context(), id); err != nil {
 		apilog.WithFields(apilog.Fields{"project_id": id, "error": err.Error()}).Error("Project delete: Mongo cascade failed")
 		writeError(w, http.StatusInternalServerError, "delete cascade: "+err.Error())
 		return

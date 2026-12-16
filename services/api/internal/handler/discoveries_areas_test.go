@@ -63,65 +63,6 @@ func errorBody(t *testing.T, w *httptest.ResponseRecorder) string {
 	return resp.Error
 }
 
-// A body that is present and will not decode is not the same as no body. The
-// decode error used to be discarded, so a request naming areas, an effort or a
-// step budget that arrived malformed — truncated in transit, or compressed with
-// a Content-Encoding nothing here decompresses — silently became a full default
-// discovery and reported success. The caller gets a 400 now, and no run.
-func TestTriggerDiscovery_AMalformedBodyIsRejectedRatherThanRunAsDefaults(t *testing.T) {
-	projRepo, runRepo, mockRun := newMockProjectRepo(), newMockRunRepo(), newMockRunner()
-	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, mockRun)
-
-	p := playbookProject(map[string]bool{"churn": true})
-	if err := projRepo.Create(context.Background(), p); err != nil {
-		t.Fatalf("create project: %v", err)
-	}
-
-	// A body cut off mid-object, which is what a truncated upload looks like.
-	req := httptest.NewRequest("POST", "/api/v1/projects/"+p.ID+"/discover",
-		strings.NewReader(`{"areas":["churn"],"effort":"hi`))
-	req.Header.Set("Content-Type", "application/json")
-	req.SetPathValue("id", p.ID)
-	w := httptest.NewRecorder()
-	h.TriggerDiscovery(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 — a malformed body started a default run", w.Code)
-	}
-	// And nothing is left behind: no run document holding the project's
-	// concurrency slot, no agent.
-	if len(runRepo.createdParams) != 0 {
-		t.Errorf("Create was called %d times, want 0", len(runRepo.createdParams))
-	}
-	if len(mockRun.runCalls) != 0 {
-		t.Errorf("runner was called %d times, want 0", len(mockRun.runCalls))
-	}
-}
-
-// The absent body stays the legacy default call: io.EOF is what covers it, so
-// no length guard or error is needed for the case that is genuinely optional.
-func TestTriggerDiscovery_AnAbsentBodyStillRunsTheDefault(t *testing.T) {
-	projRepo, runRepo, mockRun := newMockProjectRepo(), newMockRunRepo(), newMockRunner()
-	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, mockRun)
-
-	p := playbookProject(map[string]bool{"churn": true})
-	if err := projRepo.Create(context.Background(), p); err != nil {
-		t.Fatalf("create project: %v", err)
-	}
-
-	req := httptest.NewRequest("POST", "/api/v1/projects/"+p.ID+"/discover", nil)
-	req.SetPathValue("id", p.ID)
-	w := httptest.NewRecorder()
-	h.TriggerDiscovery(w, req)
-
-	if w.Code == http.StatusBadRequest {
-		t.Fatalf("status = 400 (%s) — an absent body is optional, not malformed", errorBody(t, w))
-	}
-	if len(mockRun.runCalls) != 1 {
-		t.Errorf("runner was called %d times, want 1 — the default run should start", len(mockRun.runCalls))
-	}
-}
-
 func TestTriggerDiscovery_AreasThatNameOnlyDisabledAreasIsRejected(t *testing.T) {
 	projRepo, runRepo, mockRun := newMockProjectRepo(), newMockRunRepo(), newMockRunner()
 	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, mockRun)
