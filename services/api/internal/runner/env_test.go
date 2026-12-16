@@ -185,6 +185,50 @@ func TestForwardedEnv_DiscoveryRunBudgetAbsentWhenUnset(t *testing.T) {
 	}
 }
 
+// TestForwardedEnv_EmbeddingRetryKnob pins that the embedding retry budget
+// reaches container-spawned agents. The agent is what makes every embedding
+// call, so an operator who sets this on the API and runs on Kubernetes or
+// Docker would otherwise get the default — including when the value they set
+// is `1`, the documented way to switch the retry off.
+func TestForwardedEnv_EmbeddingRetryKnob(t *testing.T) {
+	t.Setenv("EMBEDDING_RETRY_MAX_ATTEMPTS", "1")
+
+	counts := map[string]int{}
+	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys) {
+		if kv.Key == "EMBEDDING_RETRY_MAX_ATTEMPTS" {
+			counts[kv.Key]++
+			if kv.Value != "1" {
+				t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS forwarded as %q, want %q", kv.Value, "1")
+			}
+		}
+	}
+	if counts["EMBEDDING_RETRY_MAX_ATTEMPTS"] != 1 {
+		t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS forwarded %d times by every runner, want 1", counts["EMBEDDING_RETRY_MAX_ATTEMPTS"])
+	}
+
+	// The Docker runner forwards both lists, so a key present in each
+	// would be emitted twice.
+	dockerCounts := map[string]int{}
+	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys, dockerAgentExtraEnvKeys) {
+		dockerCounts[kv.Key]++
+	}
+	if dockerCounts["EMBEDDING_RETRY_MAX_ATTEMPTS"] != 1 {
+		t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS forwarded %d times by the Docker runner, want 1", dockerCounts["EMBEDDING_RETRY_MAX_ATTEMPTS"])
+	}
+}
+
+// TestForwardedEnv_EmbeddingRetryKnobAbsentWhenUnset keeps the
+// forward-only-when-set contract for the embedding retry budget: an empty
+// string would be a value the agent has to parse and fall back from.
+func TestForwardedEnv_EmbeddingRetryKnobAbsentWhenUnset(t *testing.T) {
+	t.Setenv("EMBEDDING_RETRY_MAX_ATTEMPTS", "")
+	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys) {
+		if kv.Key == "EMBEDDING_RETRY_MAX_ATTEMPTS" {
+			t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS should not be forwarded when unset, got %q", kv.Value)
+		}
+	}
+}
+
 // TestForwardedEnv_ValidationConcurrency pins that the validation fan-out
 // knob reaches container-spawned agents (subprocess agents inherit it).
 func TestForwardedEnv_ValidationConcurrency(t *testing.T) {
