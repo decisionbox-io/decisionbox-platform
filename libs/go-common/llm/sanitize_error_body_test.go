@@ -131,3 +131,44 @@ func TestSanitizeErrorBody_RedactsAMarshalledHeaderMap(t *testing.T) {
 		}
 	}
 }
+
+// TestSanitizeErrorBody_RedactsEveryValueInAHeaderArray pins that the
+// whole value is masked, not its first string. An http.Header can hold
+// several values under one name, so masking the first would leave the
+// rest — and which of them is the live credential is not something a
+// sanitizer can know.
+func TestSanitizeErrorBody_RedactsEveryValueInAHeaderArray(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	header := http.Header{}
+	header.Add("Api-Key", "first-value")
+	header.Add("Api-Key", secret)
+	header.Add("Content-Type", "application/json")
+
+	marshalled, err := json.Marshal(map[string]any{"error": "unauthorized", "headers": header})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	got := SanitizeErrorBody(marshalled, 0)
+	if strings.Contains(got, secret) {
+		t.Errorf("the second value survived sanitization: %q", got)
+	}
+	if strings.Contains(got, "first-value") {
+		t.Errorf("the whole array should be masked, not just one value: %q", got)
+	}
+	if !strings.Contains(got, "Content-Type") || !strings.Contains(got, "application/json") {
+		t.Errorf("an innocuous header array must be untouched: %q", got)
+	}
+	if !strings.Contains(got, "unauthorized") {
+		t.Errorf("want the diagnostic to survive, got %q", got)
+	}
+
+	// Every clip through the array, including one landing inside the
+	// second value, must leave nothing recognisable behind.
+	for cut := len(marshalled) - 1; cut > strings.Index(string(marshalled), "Api-Key"); cut-- {
+		clipped := SanitizeErrorBody(marshalled[:cut], 0)
+		if strings.Contains(clipped, secret[:8]) {
+			t.Fatalf("cut at %d left a prefix of the credential: %q", cut, clipped)
+		}
+	}
+}

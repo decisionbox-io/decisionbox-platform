@@ -334,19 +334,25 @@ var secretEchoPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]+|Bearer\s+[A-
 // says which header was echoed — which is the actionable half, and the
 // half an operator needs to go and rotate something.
 //
-// The closing quote is optional because a body is often clipped before
-// it reaches here, and a value cut mid-token would otherwise match
-// nothing and travel on as a partial key. The replacement always
-// closes the quote it opened, so a clipped snippet still reads as the
-// JSON it came from. The optional "[" covers the array a marshalled
-// http.Header produces — `{"Api-Key":["…"]}` — since a gateway that
-// echoes the request as JSON echoes the header map as Go holds it.
+// It replaces the WHOLE value rather than its first string: an
+// http.Header is a map[string][]string, so a gateway that echoes the
+// request as JSON echoes the header map as Go holds it, and a header
+// carrying two values — `{"Api-Key":["first","…"]}` — would otherwise
+// have had only the first masked. One alternative covers the array
+// whatever its arity, the other the plain string.
+//
+// Both closing delimiters are optional because a body is often clipped
+// before it reaches here, and a value cut mid-token would otherwise
+// match nothing and travel on as a partial key. The replacement is
+// always a closed string, so a clipped snippet still reads as the JSON
+// it came from, an array rendered as the string "[REDACTED]".
 //
 // Best-effort by nature: this masks the shapes an upstream has been
-// seen to echo, and a shape nobody has thought of is not caught. The
+// seen to echo, and a shape nobody has thought of is not caught — a
+// credential nested in an object under one of these names, say. The
 // structural fix is a provider not quoting a raw upstream body into an
 // error at all, which is issue #665.
-var quotedSecretEchoPattern = regexp.MustCompile(`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*\[?\s*")[^"]*"?`)
+var quotedSecretEchoPattern = regexp.MustCompile(`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*)(?:\[[^\]]*\]?|"[^"]*"?)`)
 
 // SanitizeErrorBody trims whitespace, truncates to maxLen runes, and
 // masks sequences that look like API keys or Authorization headers so
@@ -355,7 +361,7 @@ var quotedSecretEchoPattern = regexp.MustCompile(`(?i)("(?:authorization|(?:x-)?
 // the raw upstream response body for debuggability.
 func SanitizeErrorBody(body []byte, maxLen int) string {
 	s := strings.TrimSpace(string(body))
-	s = quotedSecretEchoPattern.ReplaceAllString(s, "${1}[REDACTED]\"")
+	s = quotedSecretEchoPattern.ReplaceAllString(s, "${1}\"[REDACTED]\"")
 	s = secretEchoPattern.ReplaceAllString(s, "[REDACTED]")
 	if maxLen > 0 && len(s) > maxLen {
 		s = s[:maxLen] + "..."
