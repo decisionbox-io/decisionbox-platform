@@ -45,12 +45,19 @@ const HOP_BY_HOP = [
   'expect',
 ];
 
+// RFC 9110 §5.6.2 token. `Headers.delete` throws a TypeError on anything else,
+// and Node accepts a `Connection` field naming a malformed option — so without
+// this, `Connection: keep-alive, not a header` threw out of the proxy before
+// its try block and became the plain-text 500 this module exists to prevent.
+// An invalid token cannot name a real header, so there is nothing to strip.
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 /** Removes them, including the ones `Connection` nominates. */
 export function stripHopByHopHeaders(headers: Headers): void {
   const nominated = (headers.get('connection') ?? '')
     .split(',')
     .map((name) => name.trim().toLowerCase())
-    .filter(Boolean);
+    .filter((name) => HEADER_NAME.test(name));
   for (const name of [...HOP_BY_HOP, ...nominated]) {
     headers.delete(name);
   }

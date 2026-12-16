@@ -332,6 +332,22 @@ describe('stripHopByHopHeaders', () => {
     expect(headers.get('authorization')).toBe('Bearer t');
   });
 
+  it('ignores a malformed Connection option instead of throwing on it', () => {
+    // Node accepts this; `Headers.delete` throws a TypeError on an invalid
+    // name. Thrown from here it escapes before the proxy's try block and
+    // becomes the plain-text 500 this whole change removes.
+    const headers = new Headers({
+      connection: 'keep-alive, not a header',
+      'keep-alive': 'timeout=5',
+      'content-type': 'application/json',
+    });
+
+    expect(() => stripHopByHopHeaders(headers)).not.toThrow();
+    expect(headers.get('keep-alive')).toBeNull();
+    expect(headers.get('connection')).toBeNull();
+    expect(headers.get('content-type')).toBe('application/json');
+  });
+
   it('is a no-op on a request that names no hop-by-hop headers', () => {
     const headers = new Headers({ 'content-type': 'application/json', cookie: 'a=1' });
     stripHopByHopHeaders(headers);
