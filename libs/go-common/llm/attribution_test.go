@@ -81,7 +81,7 @@ func TestSetCallAttributionHeaders_DropsValuesThatAreNotIDs(t *testing.T) {
 				CallAttribution{Subject: bad, Feature: FeatureAsk, Ref: "turn:t1"})
 			h := http.Header{}
 			SetCallAttributionHeaders(ctx, h, gatewayKey)
-			if _, set := h[HeaderCallSubject]; set {
+			if len(h.Values(HeaderCallSubject)) > 0 {
 				t.Errorf("subject %q was sent", bad)
 			}
 			if h.Get(HeaderCallFeature) != FeatureAsk || h.Get(HeaderCallRef) != "turn:t1" {
