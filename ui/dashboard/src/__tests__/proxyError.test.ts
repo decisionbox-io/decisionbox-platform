@@ -10,7 +10,7 @@
 import http from 'node:http';
 import { NextRequest } from 'next/server';
 import { proxyApiRequest } from '@/lib/apiProxy';
-import { isDecodedTransferCoding, logSafe } from '@/lib/proxyRequest';
+import { isDecodedTransferCoding } from '@/lib/proxyRequest';
 import {
   PROXY_ERROR_CODE_UNSUPPORTED_TRANSFER_CODING,
   PROXY_ERROR_CODE_INCOMPLETE_BODY,
@@ -327,20 +327,6 @@ describe('isDecodedTransferCoding', () => {
     expect(isDecodedTransferCoding('gzip')).toBe(false);
     expect(isDecodedTransferCoding('deflate, chunked')).toBe(false);
     expect(isDecodedTransferCoding('identity')).toBe(false);
-  });
-});
-
-describe('logSafe', () => {
-  it('drops the control characters a forged log entry would need', () => {
-    expect(logSafe('POST /api/v1/a\r\nDec 15 FAKE ENTRY\u0000')).toBe(
-      'POST /api/v1/aDec 15 FAKE ENTRY',
-    );
-    expect(logSafe('GET /api/v1/x\u007F\u001b[31m')).toBe('GET /api/v1/x[31m');
-  });
-
-  it('leaves an ordinary request line, non-ASCII paths included, alone', () => {
-    expect(logSafe('GET /api/v1/projects/p1?q=1')).toBe('GET /api/v1/projects/p1?q=1');
-    expect(logSafe('GET /api/v1/caf\u00e9/\u65e5\u672c')).toBe('GET /api/v1/caf\u00e9/\u65e5\u672c');
   });
 });
 

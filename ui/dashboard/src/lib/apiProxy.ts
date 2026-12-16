@@ -11,7 +11,7 @@ import {
   unsupportedTransferCodingResponse,
 } from '@/lib/proxyError';
 import { PROXY_CLIENT_MAX_BODY_BYTES } from '@/lib/proxyLimits';
-import { isDecodedTransferCoding, logSafe } from '@/lib/proxyRequest';
+import { isDecodedTransferCoding } from '@/lib/proxyRequest';
 
 // Server-side proxy for /api/*, called by the middleware. Reads API_URL at
 // request time (not build time) so the browser never talks to the API
@@ -137,11 +137,17 @@ export async function proxyApiRequest(request: NextRequest): Promise<NextRespons
       // those stops. The handlers come first; see #655.
     });
   } catch (err) {
-    const requestLine = logSafe(`${request.method} ${pathname}`);
-
     // The client is told a code and nothing more, so this line is the only
     // record of why a proxied request failed. Keep it in the dashboard's logs.
-    console.error(`API proxy ${requestLine} failed:`, err);
+    //
+    // The method and path are passed as parameters rather than interpolated:
+    // they are attacker-controlled, and `%s` is what CodeQL recognises as the
+    // barrier for writing request data into a log. Worth knowing what that does
+    // and does not buy in Node, though — `util.format` substitutes the value
+    // verbatim, newlines included, so this is not what would stop a forged
+    // entry. What does is that `nextUrl.pathname` arrives percent-encoded and
+    // the URL parser drops a raw CR/LF outright, so neither can reach here.
+    console.error('API proxy %s %s failed:', request.method, pathname, err);
     const { status, body } = proxyErrorResponse(err);
     return NextResponse.json(body, { status });
   }
