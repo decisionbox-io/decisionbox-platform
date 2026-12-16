@@ -30,8 +30,16 @@ type CallAttribution struct {
 
 // Features a call can be attributed to.
 const (
-	FeatureAsk       = "ask"
-	FeatureBot       = "bot"
+	// FeatureAsk — answering a question the person asked.
+	FeatureAsk = "ask"
+	// FeatureAskAssist — help around Ask that the person did not ask for:
+	// suggested questions, completions while typing. Kept apart from
+	// FeatureAsk because the person does not decide when it runs, so it
+	// can be left out of what counts against their own allowance.
+	FeatureAskAssist = "ask_assist"
+	// FeatureBot — a person's bot at work, for that person.
+	FeatureBot = "bot"
+	// FeatureDiscovery — a discovery run.
 	FeatureDiscovery = "discovery"
 )
 
