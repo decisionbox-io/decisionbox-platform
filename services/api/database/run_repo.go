@@ -1053,13 +1053,18 @@ func (r *RunRepository) Discard(ctx context.Context, runID string, attempt int) 
 }
 
 // GetOtherRunningByProject returns an active run for the project that is NOT
-// the given one, or nil.
+// the given one, or nil. It is the project's one overlap reader: every
+// caller that asks "may another run start here" asks through this.
 //
-// Needed because GetRunningByProject returns ONE active run with no ordering,
-// and the caller that matters here — the resume path re-checking concurrency
-// after it has already flipped its own run to `running` — would otherwise get
-// its own run back and conclude there was no competitor. Excluding at the
-// query level is the only way to ask the question it is actually asking.
+// The exclusion has to be part of the FILTER. Both callers hold a document
+// that already satisfies the predicate by the time they ask — the trigger
+// path reserved a `pending` run before the check, the resume path flipped
+// its own run to `running` — so an unexcluded read has at least two matching
+// documents and FindOne, which imposes no ordering, may return either. Given
+// its own document back, a caller comparing ids afterwards concludes there
+// is no competitor and starts a second concurrent run on the project.
+// Ordering the read would only decide which document came back; it is the
+// question that is wrong, not the answer, so it is asked here instead.
 func (r *RunRepository) GetOtherRunningByProject(ctx context.Context, projectID, excludeRunID string) (*models.DiscoveryRun, error) {
 	filter := bson.M{
 		"project_id": projectID,
@@ -1079,27 +1084,6 @@ func (r *RunRepository) GetOtherRunningByProject(ctx context.Context, projectID,
 			return nil, fmt.Errorf("invalid run ID: %w", err)
 		}
 		filter["_id"] = bson.M{"$ne": oid}
-	}
-
-	var run models.DiscoveryRun
-	err := r.col.FindOne(ctx, filter).Decode(&run)
-	if err != nil {
-		if err == mongo.ErrNoDocuments {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return &run, nil
-}
-
-// GetRunningByProject checks if there's an active run for a project.
-func (r *RunRepository) GetRunningByProject(ctx context.Context, projectID string) (*models.DiscoveryRun, error) {
-	filter := bson.M{
-		"project_id": projectID,
-		"status":     bson.M{"$in": []string{"pending", "running"}},
-		// Same rule as GetOtherRunningByProject: these two answer the same
-		// question for different callers, so they have to answer it alike.
-		"discarded_at": nil,
 	}
 
 	var run models.DiscoveryRun

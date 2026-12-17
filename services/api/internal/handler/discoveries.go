@@ -346,6 +346,21 @@ func checkRequestedAreas(p *models.Project, requested []string) error {
 	return &discoverytrigger.InvalidParamsError{Message: "none of the requested analysis areas is enabled on this project; it can run: " + strings.Join(enabled, ", ") + " — or omit \"areas\" to run them all"}
 }
 
+// cancelReservedRun releases the run id StartRun reserved before the
+// overlap check, for a start that is being refused after it.
+//
+// Best effort: the refusal is the answer the caller needs, and failing to
+// tidy up must not change it. A run left `pending` is the worse outcome —
+// it is not terminal, so it is not resumable, and it counts as active for
+// the very overlap check this one just lost, blocking the project's next
+// run until the stale-run sweeper reaches it.
+func (h *DiscoveriesHandler) cancelReservedRun(ctx context.Context, runID string) {
+	if err := h.runRepo.Cancel(ctx, runID); err != nil {
+		apilog.WithFields(apilog.Fields{"run_id": runID, "error": err.Error()}).
+			Warn("failed to clean up runID reserved before the already-running check; it stays pending until the stale-run sweeper reaches it")
+	}
+}
+
 // StartRun performs a discovery-run trigger: lifecycle/schema-index
 // gating, run-record reservation, plan-policy enforcement, and agent
 // spawn. It is the single implementation shared by the HTTP endpoint
@@ -494,11 +509,28 @@ func (h *DiscoveriesHandler) StartRun(ctx context.Context, opts discoverytrigger
 	ck := policy.GetChecker()
 	_, isNoop := ck.(policy.NoopChecker)
 	if opts.SkipIfRunning || isNoop {
-		running, _ := h.runRepo.GetRunningByProject(ctx, opts.ProjectID)
-		if running != nil && running.ID != runID {
-			if err := h.runRepo.Cancel(ctx, runID); err != nil {
-				apilog.WithError(err).Warn("failed to clean up runID reserved before already-running check")
-			}
+		// The exclusion goes in the QUERY, not in a comparison afterwards.
+		// The run id above is already a `pending` document, so by now TWO
+		// documents satisfy the overlap predicate and an unsorted read may
+		// hand back either. When it handed back our own reservation, a
+		// post-hoc `running.ID != runID` was false, the guard concluded
+		// nothing else was running, and a second agent started on a project
+		// that already had one — two full runs, both to completion, on a
+		// trigger that explicitly asked to be skipped. Sorting would only
+		// have decided WHICH document came back, so it fixes nothing here:
+		// the question has to be asked as "is anything ELSE active".
+		running, err := h.runRepo.GetOtherRunningByProject(ctx, opts.ProjectID, runID)
+		if err != nil {
+			// Fail closed, as the resume path does for the same read. Under
+			// the no-op checker this is the ONLY bound on per-project
+			// concurrency, so "I could not tell" has to mean "do not
+			// start": swallowing the error buys a duplicate run of the
+			// entire LLM workload to find out what the read would have said.
+			h.cancelReservedRun(ctx, runID)
+			return discoverytrigger.Result{}, fmt.Errorf("failed to check for a competing run: %w", err)
+		}
+		if running != nil {
+			h.cancelReservedRun(ctx, runID)
 			return discoverytrigger.Result{}, &discoverytrigger.AlreadyRunningError{RunID: running.ID}
 		}
 	}

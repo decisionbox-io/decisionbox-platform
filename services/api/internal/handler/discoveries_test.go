@@ -912,6 +912,110 @@ func TestDiscoveriesHandler_StartRun_SkipIfRunning_EnforcedUnderAdvisoryChecker(
 	}
 }
 
+// The overlap check must exclude the run id StartRun reserved a few lines
+// earlier, in the QUERY rather than in a comparison afterwards.
+//
+// This is the shape of #491. Two documents satisfy the overlap predicate by
+// the time the check runs — the run already in flight and the `pending` one
+// just reserved — and the reader imposes no ordering over them. The handler
+// used to ask the unqualified question and then drop the answer when it
+// happened to be its own run (`running.ID != runID`), so whenever the read
+// reached the newer document the guard reported an idle project and a second
+// agent started. Both runs then went to completion on one project: ten
+// insights, then nine more nine minutes later.
+//
+// The in-flight run is seeded an hour in the past so the reservation is
+// unambiguously the newest document — the one the production read returned.
+func TestDiscoveriesHandler_StartRun_ExcludesItsOwnReservationFromTheOverlapCheck(t *testing.T) {
+	swapChecker(t, nil)
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, newMockRunner())
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+	runRepo.addRun(&models.DiscoveryRun{
+		ID: "in-flight", ProjectID: p.ID, Status: "running", Phase: "exploration",
+		StartedAt: time.Now().Add(-time.Hour),
+	})
+
+	_, err := h.StartRun(context.Background(), discoverytrigger.Options{ProjectID: p.ID})
+
+	var already *discoverytrigger.AlreadyRunningError
+	if !errors.As(err, &already) {
+		t.Fatalf("err = %v, want *AlreadyRunningError — a run is in flight for this project", err)
+	}
+	if already.RunID != "in-flight" {
+		t.Errorf("RunID = %q, want in-flight — the refusal must name the competing run, not the caller's own", already.RunID)
+	}
+
+	// The exclusion itself, because that is the fix: a handler that asked
+	// the unqualified question and filtered afterwards would pass every
+	// assertion above against a mock and still lose the race against Mongo.
+	if len(runRepo.getOtherRunningExclusions) != 1 {
+		t.Fatalf("overlap reads = %d, want exactly 1", len(runRepo.getOtherRunningExclusions))
+	}
+	if got := runRepo.getOtherRunningExclusions[0]; got == "" {
+		t.Error("the overlap read excluded nothing; the reserved run id has to be excluded in the query")
+	} else if _, ok := runRepo.runs[got]; !ok {
+		t.Errorf("the overlap read excluded %q, which is not a run this handler reserved", got)
+	} else if got == "in-flight" {
+		t.Error("the overlap read excluded the competing run instead of the caller's own reservation")
+	}
+
+	// And the reservation does not outlive the refusal: left `pending` it is
+	// neither terminal nor resumable, and it counts as active for the next
+	// trigger — so one refused run would block the project.
+	for id, run := range runRepo.runs {
+		if id == "in-flight" {
+			continue
+		}
+		if run.Status != "cancelled" {
+			t.Errorf("reserved run %s left %q, want cancelled", id, run.Status)
+		}
+	}
+}
+
+// A failed overlap read must stand the run down, not wave it through.
+//
+// Under the no-op checker this read is the only bound on per-project
+// concurrency — nothing sits behind it — so "I could not tell" has to mean
+// "do not start". The error used to be discarded into `running, _ :=`, which
+// turned a transient Mongo failure into the same duplicate run #491 reports,
+// at the cost of a full second LLM workload.
+func TestDiscoveriesHandler_StartRun_FailsClosedWhenTheOverlapReadFails(t *testing.T) {
+	swapChecker(t, nil)
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	runRepo.getRunningErr = errors.New("mongo down")
+	runner := newMockRunner()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, runner)
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+
+	_, err := h.StartRun(context.Background(), discoverytrigger.Options{ProjectID: p.ID})
+	if err == nil {
+		t.Fatal("err = nil, want a failure — an unanswerable overlap check must not start a run")
+	}
+	if !strings.Contains(err.Error(), "failed to check for a competing run") {
+		t.Errorf("err = %v, should say the overlap check could not be read", err)
+	}
+	if !errors.Is(err, runRepo.getRunningErr) {
+		t.Errorf("err = %v, should wrap the underlying read failure", err)
+	}
+	if len(runner.runCalls) != 0 {
+		t.Errorf("the agent was spawned %d time(s) despite the unanswerable check", len(runner.runCalls))
+	}
+	for id, run := range runRepo.runs {
+		if run.Status != "cancelled" {
+			t.Errorf("reserved run %s left %q, want cancelled", id, run.Status)
+		}
+	}
+}
+
 func TestDiscoveriesHandler_TriggerDiscovery_RunnerFails_MockRepo(t *testing.T) {
 	projRepo := newMockProjectRepo()
 	discRepo := newMockDiscoveryRepo()

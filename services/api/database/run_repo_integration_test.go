@@ -1163,12 +1163,15 @@ func TestInteg_RunRepo_ADiscardedRunDoesNotBlockNewRuns(t *testing.T) {
 		t.Fatalf("resurrect: %v", err)
 	}
 
-	running, err := repo.GetRunningByProject(ctx, "proj-block")
+	// An empty exclusion asks the unqualified question — "is anything active
+	// here at all" — which is what a caller with no reservation of its own
+	// asks, and it must not count the zombie either.
+	running, err := repo.GetOtherRunningByProject(ctx, "proj-block", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if running != nil {
-		t.Errorf("GetRunningByProject = %s, want nil — a discarded run is not active, so it must not gate a new run", running.ID)
+		t.Errorf("GetOtherRunningByProject(…, \"\") = %s, want nil — a discarded run is not active, so it must not gate a new run", running.ID)
 	}
 
 	// A valid ObjectId: GetOtherRunningByProject parses the exclusion, so a
@@ -1178,14 +1181,62 @@ func TestInteg_RunRepo_ADiscardedRunDoesNotBlockNewRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	if other != nil {
-		t.Errorf("GetOtherRunningByProject = %s, want nil — the two readers answer the same question and must agree", other.ID)
+		t.Errorf("GetOtherRunningByProject = %s, want nil — excluding an unrelated run must not resurrect the zombie", other.ID)
 	}
 
 	// A genuinely running run is still found, which is what these gates exist
 	// for and what the predicate must not have broken.
 	live := seedRunForProject(t, ctx, "proj-block", "running", time.Now(), nil)
-	if got, err := repo.GetRunningByProject(ctx, "proj-block"); err != nil || got == nil || got.ID != live {
-		t.Errorf("GetRunningByProject = %v (err %v), want the live run", got, err)
+	if got, err := repo.GetOtherRunningByProject(ctx, "proj-block", ""); err != nil || got == nil || got.ID != live {
+		t.Errorf("GetOtherRunningByProject = %v (err %v), want the live run", got, err)
+	}
+}
+
+// The overlap reader must find the OTHER active run whichever document an
+// unordered FindOne would have reached first.
+//
+// This is the bug #491 reported, at the layer it lives on. The trigger path
+// reserves its run id BEFORE it asks whether anything else is running, so two
+// documents match the overlap predicate by the time it asks. FindOne imposes
+// no ordering, so a caller that asked the unqualified question and compared
+// ids afterwards got "nothing else is running" whenever the read happened to
+// hand back its own reservation — and started a second agent on a project
+// that already had one. Excluding in the filter is what makes the answer
+// independent of that choice, so the assertion is made from BOTH sides: each
+// of two equally-matching pending runs must see the other.
+func TestInteg_RunRepo_OverlapReaderIgnoresOnlyTheExcludedRun(t *testing.T) {
+	ctx := context.Background()
+	dropRuns(t, ctx)
+	repo := NewRunRepository(testDB)
+
+	// Insertion order is the natural order Mongo is free to scan in, so the
+	// first seeded run is the one an unordered read most plausibly reaches
+	// first. Both directions are asserted regardless.
+	first := seedRunForProject(t, ctx, "proj-overlap", "pending", time.Now().Add(-time.Minute), nil)
+	second := seedRunForProject(t, ctx, "proj-overlap", "pending", time.Now(), nil)
+
+	for _, tc := range []struct{ exclude, want string }{
+		{exclude: second, want: first}, // the reserving caller is the newest document
+		{exclude: first, want: second}, // and the same must hold the other way round
+	} {
+		got, err := repo.GetOtherRunningByProject(ctx, "proj-overlap", tc.exclude)
+		if err != nil {
+			t.Fatalf("GetOtherRunningByProject(exclude %s): %v", tc.exclude, err)
+		}
+		if got == nil {
+			t.Fatalf("excluding %s found no competing run; %s is pending and must be reported", tc.exclude, tc.want)
+		}
+		if got.ID != tc.want {
+			t.Errorf("excluding %s = %s, want %s — the exclusion must remove exactly one document", tc.exclude, got.ID, tc.want)
+		}
+	}
+
+	// And with nothing excluded both are in scope, so the question still has
+	// an answer — it is just no longer a question about a specific caller.
+	if got, err := repo.GetOtherRunningByProject(ctx, "proj-overlap", ""); err != nil {
+		t.Fatalf("GetOtherRunningByProject(…, \"\"): %v", err)
+	} else if got == nil || (got.ID != first && got.ID != second) {
+		t.Errorf("GetOtherRunningByProject(…, \"\") = %v, want one of the two pending runs", got)
 	}
 }
 
