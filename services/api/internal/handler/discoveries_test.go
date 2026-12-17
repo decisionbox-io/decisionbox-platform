@@ -977,6 +977,50 @@ func TestDiscoveriesHandler_StartRun_ExcludesItsOwnReservationFromTheOverlapChec
 	}
 }
 
+// The scheduler's "skip if running" must not become "run anyway" when the
+// overlap read fails under an advisory checker.
+//
+// This is the caller #491 was reported from: an in-process trigger setting
+// SkipIfRunning, on a deployment whose registered checker enforces no
+// per-project concurrency of its own (the enterprise LicenseChecker returns
+// success). The checker is not a backstop there, so the branch above
+// — which decides whether to ask the repository at all — and this read
+// together are the entire guarantee. Covered separately from the no-op case
+// because they reach the same read down different paths, and a change that
+// gated the fail-closed behaviour on isNoop would pass the other test.
+func TestDiscoveriesHandler_StartRun_SkipIfRunning_FailsClosedUnderAdvisoryChecker(t *testing.T) {
+	swapChecker(t, &stubChecker{})
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	runRepo.getRunningErr = errors.New("mongo down")
+	runner := newMockRunner()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, runner)
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+
+	_, err := h.StartRun(context.Background(), discoverytrigger.Options{ProjectID: p.ID, SkipIfRunning: true})
+	if err == nil {
+		t.Fatal("err = nil, want a failure — a trigger that asked to be skipped must not run on an unanswerable check")
+	}
+	if !errors.Is(err, runRepo.getRunningErr) {
+		t.Errorf("err = %v, should wrap the underlying read failure", err)
+	}
+	var already *discoverytrigger.AlreadyRunningError
+	if errors.As(err, &already) {
+		t.Error("a read failure was reported as *AlreadyRunningError; the caller cannot tell a refusal from an outage")
+	}
+	if len(runner.runCalls) != 0 {
+		t.Errorf("the agent was spawned %d time(s) under an advisory checker that enforces nothing", len(runner.runCalls))
+	}
+	for id, run := range runRepo.runs {
+		if run.Status != "cancelled" {
+			t.Errorf("reserved run %s left %q, want cancelled", id, run.Status)
+		}
+	}
+}
+
 // A failed overlap read must stand the run down, not wave it through.
 //
 // Under the no-op checker this read is the only bound on per-project
