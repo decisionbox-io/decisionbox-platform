@@ -579,11 +579,8 @@ func initEmbeddingProvider(ctx context.Context, project *models.Project, secretP
 		"credential_src": source,
 	}).Info("Embedding provider initialized")
 
-	// This is the agent's only embedding-provider construction site, and
-	// its result reaches every consumer — consolidation, the run's vector
-	// index, the schema indexer, the per-step index, the cached-schema
-	// query, insight search. Wrapping here is what gives all of them a
-	// retry without a single call site mentioning one.
+	// The only construction site, so wrapping here gives every consumer a
+	// retry without a call site mentioning one.
 	return ai.WithEmbeddingRetry(provider), nil
 }
 

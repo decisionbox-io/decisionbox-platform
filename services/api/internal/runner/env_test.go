@@ -185,11 +185,9 @@ func TestForwardedEnv_DiscoveryRunBudgetAbsentWhenUnset(t *testing.T) {
 	}
 }
 
-// TestForwardedEnv_EmbeddingRetryKnob pins that the embedding retry budget
-// reaches container-spawned agents. The agent is what makes every embedding
-// call, so an operator who sets this on the API and runs on Kubernetes or
-// Docker would otherwise get the default — including when the value they set
-// is `1`, the documented way to switch the retry off.
+// The agent makes every embedding call, so without forwarding, an operator
+// setting this on the API gets the default on Kubernetes and Docker —
+// including when they set `1` to switch the retry off.
 func TestForwardedEnv_EmbeddingRetryKnob(t *testing.T) {
 	t.Setenv("EMBEDDING_RETRY_MAX_ATTEMPTS", "1")
 
@@ -206,8 +204,7 @@ func TestForwardedEnv_EmbeddingRetryKnob(t *testing.T) {
 		t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS forwarded %d times by every runner, want 1", counts["EMBEDDING_RETRY_MAX_ATTEMPTS"])
 	}
 
-	// The Docker runner forwards both lists, so a key present in each
-	// would be emitted twice.
+	// The Docker runner forwards both lists.
 	dockerCounts := map[string]int{}
 	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys, dockerAgentExtraEnvKeys) {
 		dockerCounts[kv.Key]++
@@ -217,9 +214,8 @@ func TestForwardedEnv_EmbeddingRetryKnob(t *testing.T) {
 	}
 }
 
-// TestForwardedEnv_EmbeddingRetryKnobAbsentWhenUnset keeps the
-// forward-only-when-set contract for the embedding retry budget: an empty
-// string would be a value the agent has to parse and fall back from.
+// Forward-only-when-set: an empty string is a value the agent would have
+// to parse and fall back from.
 func TestForwardedEnv_EmbeddingRetryKnobAbsentWhenUnset(t *testing.T) {
 	t.Setenv("EMBEDDING_RETRY_MAX_ATTEMPTS", "")
 	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys) {

@@ -316,86 +316,53 @@ type ModelLister interface {
 	ListModels(ctx context.Context) ([]RemoteModel, error)
 }
 
-// echoedValueChars is the character class an echoed credential is
-// matched with. Wide on purpose: a bearer token may be standard
-// base64, which carries "+", "/" and "=" padding, as well as the
-// base64url and dotted JWT forms. A class that stopped at
-// [A-Za-z0-9_-.] left `Bearer +Abc123/def==` untouched — the leading
-// "+" alone was enough to end the match.
+// echoedValueChars matches a credential's own characters. Wide because
+// a bearer token may be standard base64 ("+", "/", "=" padding) as well
+// as base64url or a dotted JWT.
 const echoedValueChars = `[A-Za-z0-9_\-\.\+/=~]+`
 
-// secretEchoPattern strips strings that look like API keys echoed back
-// from an upstream's error response. Some gateways include the request
-// headers in 4xx bodies; without this, a 401 "live_error" could leak
-// the caller's bearer token into the dashboard.
+// secretEchoPattern masks a credential an upstream echoed back as a
+// header line. Some gateways put the request headers in a 4xx body,
+// which would otherwise reach the dashboard.
 var secretEchoPattern = regexp.MustCompile(`(?i)(sk-` + echoedValueChars +
 	`|Bearer\s+` + echoedValueChars +
 	`|x-api-key[:=]\s*` + echoedValueChars +
 	`|api-key[:=]\s*` + echoedValueChars + `)`)
 
-// quotedSecretEchoPattern catches the same echoed headers when the
-// upstream renders them as JSON rather than as a header line —
-// `{"headers":{"api-key":"…"}}`. secretEchoPattern cannot: it requires
-// the name to be followed directly by ":" or "=", and in JSON the quote
-// comes between them. The gap mattered for a key with no recognisable
-// prefix: an Azure OpenAI key is 32 hex characters, so neither the
-// "sk-" nor the "Bearer" branch reaches it, and a gateway echoing the
-// request as JSON surfaced it intact.
-//
-// The name is kept and only the value replaced, so the snippet still
-// says which header was echoed — which is the actionable half, and the
-// half an operator needs to go and rotate something.
-//
-// It replaces the WHOLE value rather than its first string: an
-// http.Header is a map[string][]string, so a gateway that echoes the
-// request as JSON echoes the header map as Go holds it, and a header
-// carrying two values — `{"Api-Key":["first","…"]}` — would otherwise
-// have had only the first masked. Which of a header's values is the
-// live credential is not something a sanitizer can know.
-//
-// The value is matched as JSON strings rather than as "everything up
-// to the next delimiter", because a delimiter can appear INSIDE one: a
-// value containing "]" ended an array match early and left the values
-// after it in the clear, and an escaped quote ended a string match
-// early. jsonStringAtom is the standard idiom for one JSON string with
-// its escapes, and the array alternative is a sequence of those.
-//
-// Both closing delimiters are optional, and so is the atom's own
-// closing quote, because a body is often clipped before it reaches
-// here and a value cut mid-token would otherwise match nothing and
-// travel on as a partial key. The replacement is always a closed
-// string, so a clipped snippet still reads as the JSON it came from,
-// an array rendered as the string "[REDACTED]".
-//
-// Best-effort even so: this masks a credential that appears as the
-// value of a header it recognises by name, in JSON or as a header
-// line. A credential nested further — inside an object under one of
-// these names, in XML, in form encoding — needs its own pattern, and
-// what closes the class instead is a provider not quoting a raw
-// upstream body into an error at all, which is issue #665.
+// jsonStringAtom is one JSON string with its escapes. The closing quote
+// is optional because a clipped body arrives without it, and a value cut
+// mid-token must still match rather than travel on as a partial key.
 const jsonStringAtom = `"[^"\\]*(?:\\.[^"\\]*)*"?`
 
+// quotedSecretEchoPattern masks the same headers when the upstream
+// renders them as JSON, which secretEchoPattern cannot reach: it needs
+// the name followed directly by ":" or "=", and JSON puts a quote
+// between them. The whole value goes, at any arity — an http.Header is
+// a map[string][]string, and which of its values is live is not
+// something a sanitizer can know — but the header's NAME is kept, since
+// knowing which credential to rotate is the actionable half.
+//
+// Matched as JSON strings rather than up to the next delimiter, because
+// a delimiter can appear inside one. Still best-effort: a credential
+// nested deeper, or in a format other than JSON, needs its own pattern.
+// What closes the class is a provider not quoting a raw upstream body
+// into an error at all (#665).
 var quotedSecretEchoPattern = regexp.MustCompile(
 	`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*)` +
 		`(?:\[\s*(?:` + jsonStringAtom + `\s*,?\s*)*\]?|` + jsonStringAtom + `)`)
 
-// SanitizeErrorBody trims whitespace, truncates to maxLen bytes, and
-// masks sequences that look like API keys or Authorization headers so
-// the snippet can safely be included in user-facing error messages.
-// Intended for provider ListModels and Chat error paths that include
-// the raw upstream response body for debuggability.
+// SanitizeErrorBody masks anything that looks like a credential in an
+// upstream error body, trims it and cuts it to maxLen bytes, so the
+// snippet is safe to show. For the provider ListModels and Chat paths
+// that quote a raw response body for debuggability.
 //
-// With a positive maxLen the input is cut to that length BEFORE the
-// masking passes, so the work is bounded by what the caller asked to
-// see rather than by what the upstream sent: these bodies are read
-// with an unbounded io.ReadAll in several list-models paths, and
-// running two regexes over megabytes to show 300 bytes of it is work
-// nobody asked for. Nothing escapes the mask that way — content past
-// the cut cannot reach the output either, and a credential straddling
-// the cut keeps the marker that makes it recognisable, so its
-// surviving head is still masked. Masking can lengthen the string (a
-// short value becomes "[REDACTED]"), which is why the truncation below
-// still runs after it.
+// A positive maxLen also bounds the WORK: the input is cut first, since
+// several of those paths read their body with an unbounded io.ReadAll
+// and scanning megabytes to show 300 bytes is pointless. Nothing
+// escapes the mask that way — content past the cut cannot reach the
+// output either, and a credential straddling it keeps the marker that
+// makes it recognisable. Masking can lengthen a string, so the cut runs
+// again after it.
 func SanitizeErrorBody(body []byte, maxLen int) string {
 	if maxLen > 0 && len(body) > maxLen {
 		body = body[:runeBoundaryBefore(string(body), maxLen)]

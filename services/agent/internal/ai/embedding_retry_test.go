@@ -12,11 +12,9 @@ import (
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
 )
 
-// retryFakeEmbedder scripts a deterministic sequence of Embed
-// outcomes so a test can pin exactly how many upstream calls one
-// logical call becomes. Past the end of the script it keeps
-// returning the last scripted outcome, so an "always fails" case
-// needs one entry, not one per attempt.
+// retryFakeEmbedder scripts Embed outcomes so a test can pin how many
+// upstream calls one logical call becomes. Past the end of the script
+// the last outcome repeats, so "always fails" needs one entry.
 type retryFakeEmbedder struct {
 	calls     int64
 	lastTexts []string
@@ -51,20 +49,15 @@ func (f *retryFakeEmbedder) Dimensions() int                  { return 3 }
 func (f *retryFakeEmbedder) ModelName() string                { return "fake-embed-model" }
 func (f *retryFakeEmbedder) Validate(_ context.Context) error { return errors.New("validate-sentinel") }
 
-// fastRetryEmbedder builds the decorator with a 1ms base backoff
-// so the retry loop does not spend real seconds in tests. It
-// bypasses WithEmbeddingRetry's env read on purpose: the backoff
-// is not operator-tunable, so a test cannot shorten it from the
-// environment the way the LLM retry tests do.
+// fastRetryEmbedder builds the decorator with a 1ms backoff. It bypasses
+// WithEmbeddingRetry because the backoff is not operator-tunable, so a
+// test cannot shorten it from the environment.
 func fastRetryEmbedder(inner goembedding.Provider, maxAttempts int) goembedding.Provider {
 	return &retryingEmbedder{inner: inner, maxAttempts: maxAttempts, baseBackoff: time.Millisecond}
 }
 
-// TestEmbeddingRetry_FailsOnceThenSucceeds is the motivating case:
-// the GOAWAY that cost one analysis area its whole consolidation
-// pass. One logical call becomes two upstream calls, and the
-// vectors come back intact — the caller cannot tell a retry
-// happened.
+// The motivating case: the GOAWAY that cost an area its consolidation
+// pass. One logical call becomes two, vectors intact.
 func TestEmbeddingRetry_FailsOnceThenSucceeds(t *testing.T) {
 	want := [][]float64{{0.1, 0.2, 0.3}, {0.4, 0.5, 0.6}}
 	inner := &retryFakeEmbedder{scripted: []embedScript{
@@ -91,10 +84,8 @@ func TestEmbeddingRetry_FailsOnceThenSucceeds(t *testing.T) {
 	}
 }
 
-// TestEmbeddingRetry_PassesTextsThroughUnchanged pins that the
-// retry re-issues the SAME batch. The phases pass a deduplicated
-// slice and then index the returned vectors positionally against
-// it, so a retry that reordered or trimmed the batch would attach
+// The phases index the returned vectors positionally against the texts
+// they sent, so a retry that reordered or trimmed the batch would attach
 // the wrong vector to a finding.
 func TestEmbeddingRetry_PassesTextsThroughUnchanged(t *testing.T) {
 	inner := &retryFakeEmbedder{scripted: []embedScript{
@@ -116,10 +107,8 @@ func TestEmbeddingRetry_PassesTextsThroughUnchanged(t *testing.T) {
 	}
 }
 
-// TestEmbeddingRetry_AlwaysFails_BoundedAndErrorUnchanged covers
-// the permanent failure: the attempt budget bounds it, and the
-// provider's own error reaches the caller unwrapped so the
-// phase's existing warning reads exactly as it does today.
+// A permanent failure: bounded by the budget, and the provider's error
+// reaches the caller unwrapped so each phase's warning reads as before.
 func TestEmbeddingRetry_AlwaysFails_BoundedAndErrorUnchanged(t *testing.T) {
 	sentinel := errors.New("openai embedding: 401 invalid api key")
 	inner := &retryFakeEmbedder{scripted: []embedScript{{err: sentinel}}}
@@ -136,9 +125,8 @@ func TestEmbeddingRetry_AlwaysFails_BoundedAndErrorUnchanged(t *testing.T) {
 	}
 }
 
-// TestEmbeddingRetry_SingleAttemptBudgetDisablesRetry pins the
-// off switch: EMBEDDING_RETRY_MAX_ATTEMPTS=1 restores exactly the
-// single-shot behaviour that predates this decorator.
+// The off switch: a budget of 1 is the single-shot behaviour this
+// decorator replaced.
 func TestEmbeddingRetry_SingleAttemptBudgetDisablesRetry(t *testing.T) {
 	inner := &retryFakeEmbedder{scripted: []embedScript{{err: errors.New("boom")}}}
 
@@ -150,10 +138,8 @@ func TestEmbeddingRetry_SingleAttemptBudgetDisablesRetry(t *testing.T) {
 	}
 }
 
-// TestEmbeddingRetry_ParentContextCancelled_NoRetry pins that a
-// cancelled run is not kept alive by the retry budget: the loop
-// makes no second attempt and reports the cancellation rather
-// than the upstream error that happened to fire alongside it.
+// A cancelled run is not kept alive by the retry budget, and reports the
+// cancellation rather than an upstream error that fired alongside it.
 func TestEmbeddingRetry_ParentContextCancelled_NoRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -168,9 +154,8 @@ func TestEmbeddingRetry_ParentContextCancelled_NoRetry(t *testing.T) {
 	}
 }
 
-// TestEmbeddingRetry_ParentContextExpired_NoRetry is the other
-// flavour of a dead parent: the run's own duration cap fired.
-// It must behave like cancellation, not like a transient failure.
+// The other flavour of a dead parent: the run's duration cap fired. It
+// must behave like cancellation, not like a transient failure.
 func TestEmbeddingRetry_ParentContextExpired_NoRetry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
 	defer cancel()
@@ -186,11 +171,8 @@ func TestEmbeddingRetry_ParentContextExpired_NoRetry(t *testing.T) {
 	}
 }
 
-// TestEmbeddingRetry_CancelDuringBackoff_BailsImmediately pins
-// that the backoff sleep is context-aware. A run cancelled while
-// the decorator is waiting out a backoff must not sit on the
-// timer: with a long base backoff the test would block for
-// seconds if the select on ctx.Done() were missing.
+// The backoff sleep is context-aware: without the select on ctx.Done()
+// this blocks for the full 30s backoff.
 func TestEmbeddingRetry_CancelDuringBackoff_BailsImmediately(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -199,9 +181,9 @@ func TestEmbeddingRetry_CancelDuringBackoff_BailsImmediately(t *testing.T) {
 	inner := &retryFakeEmbedder{
 		scripted: []embedScript{{err: errors.New("transient")}},
 		onCall: func() {
-			// Cancel from inside the call, so the parent context
-			// is still healthy when the decorator checks it and
-			// dies while the backoff timer is running.
+			// Cancel from inside the call, so the context is still
+			// healthy at the decorator's check and dies during the
+			// backoff.
 			if cancelledAfterFirst.CompareAndSwap(false, true) {
 				go func() {
 					time.Sleep(10 * time.Millisecond)
@@ -231,10 +213,8 @@ func TestEmbeddingRetry_CancelDuringBackoff_BailsImmediately(t *testing.T) {
 	}
 }
 
-// TestEmbeddingRetry_PassThroughMethods pins that everything but
-// Embed delegates untouched — a wrapped provider must report the
-// same dimensions and model name, because both are written
-// alongside the vectors for migration tracking.
+// Everything but Embed delegates untouched. Dimensions and model name
+// are written alongside the vectors for migration tracking.
 func TestEmbeddingRetry_PassThroughMethods(t *testing.T) {
 	inner := &retryFakeEmbedder{}
 	decorated := fastRetryEmbedder(inner, 3)
@@ -254,20 +234,16 @@ func TestEmbeddingRetry_PassThroughMethods(t *testing.T) {
 	}
 }
 
-// TestWithEmbeddingRetry_NilProviderStaysNil is load-bearing: "no
-// embedding provider configured" is a supported state the agent
-// tests for with `== nil` in a dozen places, and a decorator
-// around nothing would pass every one of those checks and panic
-// on first use.
+// Load-bearing: the agent tests for "no embedding provider" with
+// `== nil` in a dozen places, and a typed nil passes all of them.
 func TestWithEmbeddingRetry_NilProviderStaysNil(t *testing.T) {
 	if got := WithEmbeddingRetry(nil); got != nil {
 		t.Fatalf("WithEmbeddingRetry(nil) = %#v, want a nil interface", got)
 	}
 }
 
-// TestWithEmbeddingRetry_HonoursEnvBudget covers the operator
-// knob: the env var sets the attempt budget, and a value below 1
-// is floored rather than turning the loop into a no-call.
+// The operator knob, including a value below 1 floored rather than
+// turning the loop into a no-call.
 func TestWithEmbeddingRetry_HonoursEnvBudget(t *testing.T) {
 	cases := []struct {
 		name string
@@ -298,9 +274,8 @@ func TestWithEmbeddingRetry_HonoursEnvBudget(t *testing.T) {
 	}
 }
 
-// TestFitsBeforeDeadline pins the predicate that decides whether
-// another attempt is affordable, deterministically — the loop test
-// below can only exercise it through real clocks.
+// The affordability predicate, pinned deterministically — the loop test
+// below can only reach it through real clocks.
 func TestFitsBeforeDeadline(t *testing.T) {
 	t.Run("no_deadline_always_fits", func(t *testing.T) {
 		if !fitsBeforeDeadline(context.Background(), time.Hour) {
@@ -334,15 +309,10 @@ func TestFitsBeforeDeadline(t *testing.T) {
 	})
 }
 
-// TestEmbeddingRetry_StopsWhenTheBudgetCannotHoldAnotherAttempt is the
-// reason the predicate exists. Every caller sits inside a context
-// shared with work that follows the embedding — Phase 9's persistence
-// budget also pays for the attempt record and the superseded-result
-// cleanup, the reflection hop's budget also pays for the ledger writes
-// — so an attempt that cannot finish would spend that budget, return
-// ctx.Err() anyway, and take the following work down with it. The
-// retry gives up instead, leaving the caller the provider's error and
-// the time it had left: what it had before this decorator existed.
+// Why the predicate exists: callers share their context with the work
+// that follows the embedding (Phase 9's attempt record, the reflection
+// hop's ledger writes), so an attempt that cannot finish would spend
+// that budget and fail anyway. The retry gives up with time left.
 func TestEmbeddingRetry_StopsWhenTheBudgetCannotHoldAnotherAttempt(t *testing.T) {
 	// One attempt takes 300ms against a 450ms budget, so a second
 	// (300ms + backoff) cannot fit in the ~150ms left.
@@ -368,8 +338,8 @@ func TestEmbeddingRetry_StopsWhenTheBudgetCannotHoldAnotherAttempt(t *testing.T)
 	}
 }
 
-// TestEmbeddingRetry_RetriesWhenTheBudgetIsAmple is the other side of
-// the same gate: a generous deadline must not make the retry timid.
+// The other side of the gate: a generous deadline must not make the
+// retry timid.
 func TestEmbeddingRetry_RetriesWhenTheBudgetIsAmple(t *testing.T) {
 	inner := &retryFakeEmbedder{scripted: []embedScript{
 		{err: errors.New("openai embedding: GOAWAY")},
@@ -387,13 +357,9 @@ func TestEmbeddingRetry_RetriesWhenTheBudgetIsAmple(t *testing.T) {
 	}
 }
 
-// TestErrorFactsForLog pins what the retry warning is allowed to say
-// about a failure: a status when the provider formatted one, the
-// error's size, and no text from it at all. A provider quotes the raw
-// response body into its error — up to 40 MiB of it — so a line that
-// quoted any of that would be carrying whatever the upstream put
-// there, credentials included, on paths that previously discarded the
-// error entirely.
+// What the warning may say about a failure: a status, a size, and no
+// text from the error — a provider quotes up to 40 MiB of raw response
+// body into its own.
 func TestErrorFactsForLog(t *testing.T) {
 	t.Run("nil", func(t *testing.T) {
 		if status, size := errorFactsForLog(nil); status != 0 || size != 0 {
@@ -415,8 +381,8 @@ func TestErrorFactsForLog(t *testing.T) {
 	})
 
 	t.Run("transport_failure_has_no_status", func(t *testing.T) {
-		// The motivating failure: the server never answered, so the
-		// absence of a status is itself the diagnostic.
+		// The server never answered, so the absent status is itself
+		// the diagnostic.
 		err := errors.New("openai embedding: failed to read response: http2: server sent GOAWAY and closed the connection")
 		if status, _ := errorFactsForLog(err); status != 0 {
 			t.Errorf("status = %d, want 0 for a transport failure", status)
@@ -424,9 +390,8 @@ func TestErrorFactsForLog(t *testing.T) {
 	})
 
 	t.Run("ignores_a_status_buried_in_the_body", func(t *testing.T) {
-		// Only the head is scanned, which is where a provider writes
-		// its own prefix. A number the upstream echoed deep in a body
-		// is not this error's status.
+		// A number the upstream echoed deep in a body is not this
+		// error's status.
 		err := fmt.Errorf("openai embedding: failed to read response: %s(HTTP 418)", strings.Repeat("x", errorHeadBytesForStatus))
 		if status, _ := errorFactsForLog(err); status != 0 {
 			t.Errorf("status = %d, want 0 — only the head is scanned", status)
@@ -434,9 +399,8 @@ func TestErrorFactsForLog(t *testing.T) {
 	})
 
 	t.Run("reads_a_typed_status_from_a_wrapped_sdk_error", func(t *testing.T) {
-		// The AWS SDK's response error carries HTTPStatusCode(), and
-		// the bedrock provider wraps it with %w — so a throttle must
-		// report 429 rather than reading as a transport failure.
+		// The SDK's status survives the provider's %w wrapping here
+		// and not in the text.
 		err := fmt.Errorf("bedrock embedding: failed on input 3: %w",
 			fmt.Errorf("InvokeModel failed: %w", &fakeStatusError{status: 429}))
 		if status, _ := errorFactsForLog(err); status != 429 {
@@ -445,8 +409,7 @@ func TestErrorFactsForLog(t *testing.T) {
 	})
 
 	t.Run("reads_the_sdk_text_status_shape", func(t *testing.T) {
-		// And when a wrapping has flattened the typed error away, the
-		// SDK's own rendering still carries it.
+		// And when a wrapping flattened the typed error away.
 		err := errors.New("bedrock embedding: failed on input 3: operation error BedrockRuntime: InvokeModel, https response error StatusCode: 429, RequestID: abc, ThrottlingException")
 		if status, _ := errorFactsForLog(err); status != 429 {
 			t.Errorf("status = %d, want 429 from the SDK text shape", status)
@@ -454,9 +417,8 @@ func TestErrorFactsForLog(t *testing.T) {
 	})
 
 	t.Run("bounded_work_on_a_huge_error", func(t *testing.T) {
-		// Bounding the scanned input is what bounds the work: this runs
-		// synchronously, before the cancellable wait, and a provider
-		// will hand over tens of megabytes.
+		// This runs before the cancellable wait, and a provider will
+		// hand over tens of megabytes.
 		err := fmt.Errorf("openai embedding: API error (HTTP 502): %s", strings.Repeat("<html>gateway</html>", 2<<20)) // ~42 MB
 		start := time.Now()
 		status, size := errorFactsForLog(err)
@@ -472,8 +434,7 @@ func TestErrorFactsForLog(t *testing.T) {
 	})
 
 	t.Run("returned_error_is_untouched", func(t *testing.T) {
-		// The caller still gets the provider's own error in full — the
-		// phase that owns the work logs it when the attempts are spent.
+		// The phase that owns the work logs it in full.
 		sentinel := fmt.Errorf("openai embedding: API error (HTTP 401): %s", strings.Repeat("x", 4096))
 		inner := &retryFakeEmbedder{scripted: []embedScript{{err: sentinel}}}
 		_, err := fastRetryEmbedder(inner, 2).Embed(context.Background(), []string{"a"})
@@ -483,9 +444,8 @@ func TestErrorFactsForLog(t *testing.T) {
 	})
 }
 
-// fakeStatusError stands in for the AWS SDK's response error: the only
-// thing that matters here is that it exposes HTTPStatusCode(), which
-// is how gollm.WrapUpstream reads a status without an SDK import too.
+// fakeStatusError stands in for the AWS SDK's response error; all that
+// matters is that it exposes HTTPStatusCode().
 type fakeStatusError struct{ status int }
 
 func (e *fakeStatusError) Error() string       { return "https response error" }

@@ -10,20 +10,16 @@ import (
 	"unicode/utf8"
 )
 
-// TestSanitizeErrorBody_RedactsEchoedCredentials covers both shapes an
-// upstream echoes a credential in: a header line, and the same header
-// rendered as JSON. The JSON shape is the one that used to survive —
-// the header-line pattern needs the name followed directly by ":" or
-// "=", and JSON puts a quote between them — and it mattered for a key
-// with no recognisable prefix, such as an Azure OpenAI key's 32 hex
-// characters, which neither the "sk-" nor the "Bearer" branch reaches.
+// Both shapes an upstream echoes a credential in: a header line, and
+// the same header as JSON. The JSON one used to survive, which mattered
+// for a key with no prefix the other branches recognise — an Azure
+// OpenAI key is 32 hex characters.
 func TestSanitizeErrorBody_RedactsEchoedCredentials(t *testing.T) {
 	secret := "0123456789abcdef0123456789abcdef"
 	cases := []struct {
 		name string
 		body string
-		// keep is a fragment that must survive, so redaction does not
-		// swallow the diagnostic along with the credential.
+		// keep must survive: redaction may not swallow the diagnostic.
 		keep string
 	}{
 		{"json_api_key", `{"error":"unauthorized","headers":{"api-key":"` + secret + `"}}`, "unauthorized"},
@@ -54,9 +50,8 @@ func TestSanitizeErrorBody_RedactsEchoedCredentials(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_LeavesInnocuousBodiesAlone keeps the sanitizer
-// from eating the error it exists to show. A body that merely mentions
-// a key by name, with no value beside it, is the common 401 shape.
+// The sanitizer must not eat the error it exists to show. A body naming
+// a key with no value beside it is the common 401 shape.
 func TestSanitizeErrorBody_LeavesInnocuousBodiesAlone(t *testing.T) {
 	body := `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}`
 	if got := SanitizeErrorBody([]byte(body), 0); got != body {
@@ -64,9 +59,7 @@ func TestSanitizeErrorBody_LeavesInnocuousBodiesAlone(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_TruncatesAfterRedacting pins the order: a
-// credential past maxLen is removed from the string before the string
-// is cut, so no caller can be handed a half-masked key.
+// No caller may be handed a half-masked key.
 func TestSanitizeErrorBody_TruncatesAfterRedacting(t *testing.T) {
 	secret := "0123456789abcdef0123456789abcdef"
 	body := strings.Repeat("x", 100) + `{"api-key":"` + secret + `"}`
@@ -79,11 +72,8 @@ func TestSanitizeErrorBody_TruncatesAfterRedacting(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_RedactsATruncatedJSONValue covers the body that
-// was clipped before it got here — the agent's embedding retry bounds a
-// provider error before logging it, so the value can arrive without its
-// closing quote. A pattern that insisted on one would match nothing and
-// pass the partial key straight through.
+// A clipped body arrives without its closing quote, and a pattern that
+// insisted on one would match nothing and pass the partial key through.
 func TestSanitizeErrorBody_RedactsATruncatedJSONValue(t *testing.T) {
 	secret := "0123456789abcdef0123456789abcdef"
 	full := `{"error":"unauthorized","headers":{"api-key":"` + secret + `"}}`
@@ -98,10 +88,9 @@ func TestSanitizeErrorBody_RedactsATruncatedJSONValue(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_RedactsAMarshalledHeaderMap covers the shape a
-// Go gateway echoing the request produces: http.Header is a
-// map[string][]string, so each value marshals as an ARRAY and the
-// quote no longer follows the colon directly.
+// The shape a Go gateway produces: http.Header is a map[string][]string,
+// so a value marshals as an array and the quote no longer follows the
+// colon.
 func TestSanitizeErrorBody_RedactsAMarshalledHeaderMap(t *testing.T) {
 	secret := "0123456789abcdef0123456789abcdef"
 	header := http.Header{}
@@ -125,8 +114,7 @@ func TestSanitizeErrorBody_RedactsAMarshalledHeaderMap(t *testing.T) {
 		t.Errorf("want innocuous headers untouched, got %q", got)
 	}
 
-	// And the same body clipped mid-value, as the agent's embedding
-	// retry hands it over.
+	// And the same body clipped mid-value.
 	for _, cut := range []int{len(marshalled) - 30, len(marshalled) - 12, len(marshalled) - 3} {
 		clipped := SanitizeErrorBody(marshalled[:cut], 0)
 		if strings.Contains(clipped, secret[:8]) {
@@ -135,11 +123,8 @@ func TestSanitizeErrorBody_RedactsAMarshalledHeaderMap(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_RedactsEveryValueInAHeaderArray pins that the
-// whole value is masked, not its first string. An http.Header can hold
-// several values under one name, so masking the first would leave the
-// rest — and which of them is the live credential is not something a
-// sanitizer can know.
+// The whole value is masked, not its first string: a header can hold
+// several values and which is live is not knowable here.
 func TestSanitizeErrorBody_RedactsEveryValueInAHeaderArray(t *testing.T) {
 	secret := "0123456789abcdef0123456789abcdef"
 	header := http.Header{}
@@ -166,8 +151,7 @@ func TestSanitizeErrorBody_RedactsEveryValueInAHeaderArray(t *testing.T) {
 		t.Errorf("want the diagnostic to survive, got %q", got)
 	}
 
-	// Every clip through the array, including one landing inside the
-	// second value, must leave nothing recognisable behind.
+	// Every clip through the array must leave nothing recognisable.
 	for cut := len(marshalled) - 1; cut > strings.Index(string(marshalled), "Api-Key"); cut-- {
 		clipped := SanitizeErrorBody(marshalled[:cut], 0)
 		if strings.Contains(clipped, secret[:8]) {
@@ -176,11 +160,9 @@ func TestSanitizeErrorBody_RedactsEveryValueInAHeaderArray(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_MasksABase64BearerToken covers the alphabet a
-// bearer token actually uses. Standard base64 carries "+", "/" and "="
-// padding, and a class that stopped at word characters ended the match
-// on the first of them — leaving the token in the string it was meant
-// to be removed from.
+// The alphabet a bearer token actually uses: standard base64 carries
+// "+", "/" and "=", and a word-character class ended the match on the
+// first of them.
 func TestSanitizeErrorBody_MasksABase64BearerToken(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -205,11 +187,9 @@ func TestSanitizeErrorBody_MasksABase64BearerToken(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_RespectsJSONStringBoundaries covers the
-// delimiters that can appear INSIDE a value. Matching "everything up
-// to the next ]" ended an array early at a bracket in the first value
-// and left the ones after it in the clear; matching "everything up to
-// the next quote" ended a string early at an escaped quote.
+// Delimiters that appear inside a value: a bracket in the first array
+// value ended the array match early and left the rest in the clear, and
+// an escaped quote ended a string match early.
 func TestSanitizeErrorBody_RespectsJSONStringBoundaries(t *testing.T) {
 	secret := "0123456789abcdef0123456789abcdef"
 	cases := []struct {
@@ -261,11 +241,9 @@ func TestSanitizeErrorBody_RespectsJSONStringBoundaries(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_StopsAtAnEscapedBackslash pins the other half
-// of escape handling: a value ending in an escaped backslash ends
-// there, so the mask must not run on and swallow the fields after it.
-// The pair of cases matters — an atom that mishandles escapes either
-// stops too early (leaking) or too late (eating the diagnostic).
+// The other half of escape handling: a value ending in an escaped
+// backslash ends there, so the mask must not swallow what follows. An
+// atom that mishandles escapes either leaks or eats the diagnostic.
 func TestSanitizeErrorBody_StopsAtAnEscapedBackslash(t *testing.T) {
 	got := SanitizeErrorBody([]byte(`{"api-key":"ab\\","next":"keep-me"}`), 0)
 	want := `{"api-key":"[REDACTED]","next":"keep-me"}`
@@ -274,10 +252,8 @@ func TestSanitizeErrorBody_StopsAtAnEscapedBackslash(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_BoundsWorkByMaxLen pins that a caller asking
-// for 300 bytes does not pay to scan megabytes. The list-models paths
-// read their bodies with an unbounded io.ReadAll, so the input is
-// whatever the upstream sent.
+// A caller asking for 300 bytes must not pay to scan megabytes: the
+// list-models paths read their bodies with an unbounded io.ReadAll.
 func TestSanitizeErrorBody_BoundsWorkByMaxLen(t *testing.T) {
 	secret := "0123456789abcdef0123456789abcdef"
 	big := append([]byte(`{"error":"unauthorized","headers":{"api-key":"`+secret+`"},"detail":"`),
@@ -301,10 +277,8 @@ func TestSanitizeErrorBody_BoundsWorkByMaxLen(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_MasksACredentialStraddlingMaxLen is the reason
-// cutting the input first is safe: the marker that makes a credential
-// recognisable precedes it, so the head that survives the cut is still
-// matched and masked.
+// Why cutting the input first is safe: the marker that makes a
+// credential recognisable precedes it, so the surviving head is masked.
 func TestSanitizeErrorBody_MasksACredentialStraddlingMaxLen(t *testing.T) {
 	secret := "0123456789abcdef0123456789abcdef"
 	for _, shape := range []string{
@@ -321,13 +295,11 @@ func TestSanitizeErrorBody_MasksACredentialStraddlingMaxLen(t *testing.T) {
 	}
 }
 
-// TestSanitizeErrorBody_CutsOnRuneBoundaries keeps a non-ASCII body
-// readable. These snippets travel into JSON error responses and logs,
-// and a halved character shows up as a replacement glyph in the middle
-// of the upstream complaint someone is trying to read.
+// A halved character shows up as a replacement glyph in the middle of
+// the upstream complaint these snippets exist to carry.
 func TestSanitizeErrorBody_CutsOnRuneBoundaries(t *testing.T) {
 	// Three-byte runes against caps that are not multiples of three, so
-	// both the input cut and the output cut land inside a character.
+	// both cuts land inside a character.
 	body := strings.Repeat("ü", 200) + "€" + strings.Repeat("ß", 200)
 	for _, maxLen := range []int{1, 2, 7, 50, 101, 299, 300} {
 		got := SanitizeErrorBody([]byte(body), maxLen)
