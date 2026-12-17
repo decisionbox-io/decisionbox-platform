@@ -1052,19 +1052,13 @@ func (r *RunRepository) Discard(ctx context.Context, runID string, attempt int) 
 	return nil
 }
 
-// GetOtherRunningByProject returns an active run for the project that is NOT
-// the given one, or nil. It is the project's one overlap reader: every
-// caller that asks "may another run start here" asks through this.
+// GetOtherRunningByProject returns an active run for the project other than
+// excludeRunID, or nil. The project's only overlap reader.
 //
-// The exclusion has to be part of the FILTER. Both callers hold a document
-// that already satisfies the predicate by the time they ask — the trigger
-// path reserved a `pending` run before the check, the resume path flipped
-// its own run to `running` — so an unexcluded read has at least two matching
-// documents and FindOne, which imposes no ordering, may return either. Given
-// its own document back, a caller comparing ids afterwards concludes there
-// is no competitor and starts a second concurrent run on the project.
-// Ordering the read would only decide which document came back; it is the
-// question that is wrong, not the answer, so it is asked here instead.
+// The exclusion must be in the filter: every caller already holds a matching
+// document when it asks, and FindOne has no ordering, so excluding
+// afterwards reads as "nobody else" whenever the read returns the caller's
+// own run (#491).
 func (r *RunRepository) GetOtherRunningByProject(ctx context.Context, projectID, excludeRunID string) (*models.DiscoveryRun, error) {
 	filter := bson.M{
 		"project_id": projectID,

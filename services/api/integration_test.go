@@ -500,19 +500,10 @@ func TestInteg_TriggerDiscovery_NoAreas_FullRun(t *testing.T) {
 
 // A /discover call must be refused while a run is in flight for the project.
 //
-// This assertion used to be disabled as non-deterministic, and it was: the
-// handler reserved its run id BEFORE asking whether anything else was
-// running, so the seeded run and the fresh `pending` one both matched the
-// overlap predicate, the unordered read could return either, and the
-// handler's own `running.ID != runID` comparison turned "it returned mine"
-// into "nothing else is running". The read now excludes the reservation in
-// the filter, which is the whole point of the fix, so the answer no longer
-// depends on which document Mongo reaches first and the 409 is owed every
-// time.
-//
-// Against real Mongo, through the real handler, because the bug was in how
-// the query and the handler fit together — a mocked repository is exactly
-// what let it through.
+// Disabled as non-deterministic until #491: the handler reserved its run id
+// before asking, so two documents matched the overlap predicate and the
+// unordered read could return either. Through the real handler against real
+// Mongo, because the bug was in how the query and the handler fit together.
 func TestInteg_TriggerDiscovery_AlreadyRunning(t *testing.T) {
 	project := models.Project{
 		Name: "Conflict Test", Domain: "gaming", Category: "match3",
@@ -553,10 +544,8 @@ func TestInteg_TriggerDiscovery_AlreadyRunning(t *testing.T) {
 		t.Errorf("run_id = %v, want the in-flight run %s — the refusal has to name the run in the way", data["run_id"], inFlightID)
 	}
 
-	// The refused call reserved a run id of its own before it asked. Left
-	// `pending` that document is not terminal, so it is not resumable, and
-	// it counts as active for the next trigger — one refused run would
-	// block the project for as long as the sweeper took to notice.
+	// The refused call reserved a run id of its own before it asked; left
+	// `pending` it would count as active for the next trigger.
 	var leftPending int64
 	leftPending, err = testDB.Collection("discovery_runs").CountDocuments(context.Background(), bson.M{
 		"project_id": id,

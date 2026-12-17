@@ -113,12 +113,8 @@ type RunRepo interface {
 	// attempt nobody evaluated.
 	Discard(ctx context.Context, runID string, attempt int) error
 	// GetOtherRunningByProject answers "is another run active for this
-	// project", excluding one. Both callers need the exclusion, which is why
-	// there is no unexcluded variant: by the time either asks, it already
-	// holds a document the predicate matches — the trigger path reserved a
-	// `pending` run, the resume path flipped its own to `running` — and a
-	// reader that could hand that document back lets a caller comparing ids
-	// afterwards conclude it is alone.
+	// project", excluding one. Every caller needs the exclusion, which is
+	// why there is no unexcluded variant.
 	GetOtherRunningByProject(ctx context.Context, projectID, excludeRunID string) (*models.DiscoveryRun, error)
 	Fail(ctx context.Context, runID string, errMsg string) error
 	// FailAttempt marks a run failed only if it is still on the given

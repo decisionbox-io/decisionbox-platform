@@ -347,19 +347,13 @@ func checkRequestedAreas(p *models.Project, requested []string) error {
 }
 
 // cancelReservedRun releases the run id StartRun reserved before the overlap
-// check, for a start that is being refused after it.
+// check, for a start refused after it. Best effort — the refusal stands
+// either way.
 //
-// Detached from the request, for the reason withCleanup exists. A run left
-// `pending` is the worse outcome by far — it is not terminal, so it is not
-// resumable, and it counts as active for the very overlap check this one
-// just lost, so it blocks every new run for the project until the API
-// restarts and its startup sweep clears it. The request context is the one
-// thing that cannot be trusted to carry that write: a cancelled context is
-// itself a way the overlap read fails, so the branch that most needs this
-// cleanup is the branch whose context is already dead.
-//
-// Best effort beyond that: the refusal is the answer the caller needs, and
-// failing to tidy up must not change it.
+// Detached, because a cancelled context is one way that read fails: the
+// branch that most needs this cleanup is the one whose context is dead. A
+// run left `pending` is not resumable and still counts as active, blocking
+// the project until the API restarts (CleanupStaleRuns is a startup sweep).
 func (h *DiscoveriesHandler) cancelReservedRun(ctx context.Context, runID string) {
 	withCleanup(ctx, func(ctx context.Context) {
 		if err := h.runRepo.Cancel(ctx, runID); err != nil {
@@ -517,37 +511,18 @@ func (h *DiscoveriesHandler) StartRun(ctx context.Context, opts discoverytrigger
 	ck := policy.GetChecker()
 	_, isNoop := ck.(policy.NoopChecker)
 	if opts.SkipIfRunning || isNoop {
-		// The exclusion goes in the QUERY, not in a comparison afterwards.
-		// The run id above is already a `pending` document, so by now TWO
-		// documents satisfy the overlap predicate and an unsorted read may
-		// hand back either. When it handed back our own reservation, a
-		// post-hoc `running.ID != runID` was false, the guard concluded
-		// nothing else was running, and a second agent started on a project
-		// that already had one — two full runs, both to completion, on a
-		// trigger that explicitly asked to be skipped. Sorting would only
-		// have decided WHICH document came back, so it fixes nothing here:
-		// the question has to be asked as "is anything ELSE active".
+		// runID is already a `pending` document, so it has to be excluded in
+		// the query rather than compared afterwards (#491).
 		//
-		// What this does NOT make atomic, as an accepted limit: reserve and
-		// check are still two writes, so in the window where both
-		// reservations land before either read, two simultaneous triggers
-		// each see the other and both stand down, leaving an idle project.
-		// Every other interleaving picks a single winner. That is the
-		// conservative side of the trade and the one this guard exists to
-		// take — a loud, free refusal a retry clears, in place of two full
-		// runs on one project — and it is how the invariant is already paid
-		// for one function down, where the resume re-check settles for "at
-		// least one of the two sees the other". Single-winner admission
-		// means atomic admission (a unique partial index over active runs,
-		// or admission by findOneAndUpdate), which changes how every
-		// deployment admits runs: #668.
+		// Not atomic, as an accepted limit: reserve and check are two
+		// writes, so two simultaneous triggers can each see the other and
+		// both stand down, leaving an idle project. Single-winner admission
+		// needs an atomic reservation — #668.
 		running, err := h.runRepo.GetOtherRunningByProject(ctx, opts.ProjectID, runID)
 		if err != nil {
-			// Fail closed, as the resume path does for the same read. Under
-			// the no-op checker this is the ONLY bound on per-project
-			// concurrency, so "I could not tell" has to mean "do not
-			// start": swallowing the error buys a duplicate run of the
-			// entire LLM workload to find out what the read would have said.
+			// Fail closed, as the resume path does for the same read: under
+			// the no-op checker this is the only bound on per-project
+			// concurrency, so an unanswerable check cannot mean "go ahead".
 			h.cancelReservedRun(ctx, runID)
 			return discoverytrigger.Result{}, fmt.Errorf("failed to check for a competing run: %w", err)
 		}

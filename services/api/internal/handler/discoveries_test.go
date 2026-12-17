@@ -912,20 +912,8 @@ func TestDiscoveriesHandler_StartRun_SkipIfRunning_EnforcedUnderAdvisoryChecker(
 	}
 }
 
-// The overlap check must exclude the run id StartRun reserved a few lines
-// earlier, in the QUERY rather than in a comparison afterwards.
-//
-// This is the shape of #491. Two documents satisfy the overlap predicate by
-// the time the check runs — the run already in flight and the `pending` one
-// just reserved — and the reader imposes no ordering over them. The handler
-// used to ask the unqualified question and then drop the answer when it
-// happened to be its own run (`running.ID != runID`), so whenever the read
-// reached the newer document the guard reported an idle project and a second
-// agent started. Both runs then went to completion on one project: ten
-// insights, then nine more nine minutes later.
-//
-// The in-flight run is seeded an hour in the past so the reservation is
-// unambiguously the newest document — the one the production read returned.
+// #491: with its own reservation the newest matching document (the mock
+// answers newest-first), the handler must still see the run in flight.
 func TestDiscoveriesHandler_StartRun_ExcludesItsOwnReservationFromTheOverlapCheck(t *testing.T) {
 	swapChecker(t, nil)
 
@@ -950,9 +938,8 @@ func TestDiscoveriesHandler_StartRun_ExcludesItsOwnReservationFromTheOverlapChec
 		t.Errorf("RunID = %q, want in-flight — the refusal must name the competing run, not the caller's own", already.RunID)
 	}
 
-	// The exclusion itself, because that is the fix: a handler that asked
-	// the unqualified question and filtered afterwards would pass every
-	// assertion above against a mock and still lose the race against Mongo.
+	// The exclusion itself: filtering afterwards would pass every assertion
+	// above against a mock and still lose the race against Mongo.
 	if len(runRepo.getOtherRunningExclusions) != 1 {
 		t.Fatalf("overlap reads = %d, want exactly 1", len(runRepo.getOtherRunningExclusions))
 	}
@@ -964,9 +951,7 @@ func TestDiscoveriesHandler_StartRun_ExcludesItsOwnReservationFromTheOverlapChec
 		t.Error("the overlap read excluded the competing run instead of the caller's own reservation")
 	}
 
-	// And the reservation does not outlive the refusal: left `pending` it is
-	// neither terminal nor resumable, and it counts as active for the next
-	// trigger — so one refused run would block the project.
+	// And the reservation does not outlive the refusal.
 	for id, run := range runRepo.runs {
 		if id == "in-flight" {
 			continue
@@ -977,15 +962,8 @@ func TestDiscoveriesHandler_StartRun_ExcludesItsOwnReservationFromTheOverlapChec
 	}
 }
 
-// A reservation that cannot be released must not change the refusal.
-//
-// Releasing the run id is the tail end of a decision already made, so a
-// failure there is logged and nothing more: the caller still has to be told
-// which run is in the way, and no agent may start. Getting this wrong in
-// either direction is worse than the leak it is reporting — a caller handed
-// the cleanup's error instead of *AlreadyRunningError cannot tell a busy
-// project from an outage, and one that fell through would start the second
-// run this whole guard exists to prevent.
+// A failed release is logged, not returned: the caller still needs to know
+// which run is in the way, and no agent may start.
 func TestDiscoveriesHandler_StartRun_RefusalStandsWhenTheReservationCannotBeReleased(t *testing.T) {
 	swapChecker(t, nil)
 
@@ -1019,17 +997,10 @@ func TestDiscoveriesHandler_StartRun_RefusalStandsWhenTheReservationCannotBeRele
 	}
 }
 
-// The scheduler's "skip if running" must not become "run anyway" when the
-// overlap read fails under an advisory checker.
-//
-// This is the caller #491 was reported from: an in-process trigger setting
-// SkipIfRunning, on a deployment whose registered checker enforces no
-// per-project concurrency of its own (the enterprise LicenseChecker returns
-// success). The checker is not a backstop there, so the branch above
-// — which decides whether to ask the repository at all — and this read
-// together are the entire guarantee. Covered separately from the no-op case
-// because they reach the same read down different paths, and a change that
-// gated the fail-closed behaviour on isNoop would pass the other test.
+// The same, down the other path: an advisory checker enforces no per-project
+// concurrency, so a SkipIfRunning caller — the one #491 was reported from —
+// relies on this read alone. Gating fail-closed on isNoop would pass the
+// test above and still let the scheduler run.
 func TestDiscoveriesHandler_StartRun_SkipIfRunning_FailsClosedUnderAdvisoryChecker(t *testing.T) {
 	swapChecker(t, &stubChecker{})
 
@@ -1063,13 +1034,9 @@ func TestDiscoveriesHandler_StartRun_SkipIfRunning_FailsClosedUnderAdvisoryCheck
 	}
 }
 
-// A failed overlap read must stand the run down, not wave it through.
-//
-// Under the no-op checker this read is the only bound on per-project
-// concurrency — nothing sits behind it — so "I could not tell" has to mean
-// "do not start". The error used to be discarded into `running, _ :=`, which
-// turned a transient Mongo failure into the same duplicate run #491 reports,
-// at the cost of a full second LLM workload.
+// An unanswerable overlap read must stand the run down: under the no-op
+// checker nothing sits behind it. The error used to be discarded into
+// `running, _ :=`.
 func TestDiscoveriesHandler_StartRun_FailsClosedWhenTheOverlapReadFails(t *testing.T) {
 	swapChecker(t, nil)
 
@@ -1102,16 +1069,9 @@ func TestDiscoveriesHandler_StartRun_FailsClosedWhenTheOverlapReadFails(t *testi
 	}
 }
 
-// A client that disconnects during the overlap read must not strand the run
-// id the request reserved.
-//
-// This is the branch the request context cannot carry: net/http cancels that
-// context the moment the client goes away, a cancelled context is itself how
-// the overlap read fails, and the write that has to follow is the one
-// releasing the reservation. Left `pending` it is neither terminal nor
-// resumable and it counts as active for the next trigger, so it would block
-// every run for the project until the API restarted — CleanupStaleRuns is a
-// startup sweep, not a periodic one.
+// A disconnected client must not strand the reservation. net/http cancels
+// the request context, that cancellation is what fails the overlap read, and
+// the release still has to land — CleanupStaleRuns is a startup sweep.
 func TestDiscoveriesHandler_StartRun_ReleasesItsReservationWhenTheRequestIsCancelled(t *testing.T) {
 	swapChecker(t, nil)
 

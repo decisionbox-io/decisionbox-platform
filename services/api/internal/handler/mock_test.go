@@ -469,9 +469,7 @@ type mockRunRepo struct {
 	// attempt to stand down.
 	getRunningErrAfter int
 	getRunningCalls    int
-	// getOtherRunningExclusions records the excludeRunID of every overlap
-	// read, so a test can assert that a caller holding a reservation
-	// excluded it in the QUERY rather than comparing ids afterwards.
+	// getOtherRunningExclusions records the excludeRunID of every overlap read.
 	getOtherRunningExclusions []string
 	failErr                   error
 	cancelErr                 error
@@ -678,15 +676,10 @@ func (m *mockRunRepo) GetLatestByProject(_ context.Context, projectID string) (*
 	return &cp, nil
 }
 
-// GetOtherRunningByProject answers from the NEWEST matching run, and records
-// the exclusion it was given.
-//
-// Newest-first on purpose: the production bug was an overlap reader handing
-// a caller back its own freshly reserved run, which is the newest document
-// there is. Answering oldest-first would make this mock kinder than Mongo
-// and keep a handler that stopped excluding its own reservation looking
-// correct. It also pins Go's randomized map order, which is otherwise a
-// source of flakes here.
+// Newest-first, because the bug (#491) was an overlap reader handing a
+// caller back its own freshly reserved run — the newest document there is.
+// Oldest-first would make this mock kinder than Mongo. Also pins Go's
+// randomized map order.
 func (m *mockRunRepo) GetOtherRunningByProject(ctx context.Context, projectID, excludeRunID string) (*models.DiscoveryRun, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -780,9 +773,8 @@ func (m *mockRunRepo) Fail(ctx context.Context, runID string, errMsg string) err
 	return nil
 }
 
-// Cancel mirrors FailAttempt on one point: a real driver refuses a write on
-// a dead context, and the handler's tail-end cleanup depends on not being
-// handed one.
+// Cancel, like FailAttempt, refuses a write on a dead context as a real
+// driver does — the handler's tail-end cleanup depends on not getting one.
 func (m *mockRunRepo) Cancel(ctx context.Context, runID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
