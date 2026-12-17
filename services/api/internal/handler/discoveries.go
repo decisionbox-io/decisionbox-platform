@@ -527,6 +527,20 @@ func (h *DiscoveriesHandler) StartRun(ctx context.Context, opts discoverytrigger
 		// trigger that explicitly asked to be skipped. Sorting would only
 		// have decided WHICH document came back, so it fixes nothing here:
 		// the question has to be asked as "is anything ELSE active".
+		//
+		// What this does NOT make atomic, as an accepted limit: reserve and
+		// check are still two writes, so in the window where both
+		// reservations land before either read, two simultaneous triggers
+		// each see the other and both stand down, leaving an idle project.
+		// Every other interleaving picks a single winner. That is the
+		// conservative side of the trade and the one this guard exists to
+		// take — a loud, free refusal a retry clears, in place of two full
+		// runs on one project — and it is how the invariant is already paid
+		// for one function down, where the resume re-check settles for "at
+		// least one of the two sees the other". Single-winner admission
+		// means atomic admission (a unique partial index over active runs,
+		// or admission by findOneAndUpdate), which changes how every
+		// deployment admits runs: #668.
 		running, err := h.runRepo.GetOtherRunningByProject(ctx, opts.ProjectID, runID)
 		if err != nil {
 			// Fail closed, as the resume path does for the same read. Under
