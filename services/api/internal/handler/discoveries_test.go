@@ -1016,6 +1016,43 @@ func TestDiscoveriesHandler_StartRun_FailsClosedWhenTheOverlapReadFails(t *testi
 	}
 }
 
+// A client that disconnects during the overlap read must not strand the run
+// id the request reserved.
+//
+// This is the branch the request context cannot carry: net/http cancels that
+// context the moment the client goes away, a cancelled context is itself how
+// the overlap read fails, and the write that has to follow is the one
+// releasing the reservation. Left `pending` it is neither terminal nor
+// resumable and it counts as active for the next trigger, so it would block
+// every run for the project until the API restarted — CleanupStaleRuns is a
+// startup sweep, not a periodic one.
+func TestDiscoveriesHandler_StartRun_ReleasesItsReservationWhenTheRequestIsCancelled(t *testing.T) {
+	swapChecker(t, nil)
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, newMockRunner())
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := h.StartRun(ctx, discoverytrigger.Options{ProjectID: p.ID}); err == nil {
+		t.Fatal("err = nil, want a failure — the overlap check cannot be read on a cancelled request")
+	}
+
+	if len(runRepo.runs) == 0 {
+		t.Fatal("no run was reserved, so this test is not exercising the cleanup it exists for")
+	}
+	for id, run := range runRepo.runs {
+		if run.Status != "cancelled" {
+			t.Errorf("reserved run %s left %q, want cancelled — the cleanup must not run on the request's own dead context", id, run.Status)
+		}
+	}
+}
+
 func TestDiscoveriesHandler_TriggerDiscovery_RunnerFails_MockRepo(t *testing.T) {
 	projRepo := newMockProjectRepo()
 	discRepo := newMockDiscoveryRepo()

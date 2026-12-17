@@ -780,7 +780,13 @@ func (m *mockRunRepo) Fail(ctx context.Context, runID string, errMsg string) err
 	return nil
 }
 
-func (m *mockRunRepo) Cancel(_ context.Context, runID string) error {
+// Cancel mirrors FailAttempt on one point: a real driver refuses a write on
+// a dead context, and the handler's tail-end cleanup depends on not being
+// handed one.
+func (m *mockRunRepo) Cancel(ctx context.Context, runID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.cancelErr != nil {
 		return m.cancelErr
 	}

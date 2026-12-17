@@ -346,19 +346,27 @@ func checkRequestedAreas(p *models.Project, requested []string) error {
 	return &discoverytrigger.InvalidParamsError{Message: "none of the requested analysis areas is enabled on this project; it can run: " + strings.Join(enabled, ", ") + " — or omit \"areas\" to run them all"}
 }
 
-// cancelReservedRun releases the run id StartRun reserved before the
-// overlap check, for a start that is being refused after it.
+// cancelReservedRun releases the run id StartRun reserved before the overlap
+// check, for a start that is being refused after it.
 //
-// Best effort: the refusal is the answer the caller needs, and failing to
-// tidy up must not change it. A run left `pending` is the worse outcome —
-// it is not terminal, so it is not resumable, and it counts as active for
-// the very overlap check this one just lost, blocking the project's next
-// run until the stale-run sweeper reaches it.
+// Detached from the request, for the reason withCleanup exists. A run left
+// `pending` is the worse outcome by far — it is not terminal, so it is not
+// resumable, and it counts as active for the very overlap check this one
+// just lost, so it blocks every new run for the project until the API
+// restarts and its startup sweep clears it. The request context is the one
+// thing that cannot be trusted to carry that write: a cancelled context is
+// itself a way the overlap read fails, so the branch that most needs this
+// cleanup is the branch whose context is already dead.
+//
+// Best effort beyond that: the refusal is the answer the caller needs, and
+// failing to tidy up must not change it.
 func (h *DiscoveriesHandler) cancelReservedRun(ctx context.Context, runID string) {
-	if err := h.runRepo.Cancel(ctx, runID); err != nil {
-		apilog.WithFields(apilog.Fields{"run_id": runID, "error": err.Error()}).
-			Warn("failed to clean up runID reserved before the already-running check; it stays pending until the stale-run sweeper reaches it")
-	}
+	withCleanup(ctx, func(ctx context.Context) {
+		if err := h.runRepo.Cancel(ctx, runID); err != nil {
+			apilog.WithFields(apilog.Fields{"run_id": runID, "error": err.Error()}).
+				Warn("failed to release the run id reserved before the overlap check; it stays pending and blocks the project until the API restarts")
+		}
+	})
 }
 
 // StartRun performs a discovery-run trigger: lifecycle/schema-index
