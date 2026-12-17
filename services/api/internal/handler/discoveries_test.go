@@ -977,6 +977,48 @@ func TestDiscoveriesHandler_StartRun_ExcludesItsOwnReservationFromTheOverlapChec
 	}
 }
 
+// A reservation that cannot be released must not change the refusal.
+//
+// Releasing the run id is the tail end of a decision already made, so a
+// failure there is logged and nothing more: the caller still has to be told
+// which run is in the way, and no agent may start. Getting this wrong in
+// either direction is worse than the leak it is reporting — a caller handed
+// the cleanup's error instead of *AlreadyRunningError cannot tell a busy
+// project from an outage, and one that fell through would start the second
+// run this whole guard exists to prevent.
+func TestDiscoveriesHandler_StartRun_RefusalStandsWhenTheReservationCannotBeReleased(t *testing.T) {
+	swapChecker(t, nil)
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	runRepo.cancelErr = errors.New("mongo down")
+	runner := newMockRunner()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, runner)
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+	runRepo.addRun(&models.DiscoveryRun{
+		ID: "in-flight", ProjectID: p.ID, Status: "running", Phase: "exploration",
+		StartedAt: time.Now().Add(-time.Hour),
+	})
+
+	_, err := h.StartRun(context.Background(), discoverytrigger.Options{ProjectID: p.ID})
+
+	var already *discoverytrigger.AlreadyRunningError
+	if !errors.As(err, &already) {
+		t.Fatalf("err = %v, want *AlreadyRunningError — a failed cleanup must not replace the refusal", err)
+	}
+	if already.RunID != "in-flight" {
+		t.Errorf("RunID = %q, want in-flight", already.RunID)
+	}
+	if errors.Is(err, runRepo.cancelErr) {
+		t.Error("the cleanup failure reached the caller; it is logged, not returned")
+	}
+	if len(runner.runCalls) != 0 {
+		t.Errorf("the agent was spawned %d time(s) on a project with a run in flight", len(runner.runCalls))
+	}
+}
+
 // The scheduler's "skip if running" must not become "run anyway" when the
 // overlap read fails under an advisory checker.
 //
