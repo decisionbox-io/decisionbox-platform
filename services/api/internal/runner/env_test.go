@@ -185,6 +185,46 @@ func TestForwardedEnv_DiscoveryRunBudgetAbsentWhenUnset(t *testing.T) {
 	}
 }
 
+// The agent makes every embedding call, so without forwarding, an operator
+// setting this on the API gets the default on Kubernetes and Docker —
+// including when they set `1` to switch the retry off.
+func TestForwardedEnv_EmbeddingRetryKnob(t *testing.T) {
+	t.Setenv("EMBEDDING_RETRY_MAX_ATTEMPTS", "1")
+
+	counts := map[string]int{}
+	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys) {
+		if kv.Key == "EMBEDDING_RETRY_MAX_ATTEMPTS" {
+			counts[kv.Key]++
+			if kv.Value != "1" {
+				t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS forwarded as %q, want %q", kv.Value, "1")
+			}
+		}
+	}
+	if counts["EMBEDDING_RETRY_MAX_ATTEMPTS"] != 1 {
+		t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS forwarded %d times by every runner, want 1", counts["EMBEDDING_RETRY_MAX_ATTEMPTS"])
+	}
+
+	// The Docker runner forwards both lists.
+	dockerCounts := map[string]int{}
+	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys, dockerAgentExtraEnvKeys) {
+		dockerCounts[kv.Key]++
+	}
+	if dockerCounts["EMBEDDING_RETRY_MAX_ATTEMPTS"] != 1 {
+		t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS forwarded %d times by the Docker runner, want 1", dockerCounts["EMBEDDING_RETRY_MAX_ATTEMPTS"])
+	}
+}
+
+// Forward-only-when-set: an empty string is a value the agent would have
+// to parse and fall back from.
+func TestForwardedEnv_EmbeddingRetryKnobAbsentWhenUnset(t *testing.T) {
+	t.Setenv("EMBEDDING_RETRY_MAX_ATTEMPTS", "")
+	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys) {
+		if kv.Key == "EMBEDDING_RETRY_MAX_ATTEMPTS" {
+			t.Errorf("EMBEDDING_RETRY_MAX_ATTEMPTS should not be forwarded when unset, got %q", kv.Value)
+		}
+	}
+}
+
 // TestForwardedEnv_ValidationConcurrency pins that the validation fan-out
 // knob reaches container-spawned agents (subprocess agents inherit it).
 func TestForwardedEnv_ValidationConcurrency(t *testing.T) {
