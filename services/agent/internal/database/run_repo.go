@@ -924,21 +924,3 @@ func (r *RunRepository) ListActiveRecent(ctx context.Context, lookback time.Dura
 	}
 	return out, nil
 }
-
-// GetRunningByProject returns any currently running run for a project.
-func (r *RunRepository) GetRunningByProject(ctx context.Context, projectID string) (*models.DiscoveryRun, error) {
-	filter := bson.M{
-		"project_id": projectID,
-		"status":     bson.M{"$in": []string{models.RunStatusPending, models.RunStatusRunning}},
-	}
-
-	var run models.DiscoveryRun
-	err := r.col.FindOne(ctx, filter).Decode(&run)
-	if err != nil {
-		if err == mongo.ErrNoDocuments {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return &run, nil
-}

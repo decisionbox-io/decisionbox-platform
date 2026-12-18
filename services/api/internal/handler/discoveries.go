@@ -346,6 +346,23 @@ func checkRequestedAreas(p *models.Project, requested []string) error {
 	return &discoverytrigger.InvalidParamsError{Message: "none of the requested analysis areas is enabled on this project; it can run: " + strings.Join(enabled, ", ") + " — or omit \"areas\" to run them all"}
 }
 
+// cancelReservedRun releases the run id StartRun reserved before the overlap
+// check, for a start refused after it. Best effort — the refusal stands
+// either way.
+//
+// Detached, because a cancelled context is one way that read fails: the
+// branch that most needs this cleanup is the one whose context is dead. A
+// run left `pending` is not resumable and still counts as active, blocking
+// the project until the API restarts (CleanupStaleRuns is a startup sweep).
+func (h *DiscoveriesHandler) cancelReservedRun(ctx context.Context, runID string) {
+	withCleanup(ctx, func(ctx context.Context) {
+		if err := h.runRepo.Cancel(ctx, runID); err != nil {
+			apilog.WithFields(apilog.Fields{"run_id": runID, "error": err.Error()}).
+				Warn("failed to release the run id reserved before the overlap check; it stays pending and blocks the project until the API restarts")
+		}
+	})
+}
+
 // StartRun performs a discovery-run trigger: lifecycle/schema-index
 // gating, run-record reservation, plan-policy enforcement, and agent
 // spawn. It is the single implementation shared by the HTTP endpoint
@@ -494,11 +511,23 @@ func (h *DiscoveriesHandler) StartRun(ctx context.Context, opts discoverytrigger
 	ck := policy.GetChecker()
 	_, isNoop := ck.(policy.NoopChecker)
 	if opts.SkipIfRunning || isNoop {
-		running, _ := h.runRepo.GetRunningByProject(ctx, opts.ProjectID)
-		if running != nil && running.ID != runID {
-			if err := h.runRepo.Cancel(ctx, runID); err != nil {
-				apilog.WithError(err).Warn("failed to clean up runID reserved before already-running check")
-			}
+		// runID is already a `pending` document, so it has to be excluded in
+		// the query rather than compared afterwards (#491).
+		//
+		// Not atomic, as an accepted limit: reserve and check are two
+		// writes, so two simultaneous triggers can each see the other and
+		// both stand down, leaving an idle project. Single-winner admission
+		// needs an atomic reservation — #668.
+		running, err := h.runRepo.GetOtherRunningByProject(ctx, opts.ProjectID, runID)
+		if err != nil {
+			// Fail closed, as the resume path does for the same read: under
+			// the no-op checker this is the only bound on per-project
+			// concurrency, so an unanswerable check cannot mean "go ahead".
+			h.cancelReservedRun(ctx, runID)
+			return discoverytrigger.Result{}, fmt.Errorf("failed to check for a competing run: %w", err)
+		}
+		if running != nil {
+			h.cancelReservedRun(ctx, runID)
 			return discoverytrigger.Result{}, &discoverytrigger.AlreadyRunningError{RunID: running.ID}
 		}
 	}
