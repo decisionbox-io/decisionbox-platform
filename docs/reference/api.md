@@ -363,7 +363,7 @@ curl http://localhost:8080/api/v1/providers/llm
 
 ### GET /api/v1/projects/{id}/llm/extended-models
 
-List project-scoped LLM model entries contributed by any registered external model registry (see [Plugin hooks: External model registry](../concepts/plugin-hooks.md#external-model-registry)).
+List project-scoped LLM model entries contributed by any registered external model registry (see [Plugin hooks: External model registry](../concepts/plugin-hooks.md#hook-7--external-model-registry)).
 Returns an empty array when no external model registry extender is registered.
 Each entry has the same shape as a model row inside `GET /api/v1/providers/llm`, so the dashboard's model picker can merge both lists without reshaping.
 

@@ -17,7 +17,7 @@ immutable content **digest**, so it covers every tag that resolves to that diges
 
 ## Verify an image
 
-1. Install [cosign](https://docs.sigstore.dev/system_config/installation/) (v2.x).
+1. Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) (v2.x).
 2. Get the public key `cosign.pub` from the repository root
    (`https://raw.githubusercontent.com/decisionbox-io/decisionbox-platform/main/cosign.pub`)
    and confirm its fingerprint against a copy you trust.
