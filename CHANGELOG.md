@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-18
+
 ### Added
 
 - **Gemini on Vertex AI calls tools, so Ask, file ingestion and bots work on it.** The Vertex Gemini wire refused any request carrying tools, so a project on Gemini could run discovery but not Ask (refused, or the weaker text-only loop) or file ingestion. Tools now go out as function declarations (each tool's JSON Schema as `parametersJsonSchema`), `ToolChoice` maps to `functionCallingConfig`, the model's calls come back as tool calls, and results return as function responses in the order of the calls, with images nested inside them on Gemini 3 and later. Gemini 3 and later reject a replayed call that lost its thought signature, so a call now carries it (`ToolCall.Signature`) and every tool loop already hands it back by copying the calls verbatim. Claude on Vertex gets the same tool plumbing Bedrock uses, and the provider now advertises tools and structured output. [Details](docs/guides/configuring-llm.md#tools-structured-output-and-thinking-on-vertex-ai).
