@@ -21,6 +21,7 @@ import {
   api, ApiError, DebugLogEntry, DiscoveryResult, DiscoveryRunStatus, Insight, Project, RunStep, SchemaIndexStatus,
   PROJECT_STATE_READY, enabledAnalysisAreas, resolvePrimaryDatasourceId,
 } from '@/lib/api';
+import { runLabels } from '@/lib/run-labels';
 
 // pollQuestionsNudge polls for clarifying questions after a run completes and
 // toasts once when some appear. Question generation runs after the status flip
@@ -382,7 +383,7 @@ export default function ProjectPage() {
       }
       const floor = minStepsTouched ? minSteps : Math.floor(maxSteps * 0.6);
       notifications.show({
-        title: 'Discovery started',
+        title: runLabels.started,
         message: `${maxSteps} steps (min ${floor})`,
         color: 'blue',
       });
@@ -481,7 +482,7 @@ export default function ProjectPage() {
         title={!schemaReady ? 'Schema index is not ready — see the banner above.' : undefined}
         >
           <IconPlayerPlay size={14} />
-          {isRunning ? 'Running...' : !schemaReady ? 'Waiting for schema index...' : 'Run discovery'}
+          {isRunning ? runLabels.inFlight : !schemaReady ? 'Waiting for schema index...' : runLabels.start}
         </button>
       </Menu.Target>
       <Menu.Dropdown style={{ display: 'flex', flexDirection: 'column', overflowY: 'auto' }}>
@@ -627,7 +628,7 @@ export default function ProjectPage() {
           try {
             await api.cancelRun(run.id);
             installRun({ ...run, status: 'cancelled' });
-            notifications.show({ title: 'Cancelled', message: 'Discovery cancelled', color: 'orange' });
+            notifications.show({ title: 'Cancelled', message: runLabels.cancelled, color: 'orange' });
           } catch (e: unknown) {
             notifications.show({ title: 'Error', message: (e as Error).message, color: 'red' });
           }
@@ -716,7 +717,7 @@ export default function ProjectPage() {
       {/* Discovery Runs Section */}
       {discoveries.length > 0 && (
         <>
-          <SectionHeader title="Discovery runs" count={discoveries.length} />
+          <SectionHeader title={runLabels.runs} count={discoveries.length} />
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {discoveries.map((d) => (
               <DiscoveryRunCard key={d.id} discovery={d} projectId={id} />
@@ -1156,11 +1157,11 @@ function LiveRunPanel({ run, onPause, onCancel, onDismiss, onResume, onDiscard }
             {isPaused && <IconPlayerPause size={16} color="var(--db-amber-text)" />}
             <span style={{ fontSize: 14, fontWeight: 500 }}>
               {isDone
-                ? (run.status === 'completed' ? 'Discovery complete' : run.status === 'failed' ? 'Discovery failed' : 'Discovery cancelled')
-                : isPaused ? 'Discovery paused'
+                ? (run.status === 'completed' ? runLabels.complete : run.status === 'failed' ? runLabels.failed : runLabels.cancelled)
+                : isPaused ? runLabels.paused
                 : pausing ? 'Pausing — finishing the current step'
                 : pauseLapsed ? 'Pause request timed out — the run is still going'
-                : 'Discovery running'}
+                : runLabels.running}
             </span>
             <span style={{
               fontSize: 11, fontWeight: 500, padding: '2px 8px',
@@ -1178,7 +1179,7 @@ function LiveRunPanel({ run, onPause, onCancel, onDismiss, onResume, onDiscard }
                 next to the status. Clicking it expands the full text; the icon
                 itself stays put and survives refresh (it is derived from
                 run.error, which the backend keeps on the run). */}
-            <RunErrorIndicator errors={run.error} label="Discovery run error" />
+            <RunErrorIndicator errors={run.error} label={runLabels.runError} />
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span style={{ fontSize: 12, color: 'var(--db-text-tertiary)' }}>{run.progress}%</span>
