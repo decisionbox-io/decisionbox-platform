@@ -32,7 +32,7 @@ Each turn you respond with EXACTLY ONE JSON object. The available actions are:
 
 ```json
 {
-  "rationale": "What I'm trying to discover and why",
+  "purpose": "What I'm trying to discover and why",
   "query": "SELECT ... FROM <dialect-quoted table ref> {{FILTER}} ..."
 }
 ```
@@ -41,7 +41,7 @@ Each turn you respond with EXACTLY ONE JSON object. The available actions are:
 
 ```json
 {
-  "rationale": "I want to use users + posts next",
+  "purpose": "I want to use users + posts next",
   "lookup_schema": ["{{DATASET}}.users", "{{DATASET}}.content_posts"]
 }
 ```
@@ -57,7 +57,7 @@ Rules:
 
 ```json
 {
-  "rationale": "I'm looking for follow / friendship graph data",
+  "purpose": "I'm looking for follow / friendship graph data",
   "search_tables": "follow friendship graph relationship"
 }
 ```

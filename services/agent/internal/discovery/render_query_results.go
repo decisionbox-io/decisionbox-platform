@@ -51,12 +51,16 @@ func EstimateCompactedRenderedSize(steps []models.ExplorationStep) int {
 // compactedStep is the JSON shape we ship into the prompt. Every
 // field maps 1:1 onto an analysis-prompt placeholder the domain
 // packs already document.
+//
+// The step's own note goes out under the exploration action's key,
+// "purpose", never "thinking": Claude Opus/Sonnet 5.5 refuse a conversation
+// that carries a "thinking" field.
 type compactedStep struct {
 	Step         int                    `json:"step"`
 	Action       string                 `json:"action,omitempty"`
 	Query        string                 `json:"query,omitempty"`
 	QueryPurpose string                 `json:"query_purpose,omitempty"`
-	Thinking     string                 `json:"thinking,omitempty"`
+	Thinking     string                 `json:"purpose,omitempty"`
 	RowCount     int                    `json:"row_count"`
 	Error        string                 `json:"error,omitempty"`
 	Compact      gomodels.CompactResult `json:"query_result"`
