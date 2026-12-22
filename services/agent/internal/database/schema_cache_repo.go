@@ -309,12 +309,22 @@ func capSampleBinary(b []byte) string {
 // every single day would still have lost its cache a retention period after
 // the last index.
 //
-// Every row of the datasource moves together, and the filter deliberately
-// omits entry_kind so a catalog row slides with the tables beside it. A
-// partial slide would be worse than none: the reaper would take whatever was
-// left behind, and a cache missing some of its rows still reads as a complete
-// one to every consumer — they cannot tell a datasource with four tables from
-// one that had five.
+// The filter deliberately omits entry_kind, so it covers every row of the
+// datasource and a catalog row slides with the tables beside it. Leaving a
+// kind out would be worse than not sliding at all: the reaper would take
+// whatever was left behind, and a cache missing some of its rows still reads
+// as a complete one to every consumer — they cannot tell a datasource with
+// four tables from one that had five.
+//
+// That is a statement about the filter, not a promise of atomicity. One
+// UpdateMany is atomic per document, so a write interrupted partway — a
+// primary stepping down, and note that the driver does not retry a
+// multi-document write — can leave some of a datasource's rows dated and the
+// rest not, which the reaper can then split. Nothing here can close that: a
+// multi-document transaction needs a replica set, and a standalone mongod is
+// a supported deployment. What closes it is a consumer that can tell a
+// complete cache from a partial one, which is a structure fingerprint and
+// does not exist yet.
 //
 // warehouseHash scopes it to the CURRENT configuration. Rows left by a
 // previous one are not in use and are not kept alive; the next index run for
