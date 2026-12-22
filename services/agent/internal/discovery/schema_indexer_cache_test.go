@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,12 +43,22 @@ type stubCache struct {
 	hit      map[string]models.TableSchema
 	findErr  error
 	saveErr  error
+	touchErr error
 	finds    int32
 	saves    int32
 	savedKey struct {
 		projectID, warehouseID, hash string
 		schemas                      map[string]models.TableSchema
 	}
+	// touched records the (project, datasource, hash) of every Touch, in
+	// order, so a test can assert which datasources a run slid the retention
+	// on — and that it slid them at all.
+	touchMu sync.Mutex
+	touched []touchedKey
+}
+
+type touchedKey struct {
+	projectID, warehouseID, hash string
 }
 
 func (c *stubCache) Find(_ context.Context, projectID, warehouseID, hash string) (map[string]models.TableSchema, error) {
@@ -74,6 +85,20 @@ func (c *stubCache) Save(_ context.Context, projectID, warehouseID, hash string,
 	c.savedKey.hash = hash
 	c.savedKey.schemas = schemas
 	return c.saveErr
+}
+
+func (c *stubCache) Touch(_ context.Context, projectID, warehouseID, hash string) error {
+	c.touchMu.Lock()
+	c.touched = append(c.touched, touchedKey{projectID: projectID, warehouseID: warehouseID, hash: hash})
+	c.touchMu.Unlock()
+	return c.touchErr
+}
+
+// touches returns a copy of the recorded Touch calls.
+func (c *stubCache) touches() []touchedKey {
+	c.touchMu.Lock()
+	defer c.touchMu.Unlock()
+	return append([]touchedKey(nil), c.touched...)
 }
 
 func fakeSchemas() map[string]models.TableSchema {

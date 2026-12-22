@@ -78,6 +78,16 @@ pending_indexing ──┬─> indexing ──┬─> ready          ── Run 
 - **`cancelled`** — the user stopped the in-flight indexer. Partial progress is discarded; user clicks Retry to start over.
 - **`needs_reindex`** — the platform detected a drift (warehouse swap, dataset list change) that invalidates the current index. The dashboard surfaces a banner; user clicks Re-index to rebuild.
 
+## How long a cached schema lives
+
+The indexed schema is stored in `project_schema_cache` and is **not** on a fixed clock. It is discarded when it stops describing the datasource — a warehouse or dataset config change moves the cache key, a re-index or a **Clear schema cache** deletes it, and so does deleting the project — and otherwise it is kept for as long as the project is in use.
+
+"In use" means a run needed it: a discovery run reading a datasource's cache, or an Ask turn loading a project's schema knowledge. Both stamp the datasource's rows, so a project discovered or asked about regularly keeps its cache indefinitely. Opening the dashboard does not count — the cache panel polls every 2 s, and reading a page is not using the schema.
+
+What is reclaimed is the cache of a project nobody uses. `SCHEMA_CACHE_IDLE_RETENTION` (default `720h`, i.e. 30 days) is how long one survives with nothing asking anything of it; after that MongoDB removes its rows and the project needs a re-index before it can run again. Set it on the **API**, which owns the index — a change takes effect at its next start.
+
+Note that nothing here notices a warehouse whose **physical** schema drifted while its config stayed the same: added columns and new tables reach the index at the next re-index and not before. That is what the [staleness nudge](#triggering-a-re-index) and the manual re-index are for.
+
 ## Triggering a re-index
 
 Re-indexing is **user-triggered only**. None of these auto-reindex:
@@ -310,6 +320,7 @@ Qdrant is a hard dependency for the platform. Without `QDRANT_URL` set, schema i
 | `QDRANT_URL` | — | Required. host or host:port for Qdrant gRPC |
 | `QDRANT_API_KEY` | empty | Optional; set on secured Qdrant instances |
 | `BLURB_WORKERS` | 8 | Parallel blurb-generation goroutines |
+| `SCHEMA_CACHE_IDLE_RETENTION` | 720h | How long an **unused** cached schema survives (see above). Read by the API |
 
 The Level-0 catalog rendered into the discovery prompt is capped at
 `schema_render.DefaultCatalogBudgetTokens` (150K). This is a constant

@@ -21,9 +21,16 @@ import (
 // Keyed by (project_id, warehouse_hash). The hash covers every input that
 // could change what discover_schemas returns — a mismatch invalidates the
 // cache implicitly via query miss, so we never need an explicit
-// invalidation path for config edits. A 7-day TTL caps staleness for
-// warehouses whose physical schema drifts without the project config
-// changing.
+// invalidation path for config edits.
+//
+// Nothing here caps staleness. A cached schema is replaced when the config
+// hash moves, when an operator re-indexes or clears the cache, and when the
+// project is deleted; the one clock on it is the idle retention
+// (SCHEMA_CACHE_IDLE_RETENTION, a TTL on last_used_at that Touch slides on
+// every use), and that reclaims the cache of a project nobody uses rather
+// than refreshing anybody's. A warehouse whose physical schema drifts under
+// an unchanged config is NOT noticed here — the cache goes on describing the
+// warehouse as it was last indexed.
 //
 // One doc per (project, schema_key). We intentionally don't bundle into a
 // single per-project doc: Mongo's 16 MB BSON cap would be at risk on
@@ -49,7 +56,17 @@ type SchemaCacheEntry struct {
 	WarehouseHash string             `bson:"warehouse_hash"`
 	SchemaKey     string             `bson:"schema_key"`
 	Schema        models.TableSchema `bson:"schema"`
-	CachedAt      time.Time          `bson:"cached_at"`
+	// CachedAt is when this row was INDEXED. It is what the dashboard shows
+	// as "Last cached", and the cutoff the schema editor uses to decide which
+	// manual edits are still live, so it must keep meaning that and must not
+	// move when the row is merely read.
+	CachedAt time.Time `bson:"cached_at"`
+	// LastUsedAt is when a run last NEEDED this row — stamped here and slid
+	// by Touch. The idle retention expires on this field, so the two are both
+	// load-bearing and neither can stand in for the other: the clock has to
+	// run from the last use, and the display and the edit cutoff have to run
+	// from the last index.
+	LastUsedAt time.Time `bson:"last_used_at"`
 }
 
 // warehouseIDCond builds the BSON condition that matches a warehouse id.
@@ -113,8 +130,9 @@ func (r *SchemaCacheRepository) Find(ctx context.Context, projectID, warehouseID
 // to OTHER warehouses of the same project are left intact. (Scoping the
 // wipe to the warehouse is load-bearing: the old whole-project
 // DeleteMany({project_id}) would wipe a sibling warehouse's catalog the
-// instant a second warehouse existed.) TTL handles absolute-age cleanup
-// if the project is abandoned.
+// instant a second warehouse existed.) The idle retention reclaims the rows
+// if the project is then abandoned — writing them counts as using them, so
+// last_used_at is stamped here alongside cached_at.
 //
 // SampleData is the only unbounded field on a TableSchema — every
 // other field has natural per-table caps (column count, dataset name,
@@ -155,6 +173,7 @@ func (r *SchemaCacheRepository) Save(ctx context.Context, projectID, warehouseID
 			SchemaKey:     key,
 			Schema:        sch,
 			CachedAt:      now,
+			LastUsedAt:    now,
 		})
 	}
 	// Ordered=false so a single bad row doesn't abort the rest — the
@@ -284,6 +303,42 @@ func capSampleBinary(b []byte) string {
 	return encoded + fmt.Sprintf("…(truncated binary, original %d bytes, base64)", origLen)
 }
 
+// Touch records that a datasource's cached schema was needed now, which is
+// what slides the idle retention off this datasource. The clock the retention
+// runs on is the last USE, so without this call a project that ran discovery
+// every single day would still have lost its cache a retention period after
+// the last index.
+//
+// Every row of the datasource moves together, and the filter deliberately
+// omits entry_kind so a catalog row slides with the tables beside it. A
+// partial slide would be worse than none: the reaper would take whatever was
+// left behind, and a cache missing some of its rows still reads as a complete
+// one to every consumer — they cannot tell a datasource with four tables from
+// one that had five.
+//
+// warehouseHash scopes it to the CURRENT configuration. Rows left by a
+// previous one are not in use and are not kept alive; the next index run for
+// that datasource replaces them outright.
+func (r *SchemaCacheRepository) Touch(ctx context.Context, projectID, warehouseID, warehouseHash string) error {
+	if projectID == "" {
+		return errors.New("projectID is required")
+	}
+	if warehouseHash == "" {
+		return errors.New("warehouseHash is required")
+	}
+	if warehouseID == "" {
+		warehouseID = models.DefaultWarehouseID
+	}
+	if _, err := r.col().UpdateMany(ctx, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseIDCond(warehouseID),
+		"warehouse_hash": warehouseHash,
+	}, bson.M{"$set": bson.M{"last_used_at": time.Now().UTC()}}); err != nil {
+		return fmt.Errorf("schema cache touch: %w", err)
+	}
+	return nil
+}
+
 // Invalidate drops every cache row for a project. Exposed for the API's
 // "reindex from scratch" button and for tests.
 func (r *SchemaCacheRepository) Invalidate(ctx context.Context, projectID string) error {
@@ -304,8 +359,10 @@ func (r *SchemaCacheRepository) Invalidate(ctx context.Context, projectID string
 // keeps the "is this datasource indexed?" question a single lookup.
 //
 // It lives in the same collection as the table entries, distinguished by
-// EntryKind, so it inherits the same TTL and the same invalidation-by-hash
-// behaviour without a second collection to provision.
+// EntryKind, so it inherits the same idle retention and the same
+// invalidation-by-hash behaviour without a second collection to provision.
+// Touch deliberately does not filter on EntryKind, so this row slides with
+// the tables of the datasource it belongs to.
 type CatalogCacheEntry struct {
 	ProjectID     string    `bson:"project_id"`
 	WarehouseID   string    `bson:"warehouse_id"`
@@ -313,6 +370,9 @@ type CatalogCacheEntry struct {
 	EntryKind     string    `bson:"entry_kind"`
 	Refs          []string  `bson:"refs"`
 	CachedAt      time.Time `bson:"cached_at"`
+	// LastUsedAt carries the same meaning as on a table row: when a run last
+	// needed it, which is what the idle retention expires on.
+	LastUsedAt time.Time `bson:"last_used_at"`
 
 	// DimensionRefs are the subset of Refs that identify or group rows, as
 	// opposed to measuring them.
@@ -397,6 +457,7 @@ func (r *SchemaCacheRepository) SaveCatalog(ctx context.Context, projectID, ware
 		return nil
 	}
 
+	now := time.Now().UTC()
 	_, err := r.col().InsertOne(ctx, CatalogCacheEntry{
 		ProjectID:     projectID,
 		WarehouseID:   warehouseID,
@@ -404,7 +465,8 @@ func (r *SchemaCacheRepository) SaveCatalog(ctx context.Context, projectID, ware
 		EntryKind:     catalogEntryKind,
 		Refs:          refs,
 		DimensionRefs: dimensionRefs,
-		CachedAt:      time.Now().UTC(),
+		CachedAt:      now,
+		LastUsedAt:    now,
 	})
 	if err != nil {
 		return fmt.Errorf("catalog cache save: %w", err)

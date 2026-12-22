@@ -5,6 +5,7 @@ import (
 
 	"github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/database"
+	applog "github.com/decisionbox-io/decisionbox/services/agent/internal/log"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
@@ -15,6 +16,13 @@ import (
 type SchemaCache interface {
 	Find(ctx context.Context, projectID, warehouseID, warehouseHash string) (map[string]models.TableSchema, error)
 	Save(ctx context.Context, projectID, warehouseID, warehouseHash string, schemas map[string]models.TableSchema) error
+	// Touch slides the datasource's idle retention to now. Required rather
+	// than optional, unlike CatalogCache below: an implementation that
+	// quietly did not have it would leave the retention running from the last
+	// index, which is the behaviour this interface exists to have fixed, and
+	// nothing about a run would look wrong until the cache disappeared under
+	// a project in daily use.
+	Touch(ctx context.Context, projectID, warehouseID, warehouseHash string) error
 }
 
 // CatalogCache is optionally implemented by a SchemaCache that can also
@@ -60,6 +68,27 @@ func CatalogRefsFor(ctx context.Context, cache SchemaCache, projectID, warehouse
 		return nil, err
 	}
 	return refs, nil
+}
+
+// TouchCache records that this datasource's cached schema was needed now, so
+// its retention runs from this run rather than from the last index.
+//
+// Shared by every caller that begins work on a cached datasource, because
+// they must all treat a failure the same way: the cache has already been read
+// and is usable, so a bookkeeping write that failed is a warning and never a
+// reason to refuse work the operator asked for. It is not swallowed either —
+// a datasource whose touch keeps failing is one the reaper eventually takes,
+// and the log line is the only warning anybody gets.
+func TouchCache(ctx context.Context, cache SchemaCache, projectID, warehouseID, warehouseHash string) {
+	if cache == nil {
+		return
+	}
+	if err := cache.Touch(ctx, projectID, warehouseID, warehouseHash); err != nil {
+		applog.WithError(err).WithFields(applog.Fields{
+			"project_id":    projectID,
+			"datasource_id": warehouseID,
+		}).Warn("Schema cache retention not refreshed; the cache is still usable but will lapse if this keeps failing")
+	}
 }
 
 // SearchAuthority builds the set of refs a datasource may legitimately return

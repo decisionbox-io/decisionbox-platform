@@ -177,6 +177,13 @@ func runAskServe(cfg *config.Config) error {
 				// Not indexed yet — query_data still works against it.
 				continue
 			}
+			// Answering questions about this datasource is exactly the use the
+			// retention clock is meant to run from. It happens on a runtime
+			// BUILD rather than per turn: the pool rebuilds a project's
+			// runtime after ASK_SERVE_POOL_IDLE_TTL (10 minutes by default),
+			// so any day a project is asked anything is a day it is touched,
+			// and a busy project is not charged an update per question.
+			discovery.TouchCache(buildCtx, schemaCache, projectID, whID, discovery.WarehouseConfigHash(wh))
 			opts := discovery.CacheSchemaProviderOptions{
 				ProjectID:   projectID,
 				WarehouseID: whID,

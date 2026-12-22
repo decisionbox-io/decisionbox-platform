@@ -4614,6 +4614,9 @@ func (o *Orchestrator) discoverSchemas(ctx context.Context) (map[string]models.T
 			// against exactly this list, so discarding them here would let
 			// discovery start and then return nothing from every search.
 			o.catalogRefs = refs
+			// This run needs the catalog row, so its retention slides too —
+			// a catalog-shaped datasource has no table rows to speak for it.
+			TouchCache(ctx, o.schemaCache, o.projectID, o.warehouseID, o.warehouseHash)
 			applog.WithFields(applog.Fields{
 				"warehouse_id":  o.warehouseID,
 				"catalog_items": len(refs),
@@ -4622,6 +4625,9 @@ func (o *Orchestrator) discoverSchemas(ctx context.Context) (map[string]models.T
 		}
 		return nil, fmt.Errorf("schema cache is empty for this project — re-index required (POST /api/v1/projects/%s/reindex)", o.projectID)
 	}
+	// The run is about to be built on these rows, so the retention runs from
+	// here rather than from whenever they were indexed.
+	TouchCache(ctx, o.schemaCache, o.projectID, o.warehouseID, o.warehouseHash)
 	applog.WithField("cached_tables", len(schemas)).Info("Loaded schemas from cache")
 
 	// Run any registered cached-schema filters (e.g. discovery-scope)
