@@ -11,6 +11,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -1536,10 +1537,130 @@ func TestKubernetesRunner_PodErrorMessage_IsScopedToTheAttemptsJob(t *testing.T)
 	}
 }
 
+// stubPodLogTail replaces the pod-log read for one test and restores it after.
+//
+// client-go's fake clientset answers GetLogs with a canned, non-empty body no
+// matter what the pod is — so "this pod's log cannot be read", which is the
+// whole reason source 3 of getPodErrorMessage exists, is not expressible
+// against the fake. This seam is how a test says what the log read returned.
+func stubPodLogTail(t *testing.T, out string, err error) {
+	t.Helper()
+	prev := podLogTail
+	podLogTail = func(context.Context, kubernetes.Interface, string, string) (string, error) {
+		return out, err
+	}
+	t.Cleanup(func() { podLogTail = prev })
+}
+
+// TestKubernetesRunner_PodErrorMessage_ParsesALogTailMessage is the case the
+// TerminationMessageFallbackToLogsOnError policy creates: the kubelet fills
+// Terminated.Message with the container's log tail, so the field holds a few
+// hundred lines of the agent's zap output rather than a sentence. Pasting it
+// into the run's error field would bury the one line that says why, so it is
+// parsed with the same extractor the Docker and subprocess runners use.
+func TestKubernetesRunner_PodErrorMessage_ParsesALogTailMessage(t *testing.T) {
+	logTail := strings.Join([]string{
+		`{"level":"info","msg":"Phase 2: indexing schema"}`,
+		`{"level":"info","msg":"listing tables"}`,
+		`{"level":"fatal","msg":"schema indexing failed","error":"dial tcp 10.0.0.9:5432: connect: connection refused"}`,
+	}, "\n")
+
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-fatal",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-fatal"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+					Message:  logTail,
+				}},
+			}},
+		},
+	})
+
+	got := r.getPodErrorMessage(context.Background(), "discovery-run-fatal")
+	if got != "dial tcp 10.0.0.9:5432: connect: connection refused" {
+		t.Errorf("error = %q, want the fatal line's own error field extracted from the log tail", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough pins
+// the other half of parsing the message: a job that really did write a short
+// sentence to /dev/termination-log keeps it verbatim. The extractor's
+// last-non-routine-line fallback is what makes that true, and it is why
+// turning the raw-tail case into a parse did not change the attempt-scoping
+// expectations above.
+func TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-written",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-written"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+					Message:  "warehouse credentials rejected",
+				}},
+			}},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-written"); got != "warehouse credentials rejected" {
+		t.Errorf("error = %q, want the hand-written message unchanged", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty covers
+// a kubelet that attached no message at all — it lost it, or the Job predates
+// the TerminationMessagePolicy this runner now sets and is still inside its
+// TTL. The pod log is the same evidence by another route.
+func TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty(t *testing.T) {
+	stubPodLogTail(t, strings.Join([]string{
+		`{"level":"info","msg":"Phase 2: indexing schema"}`,
+		`{"level":"fatal","msg":"schema indexing failed","error":"permission denied for schema analytics"}`,
+	}, "\n"), nil)
+
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-nomsg",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-nomsg"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+				}},
+			}},
+		},
+	})
+
+	got := r.getPodErrorMessage(context.Background(), "discovery-run-nomsg")
+	if got != "permission denied for schema analytics" {
+		t.Errorf("error = %q, want the reason recovered from the pod log", got)
+	}
+}
+
 // TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode covers the pod
 // that terminated without writing a termination message — the common case,
 // since nothing writes /dev/termination-log unless asked to.
 func TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode(t *testing.T) {
+	// An OOM kill leaves no log line of its own: the process is SIGKILLed
+	// mid-write. With neither a message nor a log the kubelet's reason is all
+	// there is — and for this failure it is also the most useful thing we
+	// could say, so it must survive both new sources above it.
+	stubPodLogTail(t, "", nil)
 	r := newFakeK8sRunner()
 	r.client = fake.NewClientset(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1588,6 +1709,99 @@ func TestKubernetesRunner_PodErrorMessage_IgnoresASuccessfulContainer(t *testing
 		t.Errorf("a clean exit must produce no error message; got %q", got)
 	}
 }
+
+// TestKubernetesRunner_PodErrorMessage_UnreadableLogKeepsTheExitCode covers the
+// log read failing rather than coming back empty — no RBAC for pods/log, the
+// pod already garbage-collected, the API server unreachable. A diagnostic
+// path must never make the failure less legible than it was.
+func TestKubernetesRunner_PodErrorMessage_UnreadableLogKeepsTheExitCode(t *testing.T) {
+	stubPodLogTail(t, "", fmt.Errorf("pods \"pod-gone\" not found"))
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-gone",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-gone"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 2,
+					Reason:   "Error",
+				}},
+			}},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-gone"); got != "Container exited with code 2: Error" {
+		t.Errorf("error = %q, want the exit-code fallback when the log cannot be read", got)
+	}
+}
+
+// TestKubernetesRunner_TailPodLogs_KeepsTheEndWithinTheSharedBudget pins both
+// halves of the cap: the tail is trimmed to errorTailBytes — the same budget
+// the Docker runner's stderr buffer uses, which is why it is one constant —
+// and it is trimmed from the FRONT, because the line that says why a run
+// failed is the last one.
+func TestKubernetesRunner_TailPodLogs_KeepsTheEndWithinTheSharedBudget(t *testing.T) {
+	var b strings.Builder
+	for b.Len() < errorTailBytes*2 {
+		b.WriteString("padding line that the cap is supposed to drop\n")
+	}
+	b.WriteString("FATAL the only line that matters\n")
+	stubPodLogTail(t, b.String(), nil)
+
+	r := newFakeK8sRunner()
+	got := r.tailPodLogs(context.Background(), "pod-noisy")
+	if len(got) > errorTailBytes {
+		t.Errorf("tail is %d bytes, want at most %d", len(got), errorTailBytes)
+	}
+	if !strings.HasSuffix(got, "FATAL the only line that matters\n") {
+		t.Error("the cap dropped the end of the log; it must drop the start")
+	}
+	// Trimmed to whole lines: a half line at the front is noise that the
+	// extractor could mistake for a message.
+	if strings.HasPrefix(got, "adding") || strings.HasPrefix(got, "ing line") {
+		t.Errorf("tail starts mid-line: %.40q", got)
+	}
+}
+
+// TestKubernetesRunner_PodLogTail_ReadsThroughTheRealClient exercises the
+// production podLogTail — the one every other test here replaces — so the
+// request it builds is known to work against a client rather than only
+// against the stub. The fake clientset answers GetLogs with a canned body and
+// ignores PodLogOptions, which is exactly why it cannot stand in for the
+// empty and error cases, but it does prove the stream is opened and read.
+func TestKubernetesRunner_PodLogTail_ReadsThroughTheRealClient(t *testing.T) {
+	r := newFakeK8sRunner()
+	got, err := podLogTail(context.Background(), r.client, r.config.Namespace, "pod-any")
+	if err != nil {
+		t.Fatalf("podLogTail returned %v, want a readable stream", err)
+	}
+	if got == "" {
+		t.Error("podLogTail read nothing from a client that serves a log body")
+	}
+}
+
+// TestKubernetesRunner_BuildJob_AsksTheKubeletForTheLogTail is the whole
+// reason a failed run can say what failed on Kubernetes at all. Without the
+// policy the kubelet fills Terminated.Message only from
+// /dev/termination-log, which the agent never writes, and every failure was
+// recorded as the terminated reason — the literal string "Error".
+func TestKubernetesRunner_BuildJob_AsksTheKubeletForTheLogTail(t *testing.T) {
+	r := newFakeK8sRunner()
+	job := r.buildJob(jobSpec{
+		name:   "discovery-run-policy",
+		args:   []string{"--project-id", "p"},
+		ttl:    3600,
+		cpuReq: "100m", cpuLim: "1", memReq: "128Mi", memLim: "512Mi",
+	})
+	c := job.Spec.Template.Spec.Containers[0]
+	if c.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+		t.Errorf("TerminationMessagePolicy = %q, want FallbackToLogsOnError", c.TerminationMessagePolicy)
+	}
+}
+
 // The two reasons actually recorded against crashed runs on a live stack,
 // verbatim including the ANSI escapes the agent's console logger emits. A
 // SIGKILL and a `docker stop` both leave no error line at all, so the old
@@ -1667,9 +1881,9 @@ func TestExitStatusError(t *testing.T) {
 		{143, "agent was killed by SIGTERM (exit status 143)"},
 		{139, "agent was killed by SIGSEGV (exit status 139)"},
 		{134, "agent was killed by SIGABRT (exit status 134)"},
-		{1, "exit status 1"},   // an ordinary failure, not a signal
-		{2, "exit status 2"},   // what `docker stop` actually produced
-		{0, "exit status 0"},   // not a failure at all; must not be mislabelled
+		{1, "exit status 1"}, // an ordinary failure, not a signal
+		{2, "exit status 2"}, // what `docker stop` actually produced
+		{0, "exit status 0"}, // not a failure at all; must not be mislabelled
 		{255, "exit status 255"},
 	}
 	for _, tc := range tests {

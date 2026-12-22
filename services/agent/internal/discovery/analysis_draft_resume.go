@@ -117,7 +117,7 @@ func (o *Orchestrator) checkpointAreaDraft(ctx context.Context, step models.Anal
 	err := o.analysisDraftRepo.SaveDraft(ctx, database.AnalysisAreaDraftInput{
 		ProjectID:          o.projectID,
 		RunID:              o.runID,
-		Attempt:            o.resume.attemptNumber(),
+		Attempt:            o.resume.AttemptNumber(),
 		ExplorationAttempt: o.explorationSummaryAttempt,
 		// Stored by the stable id, for the reason the completed-area
 		// checkpoint is. See withCheckpointStableMarks.
@@ -195,7 +195,7 @@ func (o *Orchestrator) checkpointInsightVerdict(ctx context.Context, areaID stri
 	landed, err := o.analysisDraftRepo.SaveInsightVerdict(ctx, database.InsightVerdictInput{
 		RunID:     o.runID,
 		AreaID:    areaID,
-		Attempt:   o.resume.attemptNumber(),
+		Attempt:   o.resume.AttemptNumber(),
 		InsightID: vr.InsightID,
 		Verdict:   vr,
 	})

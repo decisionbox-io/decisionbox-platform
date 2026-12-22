@@ -155,6 +155,21 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
       );
     }
     if (live === 'ready') {
+      // Ready with nothing cached behind it. The link directly below this line
+      // goes to the schema editor, whose page says "No indexed tables for this
+      // data source yet" — the other half of the same contradiction, and the
+      // reason this note belongs here and not only on the project page. Only
+      // an explicit `false` counts; an API older than the field omits it.
+      if (status?.cached === false) {
+        return (
+          <Group gap="xs" wrap="nowrap">
+            <Badge color="yellow" variant="light" size="sm">Ready, cache gone</Badge>
+            <Text size="xs" c="orange">
+              No cached table schemas remain — they were cleared or expired. Re-index to rebuild them.
+            </Text>
+          </Group>
+        );
+      }
       // A project indexed before this feature existed (or whose best-effort run
       // write failed) is ready with no run record — the index is still usable,
       // so report Ready; just note the per-run history isn't available.

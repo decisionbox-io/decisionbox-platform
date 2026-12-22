@@ -501,6 +501,13 @@ export interface SchemaIndexStatus {
   error?: string;
   updated_at?: string;
   progress?: SchemaIndexProgress;
+  // Whether the schema cache this status describes still holds anything.
+  // `status` is a stored word with no expiry and the cached rows are reaped,
+  // so `ready` outlives them — read the two together, never `status` alone.
+  // Optional because an API older than this field omits it; treat only an
+  // explicit `false` as "the cache is gone".
+  cached?: boolean;
+  last_cached_at?: string; // RFC 3339; empty when cached is false
 }
 
 // SchemaCacheInfo is the wire shape for GET /schema-index/cache-info,

@@ -70,6 +70,34 @@ describe('SchemaIndexHistory', () => {
     expect(screen.getByRole('button', { name: /View history/i })).toBeInTheDocument();
   });
 
+  it('says the cache is gone instead of a green Ready with a count', async () => {
+    // The link directly below this line goes to the schema editor, whose page
+    // says "No indexed tables for this data source yet". Reporting "42 tables
+    // indexed" here was the other half of that contradiction.
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready', cached: false });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun, olderRun] });
+    mount();
+    await waitFor(() => expect(screen.getByText(/No cached table schemas remain/i)).toBeInTheDocument());
+    expect(screen.getByText(/Ready, cache gone/i)).toBeInTheDocument();
+    expect(screen.getByText(/Re-index to rebuild them/i)).toBeInTheDocument();
+    // The stale count is what read as current.
+    expect(screen.queryByText(/42 tables indexed/)).not.toBeInTheDocument();
+    // The durable history is still legitimately a history — those runs
+    // happened — so the toggle stays.
+    expect(screen.getByRole('button', { name: /View history \(2\)/i })).toBeInTheDocument();
+  });
+
+  it('keeps the plain Ready line when the API does not report `cached`', async () => {
+    // Only an explicit false counts: an API older than the field omits it, and
+    // reading a missing field as "gone" would warn on every ready project of a
+    // mixed-version deployment.
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready' });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun] });
+    mount();
+    await waitFor(() => expect(screen.getByText(/42 tables indexed/)).toBeInTheDocument());
+    expect(screen.queryByText(/cache gone/i)).not.toBeInTheDocument();
+  });
+
   it('reports Ready (not "not indexed") for a pre-feature index with no run rows', async () => {
     // Projects indexed before project_schema_index_runs existed are ready with
     // an empty run list — the index is usable, so don't claim it's absent.

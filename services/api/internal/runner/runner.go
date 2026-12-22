@@ -20,6 +20,17 @@ import (
 	apilog "github.com/decisionbox-io/decisionbox/services/api/internal/log"
 )
 
+// errorTailBytes caps how much trailing agent output a runner keeps to explain
+// a non-zero exit. Shared by every mode on purpose: the Docker runner holds it
+// in a rolling stderr buffer and the Kubernetes runner trims a pod-log tail to
+// it, and two copies of the number would let the same failure be recorded at
+// two different lengths depending on where the agent happened to run.
+//
+// 64 KiB comfortably holds the agent's zap output around a fatal — including
+// the multi-line stack a panic writes — and bounds what can reach the run
+// document's error field.
+const errorTailBytes = 64 * 1024
+
 // Runner spawns and manages agent processes for discovery runs.
 type Runner interface {
 	Run(ctx context.Context, opts RunOptions) error

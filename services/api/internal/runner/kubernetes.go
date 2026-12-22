@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	apilog "github.com/decisionbox-io/decisionbox/services/api/internal/log"
@@ -129,11 +131,28 @@ func (r *KubernetesRunner) buildJob(spec jobSpec) *batchv1.Job {
 					},
 					Containers: []corev1.Container{
 						{
-							Name:            "agent",
-							Image:           r.config.AgentImage,
-							Args:            spec.args,
-							Env:             envVars,
-							SecurityContext: r.containerSecurityContext(),
+							Name:  "agent",
+							Image: r.config.AgentImage,
+							Args:  spec.args,
+							Env:   envVars,
+							// Without a policy the kubelet only fills
+							// Terminated.Message from /dev/termination-log,
+							// which the agent never writes — so every failed
+							// run reported the terminated REASON instead, and
+							// Kubernetes sets that to the literal string
+							// "Error" for any non-zero exit. The whole record
+							// of a crash was "Container exited with code 1:
+							// Error".
+							//
+							// FallbackToLogsOnError makes the kubelet fill the
+							// message with the container's log tail whenever it
+							// exits non-zero, which is the same evidence the
+							// Docker and subprocess runners already parse. No
+							// API call, no RBAC, and it covers every job this
+							// runner creates because they all come through
+							// here. getPodErrorMessage parses it.
+							TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+							SecurityContext:          r.containerSecurityContext(),
 							VolumeMounts: []corev1.VolumeMount{
 								{Name: "tmp", MountPath: "/tmp"},
 							},
@@ -703,15 +722,95 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 
 	pod := pods.Items[0]
 	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
-			if cs.State.Terminated.Message != "" {
-				return cs.State.Terminated.Message
-			}
-			return fmt.Sprintf("Container exited with code %d: %s",
-				cs.State.Terminated.ExitCode, cs.State.Terminated.Reason)
+		if cs.State.Terminated == nil || cs.State.Terminated.ExitCode == 0 {
+			continue
 		}
+		term := cs.State.Terminated
+		exitErr := exitStatusError(int64(term.ExitCode))
+
+		// 1. The termination message. Under
+		// TerminationMessageFallbackToLogsOnError (set in buildJob) this is a
+		// raw log tail, so it is parsed rather than pasted — pasting it would
+		// put a few hundred lines of INFO into the run's error field and bury
+		// the one line that says why. extractErrorMessage returns a short
+		// hand-written message unchanged, so a job that writes its own
+		// /dev/termination-log still reads the way it did.
+		if term.Message != "" {
+			return extractErrorMessage(term.Message, exitErr)
+		}
+
+		// 2. No message: read a bounded tail of the pod's log directly. This
+		// covers a kubelet that could not attach one, and a Job created
+		// before this release and still within its TTL.
+		if logs := r.tailPodLogs(ctx, pod.Name); logs != "" {
+			apilog.WithFields(apilog.Fields{
+				"job": jobName, "pod": pod.Name, "exit_code": term.ExitCode,
+				"log_tail": logs,
+			}).Warn("Agent pod exited non-zero with no termination message; recovered its reason from the pod log")
+			return extractErrorMessage(logs, exitErr)
+		}
+
+		// 3. Nothing usable. The reason is all there is — and for the kills
+		// that leave no log at all (OOMKilled, DeadlineExceeded) it is also
+		// the most informative thing we could say.
+		return fmt.Sprintf("Container exited with code %d: %s",
+			term.ExitCode, term.Reason)
 	}
 	return ""
+}
+
+// podLogTail reads the last podLogTailLines lines of a pod's log. A package
+// var, not a method, because client-go's fake clientset answers GetLogs with a
+// canned non-empty body no matter what — so the one case this fallback exists
+// for, a pod whose log cannot be read, is not expressible against the fake.
+// Production callers never reassign it.
+var podLogTail = func(ctx context.Context, client kubernetes.Interface, namespace, podName string) (string, error) {
+	tailLines := int64(podLogTailLines)
+	// TailLines, not LimitBytes: LimitBytes truncates from the FRONT, which
+	// would cut off the FATAL line at the end — the only line that matters
+	// here. The byte cap is applied below, after the read.
+	req := client.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{TailLines: &tailLines})
+	stream, err := req.Stream(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer stream.Close()
+
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(io.LimitReader(stream, errorTailBytes+1)); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// podLogTailLines is how many trailing log lines the fallback asks for. Enough
+// to hold the agent's zap stack around a fatal, small enough that the request
+// stays cheap on a pod that logged for hours.
+const podLogTailLines = 200
+
+// tailPodLogs returns the tail of a pod's log, capped at errorTailBytes and
+// trimmed to whole lines, or "" when it cannot be read.
+//
+// Deliberately separate from readPodLogs, which reads the log WHOLE because
+// RunSync returns it to the caller. This one feeds an error message, so it is
+// bounded on both axes.
+func (r *KubernetesRunner) tailPodLogs(ctx context.Context, podName string) string {
+	out, err := podLogTail(ctx, r.client, r.config.Namespace, podName)
+	if err != nil {
+		apilog.WithFields(apilog.Fields{
+			"pod": podName, "error": err.Error(),
+		}).Warn("Could not read the agent pod's log tail for the failure message")
+		return ""
+	}
+	if len(out) > errorTailBytes {
+		// Keep the END (that is where the failure is) and drop the partial
+		// first line the cut leaves behind.
+		out = out[len(out)-errorTailBytes:]
+		if i := strings.IndexByte(out, '\n'); i >= 0 {
+			out = out[i+1:]
+		}
+	}
+	return out
 }
 
 // newTicker creates a channel that ticks every interval, up to maxTicks times.

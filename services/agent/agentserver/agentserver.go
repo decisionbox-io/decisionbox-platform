@@ -1251,6 +1251,37 @@ func runDiscovery(cfg *config.Config, projectID string, runID string, selectedAr
 			}).Info("discovery run paused at an operator's request; exiting cleanly so the run stays resumable")
 			return nil
 		}
+		// Record the failure on the run document itself, from the process
+		// that knows what went wrong.
+		//
+		// Everything the dashboard shows about a failed run comes from here,
+		// and until now a failure raised before the compute phase produced a
+		// result wrote nothing at all: `finalizeStatus` is only reached once
+		// there is a result to finalize, so a Phase-2 error left the run
+		// `running` and the only account of it was whatever the runner's
+		// watcher could infer from outside the process. On Kubernetes that
+		// was the container's terminated reason — the literal string
+		// "Error" — and on a deployment with no container-log collection it
+		// is nothing at all.
+		//
+		// Safe to call unconditionally on this path. The write is
+		// attempt-fenced AND status-fenced to pending/running, so it cannot
+		// overwrite a status the orchestrator already wrote (a cancelled
+		// run, a paused one, or a `failed` from finalizeStatus with its own
+		// message) and it cannot write as an attempt that no longer owns the
+		// run. The runner watcher's later FailAttempt is status-fenced the
+		// same way, so once this lands that call becomes the no-op it should
+		// be and the agent's message is what survives.
+		//
+		// Its own context: the error may well BE a cancellation (SIGTERM, the
+		// DISCOVERY_MAX_DURATION cap), and a write on a cancelled ctx never
+		// leaves the process — which is exactly the case that most needs a
+		// recorded reason. Same WithoutCancel + short budget the orchestrator
+		// uses for its own terminal write.
+		failCtx, failCancel := context.WithTimeout(context.WithoutCancel(ctx), terminalWriteTimeout)
+		recordRunFailure(failCtx, runRepo, runID, resumeState.AttemptNumber(), err)
+		failCancel()
+
 		notify.NotifyAll(ctx, notify.Event{
 			Type:        notify.EventDiscoveryFailed,
 			ProjectID:   projectID,
@@ -1555,6 +1586,73 @@ func loadActiveRunIDs(ctx context.Context, db *database.DB) map[string]struct{} 
 		applog.WithField("resumable_runs", kept).Info("orphan sweep: keeping the step index of runs that still have checkpoints")
 	}
 	return out
+}
+
+// terminalWriteTimeout bounds the failure record below. Matches the
+// orchestrator's own terminal-write budget (discovery.completeTimeout): the
+// write is a single UpdateOne, and a process on its way out must not hang on
+// an unreachable Mongo.
+const terminalWriteTimeout = 30 * time.Second
+
+// runFailureRecorder is the slice of *database.RunRepository recordRunFailure
+// writes through. An interface because the rule below — append the lifecycle
+// event only when the status write was the one that landed — is a rule about
+// the ORDER of two writes and what the first one answered, and that is worth
+// testing without standing up MongoDB.
+type runFailureRecorder interface {
+	Fail(ctx context.Context, runID, discoveryID, errMsg string, attempt int) (bool, error)
+	AppendLifecycle(ctx context.Context, runID string, ev models.RunLifecycleEvent, attempt int) error
+}
+
+// recordRunFailure writes why this run failed onto the run document, and
+// appends the matching lifecycle event when — and only when — this process is
+// the one that recorded the failure.
+//
+// The order is deliberate and the opposite of recordAttemptOutcome's. There
+// the lifecycle event goes first because the terminal write that follows is
+// the attempt's claim on the run. Here the terminal write is also the probe:
+// Fail is status-fenced, so a `false` means something had already reached a
+// terminal status — the orchestrator's own finalizeStatus with its own
+// message, a cancel, a pause — and appending an outcome event on top of that
+// would have the lifecycle log contradict the status it sits next to.
+//
+// The event matters because it is the only account of the failure that
+// outlives a resume: BeginResume clears `error` and `completed_at` on the run
+// document, deliberately, on the grounds that the lifecycle log keeps the
+// failure. For a failure raised before the compute phase nothing was keeping
+// it — the watcher's FailAttempt pushed one, and now that this write lands
+// first that call no longer does.
+//
+// Both failures are logged and swallowed: the process is already exiting with
+// the error, and a run left without its reason is worse reported than not
+// reported at all.
+func recordRunFailure(ctx context.Context, runRepo runFailureRecorder, runID string, attempt int, cause error) {
+	if runRepo == nil || runID == "" {
+		return
+	}
+	recorded, err := runRepo.Fail(ctx, runID, "", cause.Error(), attempt)
+	if err != nil {
+		applog.WithFields(applog.Fields{
+			"run_id": runID, "attempt": attempt, "error": err.Error(),
+		}).Error("could not record the run's failure on the run document; the run keeps whatever status it had")
+		return
+	}
+	if !recorded {
+		applog.WithFields(applog.Fields{
+			"run_id": runID, "attempt": attempt,
+		}).Info("run already carried a terminal status or belongs to another attempt; leaving it as it stands")
+		return
+	}
+	if err := runRepo.AppendLifecycle(ctx, runID, models.RunLifecycleEvent{
+		Status:  models.RunStatusFailed,
+		At:      time.Now(),
+		Attempt: attempt,
+		Reason:  cause.Error(),
+	}, attempt); err != nil {
+		applog.WithFields(applog.Fields{
+			"run_id": runID, "attempt": attempt, "error": err.Error(),
+		}).Warn("recorded the run's failure but could not append its lifecycle event; a resume will lose the reason")
+	}
 }
 
 // loadResumeState assembles what a resumed run needs: which attempt this is,

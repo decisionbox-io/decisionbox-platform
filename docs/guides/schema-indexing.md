@@ -72,7 +72,7 @@ pending_indexing ──┬─> indexing ──┬─> ready          ── Run 
   warehouse configured), after a manual retry, or after a re-index.
 - **`indexing`** — worker is running. Progress observable via
   `GET /api/v1/projects/{id}/schema-index/status`.
-- **`ready`** — collection populated; discovery + `/ask` work.
+- **`ready`** — the last indexing run finished. It describes that run, **not** the cache behind it: the status is a stored word with no expiry, while the cached table schemas are reaped on their own clock, so a project can read `ready` over an empty cache. `GET .../schema-index/status` answers both — see [Is the index still there?](#is-the-index-still-there) below.
 - **`failed`** — last attempt failed. Error surfaced in the dashboard;
   user clicks Retry indexing → back to `pending_indexing`.
 - **`cancelled`** — the user stopped the in-flight indexer. Partial progress is discarded; user clicks Retry to start over.
@@ -101,6 +101,28 @@ curl -X POST http://localhost:8080/api/v1/projects/{id}/schema-index/retry
 # Poll current status (dashboard uses this every 2 s).
 curl http://localhost:8080/api/v1/projects/{id}/schema-index/status
 ```
+
+## Is the index still there?
+
+`schema_index_status` and the schema cache have independent lifetimes. The status word is written once per indexing run and never expires; the cached rows are reaped. So `ready` outlives them, and a project page that read the status alone showed a green **Ready** over a cache with nothing in it — on the same visit that the schema editor said "No indexed tables for this data source yet".
+
+`GET /api/v1/projects/{id}/schema-index/status` therefore answers both questions:
+
+```json
+{
+  "data": {
+    "status": "ready",
+    "updated_at": "2026-12-01T09:12:00Z",
+    "cached": false
+  }
+}
+```
+
+- `cached` — whether the project has any cached rows left. `last_cached_at` (RFC 3339) accompanies it when it is `true`. A catalog-shaped data source (one that caches a single catalog entry rather than a row per table) counts as cached like any other.
+- `status` is deliberately **unchanged** by this. The dashboard gates its Run button on `status === "ready"`, so reporting a cold cache as not-ready would stop runs rather than explain them.
+- A deployment with no schema-cache repository wired answers `cached: true`: it cannot see a cache, and warning about one it cannot see would be the worse answer. A cache lookup that fails answers the same way, for the same reason — the status is still served.
+
+The dashboard renders `ready` + `cached: false` as an amber, actionable panel with a **Re-index** button, on the project page and on the Data Warehouse settings panel's per-datasource line. The panel is shown even on the surfaces that normally hide a `ready` index, since this is the one `ready` there is something to do about.
 
 ## Per-datasource run history
 

@@ -531,6 +531,8 @@ No identity crosses attempts, either: a restored area's insights are given **fre
 
 ## Error Handling
 
+**Who writes the reason.** The agent writes it, and the runner is the fallback. The agent records its own failure on the run document before it exits — including for a failure raised before the compute phase produced a result, where it used to write nothing at all and the only account of the run was whatever the runner could infer from outside the process. That write is fenced to this attempt and to a non-terminal status, so it cannot overwrite a status something else already wrote, and the runner's own failure callback becomes a no-op once it has landed. The practical effect is that the reason no longer depends on the runner mode, or on the deployment collecting container logs at all.
+
 | Error | What happens |
 |-------|-------------|
 | Invalid API key | Agent fails immediately. Run marked "failed" with error message. |
@@ -538,8 +540,8 @@ No identity crosses attempts, either: a restored area's insights are given **fre
 | All areas timeout | Run marked "failed". Error banner shown in dashboard. |
 | SQL query error | Agent asks LLM to fix the SQL. If still fails, step is skipped. |
 | Warehouse unreachable | Agent fails during schema discovery. Run marked "failed". |
-| Agent process crash | Subprocess runner detects exit code, updates run to "failed" with error from stderr. **Resumable** from the last exploration checkpoint, and from the last completed analysis area. |
-| K8s Job failure | K8s runner polls Job status, detects failure, updates run. **Resumable** from the last exploration checkpoint. |
+| Agent process crash | The agent records its own reason on the run before exiting; the subprocess runner's exit-code path then finds the run already terminal and leaves it alone. Where the agent cannot write at all, the runner records the last 64 KiB of stderr instead. **Resumable** from the last exploration checkpoint, and from the last completed analysis area. |
+| K8s Job failure | Same: the agent's own message is what the run carries. Where it could not write one, the K8s runner reads the kubelet's termination message — the container's log tail, since the agent container asks for `TerminationMessageFallbackToLogsOnError` — and falls back to a bounded pod-log read and then to the exit code and the kubelet's reason (`OOMKilled`, `DeadlineExceeded`). **Resumable** from the last exploration checkpoint. |
 | API restarted mid-run | Startup sweep marks the run "failed". **Resumable** — the checkpoints outlive the process that wrote them. |
 | Run exceeded `DISCOVERY_MAX_DURATION` | Partial result is saved and the run is marked "failed". **Resumable**: exploration is replayed, not re-run. |
 | Resume with no checkpoint | Refused with 409 and an explanation (it expired, or the run died before its first step). Start a new run. |

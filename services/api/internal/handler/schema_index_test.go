@@ -200,6 +200,112 @@ func TestSchemaIndex_GetStatus_NoProgressDoc(t *testing.T) {
 	}
 }
 
+// readyProjectWithCache builds a project already at `ready` plus a handler
+// whose cache repo answers with the given state. `ready` is the only status
+// where the cache question matters: it is the one the project page trusts.
+func readyProjectWithCache(t *testing.T, ci SchemaCacheInvalidator) (*SchemaIndexHandler, *models.Project) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	p := &models.Project{
+		Name: "t", Domain: "gaming", Category: "match3",
+		SchemaIndexStatus:    models.SchemaIndexStatusReady,
+		SchemaIndexUpdatedAt: &now,
+	}
+	projRepo := newMockProjectRepo()
+	if err := projRepo.Create(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	return NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, ci, nil), p
+}
+
+// TestSchemaIndex_GetStatus_ReportsAnEmptyCache is the defect this field
+// exists for: `schema_index_status` is a stored word with no expiry and the
+// cached rows are reaped, so the status outlives them and the project page
+// showed a green "Ready" over an empty cache.
+//
+// The status word itself must NOT change — the project page gates its Run
+// button on `status === 'ready'`, so deriving the word from cache presence
+// would turn an honesty fix into a second outage.
+func TestSchemaIndex_GetStatus_ReportsAnEmptyCache(t *testing.T) {
+	h, p := readyProjectWithCache(t, &mockCacheInvalidator{}) // zero time → nothing cached
+
+	w := httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	got := decodeStatus(t, w)
+	if got.Cached {
+		t.Error("cached = true over an empty cache")
+	}
+	if got.LastCachedAt != "" {
+		t.Errorf("last_cached_at = %q, want empty when nothing is cached", got.LastCachedAt)
+	}
+	if got.Status != models.SchemaIndexStatusReady {
+		t.Errorf("status = %q, want it left at ready — the Run button gates on this word", got.Status)
+	}
+}
+
+// TestSchemaIndex_GetStatus_ReportsACatalogOnlyCacheAsCached covers the
+// GA4-class datasource, which caches one catalog row rather than a row per
+// table. LastCachedAt reads the project's cache rows without caring which
+// shape they are (SaveCatalog stamps cached_at on the catalog entry too), so
+// such a project is cached — reporting it as gone would put a permanent
+// warning on a project with nothing wrong with it.
+func TestSchemaIndex_GetStatus_ReportsACatalogOnlyCacheAsCached(t *testing.T) {
+	when := time.Date(2026, 4, 25, 10, 30, 0, 0, time.UTC)
+	h, p := readyProjectWithCache(t, &mockCacheInvalidator{lastCachedAt: when})
+
+	w := httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
+	got := decodeStatus(t, w)
+	if !got.Cached {
+		t.Error("cached = false for a project with a cached catalog row")
+	}
+	if got.LastCachedAt != "2026-04-25T10:30:00Z" {
+		t.Errorf("last_cached_at = %q", got.LastCachedAt)
+	}
+}
+
+// TestSchemaIndex_GetStatus_NoCacheRepoIsNotAWarning: a build with no cache
+// repo wired cannot see a cache, and an amber "your cache is gone" banner on
+// every project of such a deployment would be a worse answer than silence.
+func TestSchemaIndex_GetStatus_NoCacheRepoIsNotAWarning(t *testing.T) {
+	h, p := readyProjectWithCache(t, nil)
+
+	w := httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
+	got := decodeStatus(t, w)
+	if !got.Cached {
+		t.Error("cached = false with no cache repo wired; it cannot see a cache, so it must not warn about one")
+	}
+	if got.LastCachedAt != "" {
+		t.Errorf("last_cached_at = %q, want empty when there is no repo to ask", got.LastCachedAt)
+	}
+}
+
+// TestSchemaIndex_GetStatus_CacheLookupFailureStillServesTheStatus: the cache
+// read is best-effort, like the progress read. A failed lookup must neither
+// fail the request — that would cost the dashboard its only view of the
+// indexing lifecycle — nor invent a warning about a cache that is probably
+// fine.
+func TestSchemaIndex_GetStatus_CacheLookupFailureStillServesTheStatus(t *testing.T) {
+	h, p := readyProjectWithCache(t, &mockCacheInvalidator{lastErr: errors.New("mongo is down")})
+
+	w := httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want the status served despite the cache lookup failing", w.Code)
+	}
+	got := decodeStatus(t, w)
+	if got.Status != models.SchemaIndexStatusReady {
+		t.Errorf("status = %q, want ready", got.Status)
+	}
+	if !got.Cached {
+		t.Error("cached = false on a failed lookup; an unanswerable question is not a missing cache")
+	}
+}
+
 func TestSchemaIndex_GetStatus_MissingProject(t *testing.T) {
 	h := NewSchemaIndexHandler(newMockProjectRepo(), newMockProgress(), nil, nil, nil, nil, nil)
 	w := httptest.NewRecorder()

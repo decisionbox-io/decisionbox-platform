@@ -325,6 +325,22 @@ type SchemaIndexStatusResponse struct {
 	// doc exists yet — e.g. a project freshly flipped to
 	// pending_indexing that the worker hasn't claimed).
 	Progress *SchemaIndexProgressView `json:"progress,omitempty"`
+	// Cached is whether the schema cache this status claims to describe
+	// actually holds anything. Status and cache have independent
+	// lifetimes — `schema_index_status` is a stored word with no expiry,
+	// the cached rows are reaped — so `ready` can and does outlive the
+	// rows behind it, and a project page reading status alone showed a
+	// green "Ready" over an empty cache.
+	//
+	// True when the cache repo is not wired at all: a build without it
+	// cannot see a cache, and warning about one it cannot see would be a
+	// worse answer than saying nothing.
+	Cached bool `json:"cached"`
+	// LastCachedAt is when the most recent catalog pass landed in the
+	// cache; empty when nothing is cached. Same value /cache-info
+	// returns — served here too so the project page can show the state
+	// without a second request on every poll.
+	LastCachedAt string `json:"last_cached_at,omitempty"`
 }
 
 // SchemaIndexProgressView is the subset of
@@ -360,6 +376,30 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 	resp := SchemaIndexStatusResponse{Status: p.SchemaIndexStatus, Error: p.SchemaIndexError}
 	if p.SchemaIndexUpdatedAt != nil {
 		resp.UpdatedAt = p.SchemaIndexUpdatedAt.UTC().Format("2006-01-02T15:04:05Z")
+	}
+
+	// Whether the cache behind that status still exists. Deliberately does
+	// NOT feed resp.Status: the project page gates its Run button on
+	// `status === 'ready'`, and a cold cache is no longer a reason to block a
+	// run, so deriving the word from cache presence would turn an honesty fix
+	// into an outage. The dashboard renders this as its own actionable state.
+	resp.Cached = true
+	if h.cacheRepo != nil {
+		last, err := h.cacheRepo.LastCachedAt(r.Context(), id)
+		if err != nil {
+			// Best-effort, like the progress lookup below: a status request
+			// that fails outright costs the dashboard its only view of the
+			// indexing lifecycle. Reporting `cached: true` here is the
+			// no-warning answer — the same one a build without the repo
+			// gets — so a transient Mongo error cannot invent a warning
+			// about a cache that is fine.
+			apilog.WithError(err).Warn("schema-index: cache lookup failed; serving status without the cache state")
+		} else {
+			resp.Cached = !last.IsZero()
+			if !last.IsZero() {
+				resp.LastCachedAt = last.UTC().Format(time.RFC3339)
+			}
+		}
 	}
 
 	prog, err := h.progress.Get(r.Context(), id)

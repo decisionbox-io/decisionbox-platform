@@ -281,6 +281,75 @@ describe('SchemaIndexPanel', () => {
     expect(screen.getByText(/Ready/)).toBeInTheDocument();
   });
 
+  // --- ready over a cache that is gone (#581 V4) ---
+
+  it('hideWhenReady=true + ready with cached=false still renders, and says what to do', async () => {
+    // The state the exemption exists for. `schema_index_status` is a stored
+    // word with no expiry and the cached rows are reaped, so `ready` outlives
+    // them — and under hideWhenReady the operator was shown no panel at all
+    // while the schema editor said "No indexed tables for this data source
+    // yet" on the same visit.
+    mockedApi.getSchemaIndexStatus.mockResolvedValue({
+      status: 'ready',
+      cached: false,
+      updated_at: '2026-05-22T18:00:00Z',
+    });
+    mountHideWhenReady();
+
+    await waitFor(() => expect(screen.getByText(/Schema index:/)).toBeInTheDocument());
+    // Prominence, not presence: the headline itself has to carry the problem.
+    // A green "Ready · last built 22 May" with the warning buried below is the
+    // same lie in smaller type.
+    const heading = screen.getByText(/Schema index:/);
+    expect(heading).toHaveTextContent('Schema index: Ready, but the cached schema is gone');
+    expect(heading).not.toHaveTextContent(/last built/i);
+    // Actionable: the sentence says the rows are gone and names the fix, and
+    // the control that applies it is on screen.
+    expect(screen.getByText(/no cached table schemas remain for this project/i)).toBeInTheDocument();
+    expect(screen.getByText(/Re-index to rebuild them/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Re-index/i })).toBeInTheDocument();
+  });
+
+  it('hideWhenReady=true + ready with cached=true stays hidden', async () => {
+    // The exemption must not swallow the steady state it was carved out of.
+    mockedApi.getSchemaIndexStatus.mockResolvedValue({
+      status: 'ready',
+      cached: true,
+      last_cached_at: '2026-05-22T18:00:00Z',
+    });
+    mountHideWhenReady();
+    await waitFor(() => expect(mockedApi.getSchemaIndexStatus).toHaveBeenCalled());
+    expect(screen.queryByText(/Schema index:/)).not.toBeInTheDocument();
+  });
+
+  it('hideWhenReady=true + ready from an API that does not send `cached` stays hidden', async () => {
+    // Only an explicit false counts. An API older than the field omits it, and
+    // a missing field must not be read as "the cache is gone" — that would put
+    // a permanent amber warning on every project of a mixed-version
+    // deployment.
+    mockedApi.getSchemaIndexStatus.mockResolvedValue({ status: 'ready', updated_at: '2026-05-22T18:00:00Z' });
+    mountHideWhenReady();
+    await waitFor(() => expect(mockedApi.getSchemaIndexStatus).toHaveBeenCalled());
+    expect(screen.queryByText(/Schema index:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/cached schema is gone/i)).not.toBeInTheDocument();
+  });
+
+  it('suppresses the per-datasource roll-up when the cache behind it is gone', async () => {
+    // Same reasoning the panel already applies to needs_reindex: the run those
+    // rows record really did index 42 tables, and none of them are in the
+    // cache now, so a green check beside the count would read as current.
+    mockedApi.getSchemaIndexStatus.mockResolvedValue({ status: 'ready', cached: false });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [
+        { datasource_id: 'wh_a', datasource_name: 'Redshift', run_id: 'r1', kind: 'tables', objects_indexed: 42, blurbs_generated: 42, status: 'ready', finished_at: '2026-09-01T14:20:00Z' },
+      ],
+    });
+    mount();
+    await waitFor(() => expect(screen.getByText(/cached schema is gone/i)).toBeInTheDocument());
+    expect(screen.queryByText(/42 tables/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Redshift')).not.toBeInTheDocument();
+  });
+
   // --- persistent per-datasource roll-up (#413) ---
 
   it('renders a per-datasource roll-up with object count + history link when ready', async () => {
