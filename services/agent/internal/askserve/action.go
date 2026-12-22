@@ -65,9 +65,13 @@ type turnAction struct {
 // keys; tool-use-trained models that wrap the call in {"name","input"} are
 // normalised by normaliseToolEnvelope before dispatch.
 type rawAction struct {
-	// Rationale is the free-text key the prompt asks for. Thinking is still
-	// read from models that emit the pre-rename key; Claude Opus/Sonnet 5.5
-	// refuse a conversation that asks for a "thinking" field.
+	// Intent is the free-text key the prompt asks for: a short note on what
+	// the step does. Rationale and Thinking are still read from replies
+	// written under the earlier keys. Claude Opus/Sonnet 5.5 refuse a
+	// conversation that asks for a "thinking" field, and Opus 5.5 refuses a
+	// per-step "rationale" at random (category reasoning_extraction). The
+	// key is not "purpose" because the query action already has one.
+	Intent    string `json:"intent"`
 	Rationale string `json:"rationale"`
 	Thinking  string `json:"thinking"`
 
@@ -112,11 +116,14 @@ func parseTurnAction(response string) (*turnAction, error) {
 	}
 	normaliseToolEnvelope(jsonStr, &raw)
 
-	rationale := raw.Rationale
-	if rationale == "" {
-		rationale = raw.Thinking
+	note := raw.Intent
+	if note == "" {
+		note = raw.Rationale
 	}
-	act := &turnAction{Thinking: strings.TrimSpace(rationale)}
+	if note == "" {
+		note = raw.Thinking
+	}
+	act := &turnAction{Thinking: strings.TrimSpace(note)}
 
 	// A chart mixed with ANY other action in one payload is rejected rather than
 	// silently dropped: the model must emit the chart in its own step (it charts a
