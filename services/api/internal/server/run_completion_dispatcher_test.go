@@ -96,9 +96,6 @@ func (m *mockRunRepo) GetByID(context.Context, string) (*models.DiscoveryRun, er
 func (m *mockRunRepo) GetLatestByProject(context.Context, string) (*models.DiscoveryRun, error) {
 	panic("not implemented")
 }
-func (m *mockRunRepo) GetRunningByProject(context.Context, string) (*models.DiscoveryRun, error) {
-	panic("not implemented")
-}
 func (m *mockRunRepo) Fail(context.Context, string, string) error { panic("not implemented") }
 func (m *mockRunRepo) Cancel(context.Context, string) error       { panic("not implemented") }
 func (m *mockRunRepo) SetPolicyReservationID(context.Context, string, string) error {

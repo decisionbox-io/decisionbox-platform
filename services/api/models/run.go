@@ -106,11 +106,11 @@ type DiscoveryRun struct {
 	//
 	// Deliberately not a status. While the run drains, an agent is alive and
 	// querying the warehouse, so every predicate that means "this run is
-	// active" must keep saying yes — GetRunningByProject,
-	// GetOtherRunningByProject, GetLatestByProject's active pass,
-	// CleanupStaleRuns, Fail and FailAttempt are all spelled as explicit
-	// status lists, and a `pausing` status would have to be added to each,
-	// with every miss leaving two agents on one project.
+	// active" must keep saying yes — GetOtherRunningByProject,
+	// GetLatestByProject's active pass, CleanupStaleRuns, Fail and
+	// FailAttempt are all spelled as explicit status lists, and a `pausing`
+	// status would have to be added to each, with every miss leaving two
+	// agents on one project.
 	PauseRequestedAt *time.Time `bson:"pause_requested_at,omitempty" json:"pause_requested_at,omitempty"`
 
 	// PauseRequestedAttempt is the attempt the request was made against, so a

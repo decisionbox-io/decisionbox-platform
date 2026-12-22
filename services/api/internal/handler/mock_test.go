@@ -469,9 +469,11 @@ type mockRunRepo struct {
 	// attempt to stand down.
 	getRunningErrAfter int
 	getRunningCalls    int
-	failErr            error
-	cancelErr          error
-	discardErr         error
+	// getOtherRunningExclusions records the excludeRunID of every overlap read.
+	getOtherRunningExclusions []string
+	failErr                   error
+	cancelErr                 error
+	discardErr                error
 
 	// Resume-path state. createdParams records what Create was handed, so a
 	// test can assert the run's own parameters were persisted; beginResume*
@@ -674,12 +676,17 @@ func (m *mockRunRepo) GetLatestByProject(_ context.Context, projectID string) (*
 	return &cp, nil
 }
 
+// Newest-first, because the bug (#491) was an overlap reader handing a
+// caller back its own freshly reserved run — the newest document there is.
+// Oldest-first would make this mock kinder than Mongo. Also pins Go's
+// randomized map order.
 func (m *mockRunRepo) GetOtherRunningByProject(ctx context.Context, projectID, excludeRunID string) (*models.DiscoveryRun, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
 	m.getRunningCalls++
+	m.getOtherRunningExclusions = append(m.getOtherRunningExclusions, excludeRunID)
 	failNow := m.getRunningErr != nil && m.getRunningCalls > m.getRunningErrAfter
 	m.mu.Unlock()
 	if failNow {
@@ -687,35 +694,12 @@ func (m *mockRunRepo) GetOtherRunningByProject(ctx context.Context, projectID, e
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var candidates []*models.DiscoveryRun
 	for _, r := range m.runs {
 		if r.ID == excludeRunID || r.ProjectID != projectID {
 			continue
 		}
 		if r.Status == "pending" || r.Status == "running" {
-			copied := *r
-			return &copied, nil
-		}
-	}
-	return nil, nil
-}
-
-func (m *mockRunRepo) GetRunningByProject(_ context.Context, projectID string) (*models.DiscoveryRun, error) {
-	if m.getRunningErr != nil {
-		return nil, m.getRunningErr
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	// Collect all running/pending candidates and return the oldest one.
-	// Without explicit ordering Go map iteration is randomized, and the
-	// TriggerDiscovery handler's "already running" check assumes the
-	// returned run is a stable, oldest-wins choice (it specifically
-	// ignores the just-reserved run via `running.ID != runID`). A
-	// random return could pick the just-reserved pending run and make
-	// the handler skip the 409 branch — causing intermittent test
-	// failures under map-order randomization.
-	var candidates []*models.DiscoveryRun
-	for _, r := range m.runs {
-		if r.ProjectID == projectID && (r.Status == "running" || r.Status == "pending") {
 			candidates = append(candidates, r)
 		}
 	}
@@ -723,10 +707,10 @@ func (m *mockRunRepo) GetRunningByProject(_ context.Context, projectID string) (
 		return nil, nil
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].StartedAt.Before(candidates[j].StartedAt)
+		return candidates[i].StartedAt.After(candidates[j].StartedAt)
 	})
-	cp := *candidates[0]
-	return &cp, nil
+	copied := *candidates[0]
+	return &copied, nil
 }
 
 // FailAttempt mirrors the repository's semantics: it applies only while the
@@ -789,7 +773,12 @@ func (m *mockRunRepo) Fail(ctx context.Context, runID string, errMsg string) err
 	return nil
 }
 
-func (m *mockRunRepo) Cancel(_ context.Context, runID string) error {
+// Cancel, like FailAttempt, refuses a write on a dead context as a real
+// driver does — the handler's tail-end cleanup depends on not getting one.
+func (m *mockRunRepo) Cancel(ctx context.Context, runID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if m.cancelErr != nil {
 		return m.cancelErr
 	}

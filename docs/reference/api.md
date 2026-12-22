@@ -1011,7 +1011,8 @@ curl -X POST http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/disc
 }
 ```
 
-Returns `409 Conflict` if a discovery is already running for this project.
+Returns `409 Conflict` if a discovery is already running for this project, naming the run in the way.
+Returns `500` if whether another run is active could not be determined, and starts nothing: on a self-hosted deployment that check is the only thing bounding concurrency for the project, so a check that cannot be answered is treated as "do not start".
 Returns `400 Bad Request` if `min_steps` is negative or exceeds `max_steps`.
 
 Returns `400 Bad Request` when `areas` is given and **none** of its ids is an enabled analysis area on the project, naming the ids the project can run.

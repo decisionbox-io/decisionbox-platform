@@ -112,10 +112,9 @@ type RunRepo interface {
 	// decision makes the write match nothing rather than apply to an
 	// attempt nobody evaluated.
 	Discard(ctx context.Context, runID string, attempt int) error
-	GetRunningByProject(ctx context.Context, projectID string) (*models.DiscoveryRun, error)
 	// GetOtherRunningByProject answers "is another run active for this
-	// project", excluding one. The resume path needs the exclusion: by the
-	// time it re-checks, its own run is already `running`.
+	// project", excluding one. Every caller needs the exclusion, which is
+	// why there is no unexcluded variant.
 	GetOtherRunningByProject(ctx context.Context, projectID, excludeRunID string) (*models.DiscoveryRun, error)
 	Fail(ctx context.Context, runID string, errMsg string) error
 	// FailAttempt marks a run failed only if it is still on the given
