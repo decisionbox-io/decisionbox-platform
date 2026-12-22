@@ -789,6 +789,124 @@ func TestKubernetesRunner_WatchJob_StillPrefersThePodForAnOrdinaryFailure(t *tes
 	}
 }
 
+// TestKubernetesRunner_JobFailureMessage_AppliesTheSameRuleEverywhere is the
+// symmetry guard. The kill-precedence rule lived in watchJob while RunSync,
+// RunIndexSchema and RunValidateDoc called getPodErrorMessage directly — so an
+// index or validation job that overran its 30-minute deadline reported an
+// unrelated earlier application error instead of DeadlineExceeded. Asserted on
+// the shared function, which is what makes it true in all four places at once.
+func TestKubernetesRunner_JobFailureMessage_AppliesTheSameRuleEverywhere(t *testing.T) {
+	const jobName = "index-schema-proj-1"
+	failedJob := func(reason, message string) *batchv1.Job {
+		j := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "test-ns"}}
+		if reason != "" || message != "" {
+			j.Status.Conditions = []batchv1.JobCondition{{
+				Type: batchv1.JobFailed, Status: corev1.ConditionTrue,
+				Reason: reason, Message: message,
+			}}
+		}
+		j.Status.Failed = 1
+		return j
+	}
+	// A pod whose log reads plausibly and explains nothing about the kill.
+	agentPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-1", Namespace: "test-ns",
+			Labels: map[string]string{"job-name": jobName},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 137, Reason: "Error",
+					Message: `{"level":"error","error":"query timed out after 30s"}`,
+				}},
+			}},
+		},
+	}
+
+	cases := []struct {
+		name    string
+		job     *batchv1.Job
+		want    string
+		wantWhy string
+	}{
+		{
+			name: "a deadline kill is the Job's to report",
+			job:  failedJob("DeadlineExceeded", "Job was active longer than specified deadline"),
+			want: "K8s Job failed (DeadlineExceeded): Job was active longer than specified deadline",
+		},
+		{
+			name: "an ordinary failure defers to the pod",
+			job:  failedJob("BackoffLimitExceeded", "Job has reached the specified backoff limit"),
+			want: "query timed out after 30s",
+		},
+		{
+			name: "no terminal condition yet — the synchronous runners poll Status.Failed, which moves first",
+			job:  failedJob("", ""),
+			want: "query timed out after 30s",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newFakeK8sRunner()
+			r.client = fake.NewClientset(tc.job, agentPod)
+			if got := r.jobFailureMessage(context.Background(), tc.job); got != tc.want {
+				t.Errorf("jobFailureMessage = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestKubernetesRunner_RunIndexSchema_ReportsADeadlineKill drives the rule
+// through one of the three synchronous runners end to end, so the shared
+// function is known to be reached rather than merely to exist.
+func TestKubernetesRunner_RunIndexSchema_ReportsADeadlineKill(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset()
+	// The Job the runner is about to create fails on its deadline, and its pod
+	// carries an unrelated earlier error.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		jobs, err := r.client.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(jobs.Items) == 0 {
+			return
+		}
+		j := jobs.Items[0]
+		j.Status.Failed = 1
+		j.Status.Conditions = []batchv1.JobCondition{{
+			Type: batchv1.JobFailed, Status: corev1.ConditionTrue,
+			Reason: "DeadlineExceeded", Message: "Job was active longer than specified deadline",
+		}}
+		_, _ = r.client.BatchV1().Jobs("test-ns").UpdateStatus(context.Background(), &j, metav1.UpdateOptions{})
+		_, _ = r.client.CoreV1().Pods("test-ns").Create(context.Background(), &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "pod-idx", Namespace: "test-ns",
+				Labels: map[string]string{"job-name": j.Name},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: agentContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137, Reason: "Error",
+						Message: `{"level":"error","error":"query timed out after 30s"}`,
+					}},
+				}},
+			},
+		}, metav1.CreateOptions{})
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := r.RunIndexSchema(ctx, IndexSchemaOptions{ProjectID: "proj-1"})
+	if err == nil {
+		t.Fatal("RunIndexSchema returned no error for a failed Job")
+	}
+	if !strings.Contains(err.Error(), "DeadlineExceeded") {
+		t.Errorf("error = %q, want the Job's deadline reason", err.Error())
+	}
+}
+
 // TestKubernetesRunner_WatchJob_ExitsSilentlyOnExhaustion pins the
 // design rationale review surfaced: the watcher
 // MUST exit silently when its window expires without observing a
@@ -2404,6 +2522,45 @@ func TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader(t *testing.T) {
 	got := r.getPodErrorMessage(context.Background(), "discovery-run-panic")
 	if got != "panic: runtime error: index out of range [3] with length 2" {
 		t.Errorf("error = %q, want the panic header the wider log still held", got)
+	}
+}
+
+// TestExtractErrorMessage_AnErrorLevelLineYieldsItsErrorField is a
+// pre-existing defect this PR surfaced rather than caused, and it is exactly
+// the thing the PR is about: zap writes an ERROR as
+// {"level":"error","error":"…"}, so the quoted token `"error"` appears first as
+// the level's VALUE. extractJSONField took that first occurrence, found no
+// colon after it and gave up — so every ERROR line's message was dropped and
+// the run recorded the raw JSON line in its place. FATAL lines were unaffected,
+// which is why it survived: the level value there is "fatal".
+func TestExtractErrorMessage_AnErrorLevelLineYieldsItsErrorField(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		want   string
+	}{
+		{
+			name:   "zap ERROR line",
+			stderr: `{"level":"error","ts":1766000000,"msg":"step failed","error":"bigquery: quota exceeded"}`,
+			want:   "bigquery: quota exceeded",
+		},
+		{
+			name:   "the field appearing as a value does not shadow the key",
+			stderr: `{"level":"error","caller":"error/handler.go:12","error":"connection refused"}`,
+			want:   "connection refused",
+		},
+		{
+			name:   "a line with the token only as a value still has no error field",
+			stderr: `{"level":"error","msg":"no detail"}` + "\nplain trailing line",
+			want:   "plain trailing line",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractErrorMessage(tc.stderr, fmt.Errorf("exit status 1")); got != tc.want {
+				t.Errorf("extractErrorMessage = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

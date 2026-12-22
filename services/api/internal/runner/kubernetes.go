@@ -396,7 +396,7 @@ func (r *KubernetesRunner) RunSync(ctx context.Context, opts RunSyncOptions) (*R
 			}
 			if j.Status.Failed > 0 {
 				logs := r.readPodLogs(ctx, jobName)
-				errMsg := r.getPodErrorMessage(ctx, jobName)
+				errMsg := r.jobFailureMessage(ctx, j)
 				if errMsg == "" {
 					errMsg = "test connection job failed"
 				}
@@ -462,7 +462,7 @@ func (r *KubernetesRunner) RunIndexSchema(ctx context.Context, opts IndexSchemaO
 				return nil
 			}
 			if j.Status.Failed > 0 {
-				errMsg := r.getPodErrorMessage(ctx, jobName)
+				errMsg := r.jobFailureMessage(ctx, j)
 				if errMsg == "" {
 					errMsg = "index-schema job failed"
 				}
@@ -575,7 +575,7 @@ func (r *KubernetesRunner) RunValidateDoc(ctx context.Context, opts ValidateDocO
 				return nil
 			}
 			if j.Status.Failed > 0 {
-				errMsg := r.getPodErrorMessage(ctx, jobName)
+				errMsg := r.jobFailureMessage(ctx, j)
 				if errMsg == "" {
 					errMsg = "validate-doc job failed"
 				}
@@ -662,24 +662,11 @@ func (r *KubernetesRunner) watchJob(jobName, runID string, onFailure func(string
 		// Check for failure conditions
 		for _, cond := range job.Status.Conditions {
 			if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
-				errMsg := fmt.Sprintf("K8s Job failed: %s", cond.Message)
-				if cond.Reason != "" {
-					errMsg = fmt.Sprintf("K8s Job failed (%s): %s", cond.Reason, cond.Message)
-				}
-
-				// This attempt's Job, not the run — a resumed run's previous
-				// Job lingers for its TTL under the same run-id.
-				//
-				// Not when the Job's own reason names a kill. A Job that
-				// failed on ActiveDeadlineSeconds reports `DeadlineExceeded`
-				// here and nothing in the pod improves on it — the container
-				// was killed from outside, so its last log line is what the
-				// agent happened to be doing, and overwriting an authoritative
-				// reason with a plausible wrong one is worse than leaving it.
-				if !namesAKill(cond.Reason) {
-					if podErr := r.getPodErrorMessage(ctx, jobName); podErr != "" {
-						errMsg = podErr
-					}
+				// Scoped to this attempt's Job, not the run — a resumed run's
+				// previous Job lingers for its TTL under the same run-id.
+				errMsg := r.jobFailureMessage(ctx, job)
+				if errMsg == "" {
+					errMsg = jobConditionMessage(cond)
 				}
 
 				apilog.WithFields(apilog.Fields{
@@ -695,9 +682,9 @@ func (r *KubernetesRunner) watchJob(jobName, runID string, onFailure func(string
 
 		// Also check if the Job has been running too long (safety net)
 		if job.Status.Failed > 0 {
-			errMsg := "K8s Job failed (container exited with error)"
-			if podErr := r.getPodErrorMessage(ctx, jobName); podErr != "" {
-				errMsg = podErr
+			errMsg := r.jobFailureMessage(ctx, job)
+			if errMsg == "" {
+				errMsg = "K8s Job failed (container exited with error)"
 			}
 			onFailure(runID, errMsg)
 			return
@@ -716,6 +703,50 @@ func (r *KubernetesRunner) watchJob(jobName, runID string, onFailure func(string
 	apilog.WithFields(apilog.Fields{
 		"job": jobName, "run_id": runID,
 	}).Warn("K8s Job watcher exhausted without observing a terminal condition; leaving terminal-status decision to the agent")
+}
+
+// jobFailureMessage says why a Job failed, for every path that asks.
+//
+// One function because the rule has two halves that must not be applied in
+// only some places: a Job whose own condition names a KILL is authoritative
+// and nothing in the pod improves on it — the container was stopped from
+// outside, so its last log line is what the agent happened to be doing — while
+// for any other failure the pod's own account is the point of looking. The
+// watcher had that rule and the three synchronous runners did not, so an
+// index or validation job that overran its deadline reported an unrelated
+// earlier application error instead of DeadlineExceeded.
+//
+// Returns "" when neither the Job nor the pod explains anything; callers
+// supply their own default, since "test connection job failed" and
+// "index-schema job failed" are not interchangeable.
+func (r *KubernetesRunner) jobFailureMessage(ctx context.Context, job *batchv1.Job) string {
+	if job == nil {
+		return ""
+	}
+	for _, cond := range job.Status.Conditions {
+		if cond.Type != batchv1.JobFailed || cond.Status != corev1.ConditionTrue {
+			continue
+		}
+		if namesAKill(cond.Reason) {
+			return jobConditionMessage(cond)
+		}
+		if podErr := r.getPodErrorMessage(ctx, job.Name); podErr != "" {
+			return podErr
+		}
+		return jobConditionMessage(cond)
+	}
+	// Failed pods without a terminal Job condition yet — the controller marks
+	// the condition asynchronously, and the synchronous runners poll
+	// Status.Failed, which moves first.
+	return r.getPodErrorMessage(ctx, job.Name)
+}
+
+// jobConditionMessage renders a Job's own failure condition.
+func jobConditionMessage(cond batchv1.JobCondition) string {
+	if cond.Reason != "" {
+		return fmt.Sprintf("K8s Job failed (%s): %s", cond.Reason, cond.Message)
+	}
+	return fmt.Sprintf("K8s Job failed: %s", cond.Message)
 }
 
 // getPodErrorMessage extracts the error message from the failed pod's

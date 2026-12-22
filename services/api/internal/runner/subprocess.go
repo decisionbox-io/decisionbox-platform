@@ -513,12 +513,27 @@ func explainsItself(output string) bool {
 func extractJSONField(line, field string) string {
 	// Look for "field":"value" or "field": "value"
 	key := `"` + field + `"`
-	idx := strings.Index(line, key)
-	if idx < 0 {
-		return ""
+
+	// Every occurrence, not the first: the quoted token can appear as a VALUE
+	// before it appears as a key, and zap writes exactly that shape —
+	// {"level":"error","error":"…"} has `"error"` as the level's value first.
+	// Taking the first match there found no colon after it and gave up, so the
+	// error message of every ERROR line was dropped and the run recorded the
+	// raw JSON line instead. A key is the occurrence followed by a colon.
+	rest := ""
+	for from := 0; ; {
+		idx := strings.Index(line[from:], key)
+		if idx < 0 {
+			return ""
+		}
+		after := strings.TrimLeft(line[from+idx+len(key):], " ")
+		if strings.HasPrefix(after, ":") {
+			rest = after
+			break
+		}
+		from += idx + len(key)
 	}
 
-	rest := line[idx+len(key):]
 	// Skip ": or ":"
 	rest = strings.TrimLeft(rest, ": ")
 	if len(rest) == 0 || rest[0] != '"' {
