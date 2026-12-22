@@ -318,3 +318,46 @@ func TestResolveSchemas_ContextCancelled_PropagatesThroughDiscovery(t *testing.T
 		t.Errorf("err = %v, want context.Canceled", err)
 	}
 }
+
+// An index run that answers from the cache is built on those rows, so it is a
+// use of them. The path that makes this matter is Retry: it preserves the
+// cache, so a run that failed long ago and is retried now would otherwise
+// finish ready on rows dated from the original attempt and have them reaped
+// shortly after.
+func TestResolveSchemas_CacheHitTouchesTheCache(t *testing.T) {
+	cache := &stubCache{hit: fakeSchemas()}
+	si := &SchemaIndexer{Cache: cache, WarehouseID: "ds-a", WarehouseHash: "hash-abc"}
+
+	_, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if !fromCache {
+		t.Fatal("the fixture is not exercising a cache hit")
+	}
+	got := cache.touches()
+	if len(got) != 1 {
+		t.Fatalf("touches = %v, want exactly one", got)
+	}
+	if want := (touchedKey{projectID: "p", warehouseID: "ds-a", hash: "hash-abc"}); got[0] != want {
+		t.Errorf("touched %+v, want %+v", got[0], want)
+	}
+}
+
+// A miss discovers and saves, and the save is what dates those rows — there is
+// nothing to slide.
+func TestResolveSchemas_CacheMissDoesNotTouch(t *testing.T) {
+	cache := &stubCache{}
+	src := &stubSchemaSource{result: fakeSchemas()}
+	si := &SchemaIndexer{Cache: cache, Discovery: src, WarehouseID: "ds-a", WarehouseHash: "hash-abc"}
+
+	if _, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}); err != nil || fromCache {
+		t.Fatalf("resolveSchemas: fromCache=%v err=%v", fromCache, err)
+	}
+	if got := cache.touches(); len(got) != 0 {
+		t.Errorf("touched %v on a cache miss, want none", got)
+	}
+	if atomic.LoadInt32(&cache.saves) != 1 {
+		t.Error("the miss did not save, so the fixture is not exercising the path")
+	}
+}
