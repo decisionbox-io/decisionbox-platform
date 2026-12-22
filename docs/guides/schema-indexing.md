@@ -128,7 +128,7 @@ The dashboard renders `ready` + `cached: false` as an amber, actionable panel wi
 
 It says "no cached schema matches the current configuration", not "the cache was cleared": `cached: false` has two causes and nothing on the page can tell them apart. The rows were reaped or cleared — or they were built for a configuration the project has since left, in which case they still exist and the schema editor can still show them.
 
-The project page's panel asks the project-wide question, so on a multi-warehouse project it goes amber when **no** data source has cached rows left. One expired data source alongside a live one is reported on that data source's own line, under Data Warehouse settings.
+On a multi-warehouse project the panel's banner asks the project-wide question, so it goes amber only when **no** data source has a usable cache. One expired data source alongside a live one is reported on **its own line in the panel's per-datasource roll-up**, which asks per data source: that line says "no usable cached schema" instead of a table count, because a run skips such a data source with a warning and proceeds without it. (The Data Warehouse settings panel shows the per-datasource indexing history for the **primary** only, so the roll-up is the surface that covers a secondary.)
 
 ## Per-datasource run history
 

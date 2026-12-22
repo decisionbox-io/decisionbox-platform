@@ -71,6 +71,11 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
   });
   const [logs, setLogs] = useState<SchemaIndexLogLine[]>([]);
   const [runs, setRuns] = useState<SchemaIndexRun[] | null>(null);
+  // Per-datasource cache availability for the roll-up rows, keyed by
+  // datasource id. Undefined for a datasource the API would not answer about
+  // (one removed from the project but still in the history, or an API older
+  // than the field) — never read as "gone".
+  const [cachedByDatasource, setCachedByDatasource] = useState<Record<string, boolean>>({});
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   // Bumped by Retry / Re-index to restart the status poll loop: those actions
   // move a settled project back to pending_indexing, and polling stops once
@@ -141,6 +146,49 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
       .catch(() => { /* roll-up is best-effort */ });
     return () => { alive = false; };
   }, [projectId, settledStatus, settledUpdatedAt, settledError]);
+
+  // Whether each datasource in the roll-up still has a usable cache.
+  //
+  // The project-wide flag cannot answer this: it is true as soon as ONE
+  // datasource has matching rows, so a secondary whose own rows expired kept a
+  // green check and a historical table count here — while discovery skips that
+  // datasource with a warning and runs without it. There is no other surface
+  // that would say so: the settings panel mounts the per-datasource history
+  // for the primary only.
+  //
+  // One request per datasource, on the same trigger as the roll-up itself (a
+  // settled status, not the 2s poll), and skipped entirely when the
+  // project-wide answer is already false, because the banner is amber then and
+  // the roll-up is suppressed.
+  const runDatasourceIds = useMemo(
+    () => [...new Set((runs ?? []).map((r) => r.datasource_id).filter(Boolean))].sort().join(','),
+    [runs]
+  );
+  const projectCached = status?.cached;
+  useEffect(() => {
+    if (!runDatasourceIds || projectCached === false) {
+      setCachedByDatasource({});
+      return;
+    }
+    let alive = true;
+    const ids = runDatasourceIds.split(',');
+    Promise.all(
+      ids.map((id) =>
+        api
+          .getSchemaIndexStatus(projectId, id)
+          .then((s) => [id, s.cached] as const)
+          .catch(() => [id, undefined] as const)
+      )
+    ).then((pairs) => {
+      if (!alive) return;
+      const next: Record<string, boolean> = {};
+      for (const [id, cached] of pairs) {
+        if (typeof cached === 'boolean') next[id] = cached;
+      }
+      setCachedByDatasource(next);
+    });
+    return () => { alive = false; };
+  }, [projectId, runDatasourceIds, projectCached]);
 
   // The API already returns one newest run per datasource; dedup defensively in
   // case an older client/server returns a full list.
@@ -461,21 +509,35 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
               are in the cache now. */}
           {(status.status === 'failed' || (status.status === 'ready' && !cacheGone)) && latestByDatasource.length > 0 && (
             <Stack gap={2}>
-              {latestByDatasource.map((run) => (
+              {latestByDatasource.map((run) => {
+                // A datasource whose run succeeded but whose cache no longer
+                // matches its configuration is not usable, and a run will
+                // skip it. Its own line is the only place that can say so.
+                const rowCacheGone = cachedByDatasource[run.datasource_id] === false;
+                return (
                 <Group key={run.datasource_id} gap={6} wrap="nowrap">
                   <Text size="xs" fw={500}>{run.datasource_name || run.datasource_id}</Text>
-                  {run.status === 'ready'
-                    ? <IconCheck size={12} color="var(--mantine-color-green-6)" />
-                    : <IconAlertCircle size={12} color="var(--mantine-color-red-6)" />}
-                  <Text size="xs" c="dimmed">
-                    {run.status === 'ready' ? `${run.objects_indexed} ${objectNoun(run.kind)}` : 'failed'}
-                    {run.finished_at ? ` · ${new Date(run.finished_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+                  {run.status !== 'ready'
+                    ? <IconAlertCircle size={12} color="var(--mantine-color-red-6)" />
+                    : rowCacheGone
+                      ? <IconAlertCircle size={12} color="var(--mantine-color-yellow-7)" />
+                      : <IconCheck size={12} color="var(--mantine-color-green-6)" />}
+                  <Text size="xs" c={run.status === 'ready' && rowCacheGone ? 'orange' : 'dimmed'}>
+                    {run.status !== 'ready'
+                      ? 'failed'
+                      : rowCacheGone
+                        ? 'no usable cached schema — re-index to rebuild it'
+                        : `${run.objects_indexed} ${objectNoun(run.kind)}`}
+                    {run.finished_at && !(run.status === 'ready' && rowCacheGone)
+                      ? ` · ${new Date(run.finished_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                      : ''}
                   </Text>
                   {run.datasource_id === (primaryDatasourceId ?? run.datasource_id) && (
                     <Anchor size="xs" href={`/projects/${projectId}/settings#warehouse`}>history</Anchor>
                   )}
                 </Group>
-              ))}
+                );
+              })}
             </Stack>
           )}
           {(status.status === 'ready' || status.status === 'failed' || status.status === 'cancelled') &&

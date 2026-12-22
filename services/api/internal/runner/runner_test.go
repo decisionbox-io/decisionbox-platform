@@ -1733,6 +1733,77 @@ func TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough(t *te
 	}
 }
 
+// TestKubernetesRunner_PodErrorMessage_TruncatedMessageDefersToTheWiderLog is
+// the cap the policy comes with: the kubelet fills the termination message
+// from the last ~2 KiB / 80 lines of the log, which a long provider error or a
+// panic's stack overruns. What is left is a non-empty message holding only a
+// trailing fragment, with the FATAL line that preceded it cut off — and taking
+// it would hand the run a stack frame as its reason while the wider pod-log
+// window still had the answer.
+func TestKubernetesRunner_PodErrorMessage_TruncatedMessageDefersToTheWiderLog(t *testing.T) {
+	// What survives the cap: the tail of a panic, no level line in it.
+	const fragment = "\tgithub.com/decisionbox-io/decisionbox/services/agent/internal/discovery.(*Orchestrator).RunDiscovery(0xc0001)\n" +
+		"\t/app/services/agent/internal/discovery/orchestrator.go:2514 +0x1a4"
+	// What the wider window still holds.
+	stubPodLogTail(t, strings.Join([]string{
+		`{"level":"fatal","msg":"discovery failed","error":"bigquery: quota exceeded for query usage"}`,
+		fragment,
+	}, "\n"), nil)
+
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-truncated",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-truncated"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 2,
+					Reason:   "Error",
+					Message:  fragment,
+				}},
+			}},
+		},
+	})
+
+	got := r.getPodErrorMessage(context.Background(), "discovery-run-truncated")
+	if got != "bigquery: quota exceeded for query usage" {
+		t.Errorf("error = %q, want the fatal line the wider log still held", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_FragmentIsBetterThanNothing: when
+// neither source explains anything, the message is still the container's own
+// account — a bare stderr write, or a stack that is all that survived. It must
+// not be thrown away for the exit summary.
+func TestKubernetesRunner_PodErrorMessage_FragmentIsBetterThanNothing(t *testing.T) {
+	stubPodLogTail(t, "", nil)
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-fragment",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-fragment"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 2,
+					Reason:   "Error",
+					Message:  "panic: runtime error: invalid memory address",
+				}},
+			}},
+		},
+	})
+
+	got := r.getPodErrorMessage(context.Background(), "discovery-run-fragment")
+	if got != "panic: runtime error: invalid memory address" {
+		t.Errorf("error = %q, want the container's own last words", got)
+	}
+}
+
 // TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty covers
 // a kubelet that attached no message at all — it lost it, or the Job predates
 // the TerminationMessagePolicy this runner now sets and is still inside its

@@ -425,9 +425,40 @@ var nonErrorLevelPattern = regexp.MustCompile(`\b(?:DEBUG|INFO|WARN)\b`)
 // decide whether to press it, and it was reassuring nonsense. When nothing in
 // the tail is an error, the exit status is the honest answer.
 func extractErrorMessage(stderr string, exitErr error) string {
-	lines := strings.Split(strings.TrimSpace(ansiSGRPattern.ReplaceAllString(stderr, "")), "\n")
+	lines := stderrLines(stderr)
 
-	// Walk backwards to find the most relevant error
+	if msg := diagnosticLine(lines); msg != "" {
+		return msg
+	}
+
+	// Fallback: last non-empty line of stderr that is not routine progress.
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) != "" {
+			line := lines[i]
+			if nonErrorLevelPattern.MatchString(line) {
+				continue
+			}
+			// Truncate if too long
+			if len(line) > 200 {
+				line = line[:200] + "..."
+			}
+			return line
+		}
+	}
+
+	return exitErr.Error()
+}
+
+// stderrLines splits captured output into lines with the console logger's SGR
+// colour escapes stripped.
+func stderrLines(stderr string) []string {
+	return strings.Split(strings.TrimSpace(ansiSGRPattern.ReplaceAllString(stderr, "")), "\n")
+}
+
+// diagnosticLine returns the message from the last FATAL or ERROR line, or ""
+// when the output carries none. Walks backwards: the most relevant error is
+// the last one.
+func diagnosticLine(lines []string) string {
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := lines[i]
 		// Look for FATAL log lines (agent uses zap which outputs "FATAL" in the level field)
@@ -447,23 +478,19 @@ func extractErrorMessage(stderr string, exitErr error) string {
 			}
 		}
 	}
+	return ""
+}
 
-	// Fallback: last non-empty line of stderr that is not routine progress.
-	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.TrimSpace(lines[i]) != "" {
-			line := lines[i]
-			if nonErrorLevelPattern.MatchString(line) {
-				continue
-			}
-			// Truncate if too long
-			if len(line) > 200 {
-				line = line[:200] + "..."
-			}
-			return line
-		}
-	}
-
-	return exitErr.Error()
+// explainsItself reports whether captured output contains a line that says why
+// the run failed, as opposed to only showing what it was doing.
+//
+// The Kubernetes runner needs the question asked separately from
+// extractErrorMessage's answer: it has two sources of the same output and the
+// smaller one is capped by the kubelet, so "does this one explain anything"
+// decides which to spend an API call on. Everything else only ever has one
+// source and goes straight to the answer.
+func explainsItself(output string) bool {
+	return diagnosticLine(stderrLines(output)) != ""
 }
 
 // extractJSONField tries to extract a field value from a JSON-ish log line.
