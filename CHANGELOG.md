@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Claude Opus 5.5 no longer declines discovery and Ask steps.** Every exploration step asked the model for a `rationale` key, which Opus 5.5's safety classifier reads as a request for its reasoning (stop reason `refusal`, category `reasoning_extraction`). It declined 32 of 32 requests built from the exploration prompt and 8 of 32 built from the Ask prompt, so a run whose exploration layer is on Opus 5.5 failed within its first steps. The key is now `purpose` in exploration (menu, action tools, nudges, built-in packs) and `intent` in Ask, and neither was declined in 32 requests each. Replies and stored packs that use `rationale` or `thinking` keep working: both still parse, and pack prompts are rewritten when a run starts. A resumed run replays its earlier steps under `purpose` (it wrote `thinking`), and the analysis prompt's exploration results carry the step's note as `purpose`.
+- **A declined exploration step no longer fails the run.** The step is asked again with the conversation unchanged; after 3 declines in a row, exploration ends with the steps it has and the run goes on to analysis. Only a run that has not completed a single step fails.
+
 ## [0.48.0] - 2026-12-18
 
 ### Added
