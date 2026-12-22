@@ -87,6 +87,18 @@ describe('SchemaIndexHistory', () => {
     expect(screen.getByRole('button', { name: /View history \(2\)/i })).toBeInTheDocument();
   });
 
+  it('asks about its own datasource, not the project', async () => {
+    // The run history beside this line is filtered to one datasource; the
+    // cache question has to be too. A multi-warehouse project indexed at
+    // different times has a recent project-wide answer over an expired
+    // primary, which is exactly the case that would keep a green Ready here.
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready', cached: false });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun] });
+    mount('wh_primary', 'Redshift');
+    await waitFor(() => expect(screen.getByText(/No cached table schemas remain/i)).toBeInTheDocument());
+    expect(mockedApi.getSchemaIndexStatus).toHaveBeenCalledWith('p1', 'wh_primary');
+  });
+
   it('keeps the plain Ready line when the API does not report `cached`', async () => {
     // Only an explicit false counts: an API older than the field omits it, and
     // reading a missing field as "gone" would warn on every ready project of a

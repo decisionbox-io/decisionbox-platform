@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"io"
+	"testing/iotest"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1652,14 +1655,72 @@ func TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty(t *te
 	}
 }
 
+// TestKubernetesRunner_PodErrorMessage_KubeletDiagnosisBeatsALogTail is the
+// case the termination-message policy creates and nearly broke: an OOM-killed
+// agent is SIGKILLed mid-write, so it cannot log the kill — but it has logged
+// plenty BEFORE it, and the kubelet attaches that as the termination message.
+// Parsing it returns an unrelated earlier line, or a bare SIGKILL, and loses
+// the one word that tells an operator to raise the memory limit.
+func TestKubernetesRunner_PodErrorMessage_KubeletDiagnosisBeatsALogTail(t *testing.T) {
+	// A log tail that reads plausibly and explains nothing. If the tail won,
+	// the run would be recorded as having failed on a timed-out query.
+	stubPodLogTail(t, `{"level":"error","error":"query timed out after 30s"}`, nil)
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-oom-with-logs",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-oom"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 137,
+					Reason:   "OOMKilled",
+					Message:  `{"level":"info","msg":"loading rows"}` + "\n" + `{"level":"error","error":"query timed out after 30s"}`,
+				}},
+			}},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-oom"); got != "Container exited with code 137: OOMKilled" {
+		t.Errorf("error = %q, want the kubelet's own diagnosis", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_GenericErrorReasonDefersToTheOutput is
+// the other half of that rule. Kubernetes sets `Error` for every non-zero
+// exit, so it diagnoses nothing — if it were allowed to win, this change would
+// have reinstated exactly the "Container exited with code 1: Error" it exists
+// to remove.
+func TestKubernetesRunner_PodErrorMessage_GenericErrorReasonDefersToTheOutput(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-generic",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-generic"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+					Message:  `{"level":"fatal","error":"no datasets configured in project"}`,
+				}},
+			}},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-generic"); got != "no datasets configured in project" {
+		t.Errorf("error = %q, want the container's own reason", got)
+	}
+}
+
 // TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode covers the pod
 // that terminated without writing a termination message — the common case,
 // since nothing writes /dev/termination-log unless asked to.
 func TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode(t *testing.T) {
-	// An OOM kill leaves no log line of its own: the process is SIGKILLed
-	// mid-write. With neither a message nor a log the kubelet's reason is all
-	// there is — and for this failure it is also the most useful thing we
-	// could say, so it must survive both new sources above it.
 	stubPodLogTail(t, "", nil)
 	r := newFakeK8sRunner()
 	r.client = fake.NewClientset(&corev1.Pod{
@@ -1780,6 +1841,57 @@ func TestKubernetesRunner_PodLogTail_ReadsThroughTheRealClient(t *testing.T) {
 	}
 	if got == "" {
 		t.Error("podLogTail read nothing from a client that serves a log body")
+	}
+}
+
+// TestReadTail_KeepsTheEndOfAnOversizedStream covers the read itself, not the
+// trim after it. An io.LimitReader here stops after the first errorTailBytes
+// of a 200-line response, so a response longer than the budget was cut off at
+// its START and the failure — which is at the end — was never read at all.
+// That is the same mistake PodLogOptions.LimitBytes would have made, and the
+// stubbed tailPodLogs tests cannot see it because they hand over a string that
+// was never truncated.
+func TestReadTail_KeepsTheEndOfAnOversizedStream(t *testing.T) {
+	var b strings.Builder
+	for b.Len() < errorTailBytes*3 {
+		b.WriteString("padding line the window is supposed to roll past\n")
+	}
+	b.WriteString("FATAL the only line that matters\n")
+
+	// A reader that answers in small pieces, because the rolling window has to
+	// hold across reads — a single-Read reader would pass even if it did not.
+	got, err := readTail(iotest.OneByteReader(strings.NewReader(b.String())), errorTailBytes)
+	if err != nil {
+		t.Fatalf("readTail returned %v", err)
+	}
+	if len(got) != errorTailBytes {
+		t.Errorf("tail is %d bytes, want exactly the %d-byte budget", len(got), errorTailBytes)
+	}
+	if !strings.HasSuffix(got, "FATAL the only line that matters\n") {
+		t.Error("readTail kept the start of the stream; it must keep the end")
+	}
+}
+
+// TestReadTail_ShorterThanTheBudgetIsReturnedWhole: the common case. A pod
+// that logged three lines must not be padded, trimmed or rejected.
+func TestReadTail_ShorterThanTheBudgetIsReturnedWhole(t *testing.T) {
+	const logs = "INFO starting\nINFO listing tables\nFATAL permission denied\n"
+	got, err := readTail(strings.NewReader(logs), errorTailBytes)
+	if err != nil {
+		t.Fatalf("readTail returned %v", err)
+	}
+	if got != logs {
+		t.Errorf("tail = %q, want the whole stream", got)
+	}
+}
+
+// TestReadTail_SurfacesAReadFailure: a stream that dies mid-read has no
+// trustworthy tail, and half a log is worse than none — getPodErrorMessage
+// falls through to the exit code on an error, which is honest.
+func TestReadTail_SurfacesAReadFailure(t *testing.T) {
+	r := io.MultiReader(strings.NewReader("INFO starting\n"), iotest.ErrReader(fmt.Errorf("connection reset")))
+	if _, err := readTail(r, errorTailBytes); err == nil {
+		t.Error("readTail swallowed a read failure")
 	}
 }
 

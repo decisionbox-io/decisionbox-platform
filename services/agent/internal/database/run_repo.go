@@ -305,6 +305,35 @@ func attemptFilter(oid primitive.ObjectID, attempt int) bson.M {
 // consumers navigate to the partial result the same way they would
 // for a completed run.
 func (r *RunRepository) Fail(ctx context.Context, runID, discoveryID, errMsg string, attempt int) (bool, error) {
+	return r.fail(ctx, runID, discoveryID, errMsg, attempt, nil)
+}
+
+// FailWithLifecycle is Fail plus the matching lifecycle event, in ONE update.
+//
+// For the caller that owns both halves of the record. The orchestrator does
+// not: recordAttemptOutcome appends its event separately, just before the
+// terminal write, because by then the event is about compute that has already
+// happened and the write that follows is the attempt's claim on the run.
+//
+// agentserver's failure seam has no such ordering to rely on, and two writes
+// there are two writes a resume can land between: the status write alone makes
+// the run resumable, BeginResume clears `error` and `completed_at` and
+// advances the attempt, and the attempt-fenced event that was meant to follow
+// then matches nothing — leaving the run with no record of why it failed,
+// which is the one thing the event exists to prevent. One update cannot be
+// interleaved, so the question does not arise. Same shape the API's
+// FailAttempt already uses for the same reason.
+func (r *RunRepository) FailWithLifecycle(ctx context.Context, runID, discoveryID, errMsg string, attempt int, ev models.RunLifecycleEvent) (bool, error) {
+	if ev.At.IsZero() {
+		ev.At = time.Now()
+	}
+	return r.fail(ctx, runID, discoveryID, errMsg, attempt, &ev)
+}
+
+// fail is the shared body: one attempt-fenced, status-fenced terminal write,
+// optionally carrying its lifecycle event. Shared rather than copied because
+// the fences ARE the contract — a second copy of them would drift.
+func (r *RunRepository) fail(ctx context.Context, runID, discoveryID, errMsg string, attempt int, ev *models.RunLifecycleEvent) (bool, error) {
 	oid, err := primitive.ObjectIDFromHex(runID)
 	if err != nil {
 		return false, fmt.Errorf("invalid run ID: %w", err)
@@ -327,7 +356,11 @@ func (r *RunRepository) Fail(ctx context.Context, runID, discoveryID, errMsg str
 		models.RunStatusPending,
 		models.RunStatusRunning,
 	}}
-	res, err := r.col.UpdateOne(ctx, filter, bson.M{"$set": set})
+	update := bson.M{"$set": set}
+	if ev != nil {
+		update["$push"] = bson.M{"lifecycle": *ev}
+	}
+	res, err := r.col.UpdateOne(ctx, filter, update)
 	if err != nil {
 		return false, err
 	}

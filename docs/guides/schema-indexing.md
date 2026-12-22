@@ -119,10 +119,13 @@ curl http://localhost:8080/api/v1/projects/{id}/schema-index/status
 ```
 
 - `cached` — whether the project has any cached rows left. `last_cached_at` (RFC 3339) accompanies it when it is `true`. A catalog-shaped data source (one that caches a single catalog entry rather than a row per table) counts as cached like any other.
+- `?warehouse_id=<id>` narrows both fields to **one** data source. A per-datasource surface must pass it: on a multi-warehouse project whose data sources were indexed at different times, the project-wide answer is the most recent of them, so a data source whose own rows have expired reads as cached. An id that is not on the project is answered as unanswerable (`cached: true`) rather than as an error — this endpoint is polled, and failing the whole status over one query parameter costs more than the parameter is worth.
 - `status` is deliberately **unchanged** by this. The dashboard gates its Run button on `status === "ready"`, so reporting a cold cache as not-ready would stop runs rather than explain them.
 - A deployment with no schema-cache repository wired answers `cached: true`: it cannot see a cache, and warning about one it cannot see would be the worse answer. A cache lookup that fails answers the same way, for the same reason — the status is still served.
 
-The dashboard renders `ready` + `cached: false` as an amber, actionable panel with a **Re-index** button, on the project page and on the Data Warehouse settings panel's per-datasource line. The panel is shown even on the surfaces that normally hide a `ready` index, since this is the one `ready` there is something to do about.
+The dashboard renders `ready` + `cached: false` as an amber, actionable panel with a **Re-index** button, on the project page and on the Data Warehouse settings panel's per-datasource line (which asks with its own `warehouse_id`). The panel is shown even on the surfaces that normally hide a `ready` index, since this is the one `ready` there is something to do about.
+
+The project page's panel asks the project-wide question, so on a multi-warehouse project it goes amber when **no** data source has cached rows left. One expired data source alongside a live one is reported on that data source's own line, under Data Warehouse settings.
 
 ## Per-datasource run history
 

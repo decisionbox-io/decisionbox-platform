@@ -1595,42 +1595,37 @@ func loadActiveRunIDs(ctx context.Context, db *database.DB) map[string]struct{} 
 const terminalWriteTimeout = 30 * time.Second
 
 // runFailureRecorder is the slice of *database.RunRepository recordRunFailure
-// writes through. An interface because the rule below — append the lifecycle
-// event only when the status write was the one that landed — is a rule about
-// the ORDER of two writes and what the first one answered, and that is worth
-// testing without standing up MongoDB.
+// writes through. An interface so the call can be exercised without standing
+// up MongoDB.
 type runFailureRecorder interface {
-	Fail(ctx context.Context, runID, discoveryID, errMsg string, attempt int) (bool, error)
-	AppendLifecycle(ctx context.Context, runID string, ev models.RunLifecycleEvent, attempt int) error
+	FailWithLifecycle(ctx context.Context, runID, discoveryID, errMsg string, attempt int, ev models.RunLifecycleEvent) (bool, error)
 }
 
-// recordRunFailure writes why this run failed onto the run document, and
-// appends the matching lifecycle event when — and only when — this process is
-// the one that recorded the failure.
+// recordRunFailure writes why this run failed onto the run document, with the
+// matching lifecycle event, in one write.
 //
-// The order is deliberate and the opposite of recordAttemptOutcome's. There
-// the lifecycle event goes first because the terminal write that follows is
-// the attempt's claim on the run. Here the terminal write is also the probe:
-// Fail is status-fenced, so a `false` means something had already reached a
-// terminal status — the orchestrator's own finalizeStatus with its own
-// message, a cancel, a pause — and appending an outcome event on top of that
-// would have the lifecycle log contradict the status it sits next to.
+// Both halves or neither. The status is what the dashboard shows now; the
+// event is what survives a resume, since BeginResume clears `error` and
+// `completed_at` on the grounds that the lifecycle log keeps the failure. A
+// resume landing between two separate writes would take the first and lose the
+// second — see FailWithLifecycle.
 //
-// The event matters because it is the only account of the failure that
-// outlives a resume: BeginResume clears `error` and `completed_at` on the run
-// document, deliberately, on the grounds that the lifecycle log keeps the
-// failure. For a failure raised before the compute phase nothing was keeping
-// it — the watcher's FailAttempt pushed one, and now that this write lands
-// first that call no longer does.
+// No discovery id: this seam runs before any partial result exists, so there
+// is nothing to back-reference.
 //
-// Both failures are logged and swallowed: the process is already exiting with
-// the error, and a run left without its reason is worse reported than not
+// Failures are logged and swallowed. The process is already exiting with the
+// error, and a run left without its reason is worse reported than not
 // reported at all.
 func recordRunFailure(ctx context.Context, runRepo runFailureRecorder, runID string, attempt int, cause error) {
 	if runRepo == nil || runID == "" {
 		return
 	}
-	recorded, err := runRepo.Fail(ctx, runID, "", cause.Error(), attempt)
+	recorded, err := runRepo.FailWithLifecycle(ctx, runID, "", cause.Error(), attempt, models.RunLifecycleEvent{
+		Status:  models.RunStatusFailed,
+		At:      time.Now(),
+		Attempt: attempt,
+		Reason:  cause.Error(),
+	})
 	if err != nil {
 		applog.WithFields(applog.Fields{
 			"run_id": runID, "attempt": attempt, "error": err.Error(),
@@ -1638,20 +1633,13 @@ func recordRunFailure(ctx context.Context, runRepo runFailureRecorder, runID str
 		return
 	}
 	if !recorded {
+		// Status-fenced, so a no-op means something had already reached a
+		// terminal status — the orchestrator's own finalizeStatus with its own
+		// message, a cancel, a pause — or the run belongs to another attempt
+		// now. All of those are answers to leave alone.
 		applog.WithFields(applog.Fields{
 			"run_id": runID, "attempt": attempt,
 		}).Info("run already carried a terminal status or belongs to another attempt; leaving it as it stands")
-		return
-	}
-	if err := runRepo.AppendLifecycle(ctx, runID, models.RunLifecycleEvent{
-		Status:  models.RunStatusFailed,
-		At:      time.Now(),
-		Attempt: attempt,
-		Reason:  cause.Error(),
-	}, attempt); err != nil {
-		applog.WithFields(applog.Fields{
-			"run_id": runID, "attempt": attempt, "error": err.Error(),
-		}).Warn("recorded the run's failure but could not append its lifecycle event; a resume will lose the reason")
 	}
 }
 

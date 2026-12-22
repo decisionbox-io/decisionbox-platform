@@ -726,9 +726,28 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 			continue
 		}
 		term := cs.State.Terminated
+
+		// 1. A reason the kubelet actually diagnosed. OOMKilled,
+		// DeadlineExceeded, ContainerCannotRun — the kubelet knows something
+		// the container could not say, because in each case it is what ended
+		// it, and the log tail then shows what the agent was doing rather than
+		// why it stopped. An OOM kill in particular arrives WITH a log tail
+		// under the policy below (the process is SIGKILLed, so the tail is
+		// whatever it had already written), and parsing that tail returns an
+		// unrelated earlier line or a bare SIGKILL — losing the one word that
+		// tells an operator to raise the memory limit.
+		//
+		// `Error` is the exception and the reason this check is a filter
+		// rather than a precedence rule: Kubernetes sets it for EVERY non-zero
+		// exit, so it diagnoses nothing and must defer to the container's own
+		// output.
+		if diagnosedByKubelet(term.Reason) {
+			return containerExitSummary(term)
+		}
+
 		exitErr := exitStatusError(int64(term.ExitCode))
 
-		// 1. The termination message. Under
+		// 2. The termination message. Under
 		// TerminationMessageFallbackToLogsOnError (set in buildJob) this is a
 		// raw log tail, so it is parsed rather than pasted — pasting it would
 		// put a few hundred lines of INFO into the run's error field and bury
@@ -739,24 +758,48 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 			return extractErrorMessage(term.Message, exitErr)
 		}
 
-		// 2. No message: read a bounded tail of the pod's log directly. This
+		// 3. No message: read a bounded tail of the pod's log directly. This
 		// covers a kubelet that could not attach one, and a Job created
 		// before this release and still within its TTL.
 		if logs := r.tailPodLogs(ctx, pod.Name); logs != "" {
+			// Deliberately WITHOUT the tail itself. The agent's output is a
+			// warehouse driver's output too, and a driver can quote the
+			// connection string it failed to parse, password included — which
+			// is why listingFailureClass in the schema-index handler logs a
+			// failure CLASS and never the driver's message. This path serves
+			// RunSync, i.e. the warehouse connection test, so it is the same
+			// text. The recovered message is returned to the caller and lands
+			// on the run, where it belongs; the log gets the fact that a
+			// recovery was needed, which is the part an operator acts on.
 			apilog.WithFields(apilog.Fields{
 				"job": jobName, "pod": pod.Name, "exit_code": term.ExitCode,
-				"log_tail": logs,
 			}).Warn("Agent pod exited non-zero with no termination message; recovered its reason from the pod log")
 			return extractErrorMessage(logs, exitErr)
 		}
 
-		// 3. Nothing usable. The reason is all there is — and for the kills
-		// that leave no log at all (OOMKilled, DeadlineExceeded) it is also
-		// the most informative thing we could say.
-		return fmt.Sprintf("Container exited with code %d: %s",
-			term.ExitCode, term.Reason)
+		// 4. Nothing usable: no diagnosis, no message, no readable log.
+		return containerExitSummary(term)
 	}
 	return ""
+}
+
+// diagnosedByKubelet reports whether a container's terminated reason says
+// something the container's own output cannot. Every non-zero exit gets
+// `Error`, and a container that exited 0 gets `Completed`, so neither is a
+// diagnosis; everything else the kubelet writes there names how it ended.
+func diagnosedByKubelet(reason string) bool {
+	switch reason {
+	case "", "Error", "Completed":
+		return false
+	default:
+		return true
+	}
+}
+
+// containerExitSummary is what we say about a container exit when nothing the
+// container wrote explains it: the exit code and the kubelet's reason.
+func containerExitSummary(term *corev1.ContainerStateTerminated) string {
+	return fmt.Sprintf("Container exited with code %d: %s", term.ExitCode, term.Reason)
 }
 
 // podLogTail reads the last podLogTailLines lines of a pod's log. A package
@@ -768,7 +811,9 @@ var podLogTail = func(ctx context.Context, client kubernetes.Interface, namespac
 	tailLines := int64(podLogTailLines)
 	// TailLines, not LimitBytes: LimitBytes truncates from the FRONT, which
 	// would cut off the FATAL line at the end — the only line that matters
-	// here. The byte cap is applied below, after the read.
+	// here. TailLines is also what bounds this read: the response is at most
+	// that many lines, so readTail terminates without needing a ceiling of
+	// its own, and it holds only the last errorTailBytes of them at a time.
 	req := client.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{TailLines: &tailLines})
 	stream, err := req.Stream(ctx)
 	if err != nil {
@@ -776,11 +821,36 @@ var podLogTail = func(ctx context.Context, client kubernetes.Interface, namespac
 	}
 	defer stream.Close()
 
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(io.LimitReader(stream, errorTailBytes+1)); err != nil {
-		return "", err
+	return readTail(stream, errorTailBytes)
+}
+
+// readTail returns the last max bytes of r.
+//
+// A rolling window, not an io.LimitReader. A LimitReader stops after the first
+// max bytes, so a 200-line response longer than the budget would be cut off at
+// its START and the failure — which is at the end — never read at all. That is
+// the same mistake LimitBytes would have made, one layer further in.
+func readTail(r io.Reader, max int) (string, error) {
+	buf := make([]byte, 0, max)
+	chunk := make([]byte, 32*1024)
+	for {
+		n, readErr := r.Read(chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			if len(buf) > max {
+				// copy, not re-slice: the window has to stay at the head of
+				// the backing array or it grows without bound.
+				copy(buf, buf[len(buf)-max:])
+				buf = buf[:max]
+			}
+		}
+		if readErr == io.EOF {
+			return string(buf), nil
+		}
+		if readErr != nil {
+			return "", readErr
+		}
 	}
-	return buf.String(), nil
 }
 
 // podLogTailLines is how many trailing log lines the fallback asks for. Enough

@@ -84,6 +84,12 @@ type IndexCanceller interface {
 type SchemaCacheInvalidator interface {
 	Invalidate(ctx context.Context, projectID string) error
 	LastCachedAt(ctx context.Context, projectID string) (time.Time, error)
+	// DatasourceCachedAt answers the same question for ONE of the project's
+	// warehouses. /status needs it because the dashboard asks that question on
+	// a per-datasource surface: on a multi-warehouse project indexed at
+	// different times, the project-wide max stays recent while the datasource
+	// on screen has nothing left.
+	DatasourceCachedAt(ctx context.Context, projectID, warehouseID string) (time.Time, error)
 	ListTables(ctx context.Context, projectID, warehouseID string) ([]string, error)
 }
 
@@ -383,18 +389,15 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 	// `status === 'ready'`, and a cold cache is no longer a reason to block a
 	// run, so deriving the word from cache presence would turn an honesty fix
 	// into an outage. The dashboard renders this as its own actionable state.
+	//
+	// `cached: true` is the no-warning answer, and it is what every case that
+	// cannot answer the question returns: no cache repository wired, a lookup
+	// that failed, a `warehouse_id` that is not on the project. None of those
+	// is evidence that a cache is gone, and an amber banner over a cache that
+	// is fine is a worse failure than no banner at all.
 	resp.Cached = true
 	if h.cacheRepo != nil {
-		last, err := h.cacheRepo.LastCachedAt(r.Context(), id)
-		if err != nil {
-			// Best-effort, like the progress lookup below: a status request
-			// that fails outright costs the dashboard its only view of the
-			// indexing lifecycle. Reporting `cached: true` here is the
-			// no-warning answer — the same one a build without the repo
-			// gets — so a transient Mongo error cannot invent a warning
-			// about a cache that is fine.
-			apilog.WithError(err).Warn("schema-index: cache lookup failed; serving status without the cache state")
-		} else {
+		if last, ok := h.cachedAt(r.Context(), p, id, r.URL.Query().Get("warehouse_id")); ok {
 			resp.Cached = !last.IsZero()
 			if !last.IsZero() {
 				resp.LastCachedAt = last.UTC().Format(time.RFC3339)
@@ -421,6 +424,45 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// cachedAt answers when this request's subject was last cached, and whether
+// the question could be answered at all.
+//
+// The subject is the project, or — with `?warehouse_id=` — one of its
+// datasources. The caller that needs the narrow answer is the per-datasource
+// "Indexing" section on the Data Warehouse settings panel: it already filters
+// its run history to one datasource, and answering it with the project-wide
+// maximum let a datasource whose own rows had expired keep showing a green
+// Ready and a historical table count while its schema editor was empty.
+//
+// An id that is not on the project is not an error here. This endpoint is
+// polled, and failing the whole status — the lifecycle view the dashboard has
+// no other source for — over one query parameter would cost more than the
+// parameter is worth. It is reported as unanswerable, which is the
+// no-warning answer.
+func (h *SchemaIndexHandler) cachedAt(ctx context.Context, p *models.Project, projectID, whID string) (time.Time, bool) {
+	var last time.Time
+	var err error
+	if whID == "" {
+		last, err = h.cacheRepo.LastCachedAt(ctx, projectID)
+	} else if _, ok := p.WarehouseByID(whID); !ok {
+		apilog.WithFields(apilog.Fields{
+			"project_id": projectID, "warehouse_id": whID,
+		}).Warn("schema-index: status asked about a warehouse that is not on the project; serving status without the cache state")
+		return time.Time{}, false
+	} else {
+		last, err = h.cacheRepo.DatasourceCachedAt(ctx, projectID, whID)
+	}
+	if err != nil {
+		// Best-effort, like the progress lookup: a status request that fails
+		// outright costs the dashboard its only view of the indexing
+		// lifecycle, and a transient Mongo error is not evidence that a cache
+		// is gone.
+		apilog.WithError(err).Warn("schema-index: cache lookup failed; serving status without the cache state")
+		return time.Time{}, false
+	}
+	return last, true
 }
 
 // SchemaIndexRunView is the wire shape of one durable per-datasource run

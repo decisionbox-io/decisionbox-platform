@@ -82,7 +82,11 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
     // dropped. The history table below is legitimately the run records.
     const fetchOnce = async (): Promise<SchemaIndexStatus | null> => {
       const [s, res] = await Promise.all([
-        api.getSchemaIndexStatus(projectId).catch(() => null),
+        // Scoped to this datasource, like the run history beside it: the
+        // project-wide cache answer stays recent while THIS datasource's rows
+        // expire, which is the case that would keep a green Ready and a
+        // historical table count over an empty schema editor.
+        api.getSchemaIndexStatus(projectId, datasourceId).catch(() => null),
         api.listSchemaIndexRuns(projectId, datasourceId),
       ]);
       if (alive) {

@@ -306,6 +306,115 @@ func TestSchemaIndex_GetStatus_CacheLookupFailureStillServesTheStatus(t *testing
 	}
 }
 
+// TestSchemaIndex_GetStatus_ScopesTheCacheToOneDatasource covers the
+// multi-warehouse case the per-datasource surface asks about. Indexed at
+// different times, the project-wide maximum stays recent while the datasource
+// on screen has nothing left — and answering the narrow question with the wide
+// one kept a green Ready and a historical table count next to an empty schema
+// editor.
+func TestSchemaIndex_GetStatus_ScopesTheCacheToOneDatasource(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	fresh := time.Date(2026, 4, 25, 10, 30, 0, 0, time.UTC)
+	p := &models.Project{
+		Name: "t", Domain: "gaming", Category: "match3",
+		SchemaIndexStatus:    models.SchemaIndexStatusReady,
+		SchemaIndexUpdatedAt: &now,
+		Warehouses: []models.WarehouseConfig{
+			{ID: "wh_primary", Provider: "postgres"},
+			{ID: "wh_secondary", Provider: "snowflake"},
+		},
+		PrimaryWarehouseID: "wh_primary",
+	}
+	projRepo := newMockProjectRepo()
+	if err := projRepo.Create(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	ci := &mockCacheInvalidator{
+		// The project-wide answer is the secondary's: a recent max over an
+		// expired primary.
+		lastCachedAt:  fresh,
+		perDatasource: map[string]time.Time{"wh_secondary": fresh},
+	}
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, ci, nil)
+
+	w := httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status?warehouse_id=wh_primary", p.ID, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	got := decodeStatus(t, w)
+	if got.Cached {
+		t.Error("cached = true for a datasource whose own rows are gone")
+	}
+	if len(ci.datasourceAsked) != 1 || ci.datasourceAsked[0] != "wh_primary" {
+		t.Errorf("asked about %v, want the warehouse the request named", ci.datasourceAsked)
+	}
+
+	// The same project, asked about the datasource that still has rows.
+	w = httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status?warehouse_id=wh_secondary", p.ID, ""))
+	if got := decodeStatus(t, w); !got.Cached {
+		t.Error("cached = false for a datasource that still has cached rows")
+	}
+
+	// And with no warehouse_id: the project-wide answer, unchanged.
+	w = httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
+	if got := decodeStatus(t, w); !got.Cached {
+		t.Error("the project-wide answer changed; it must stay the max across datasources")
+	}
+}
+
+// TestSchemaIndex_GetStatus_UnknownWarehouseIsNotAWarning: an id that is not
+// on the project cannot be answered, and this endpoint is polled — failing the
+// whole status, which is the dashboard's only view of the indexing lifecycle,
+// over one query parameter would cost more than the parameter is worth.
+// Reported as the no-warning answer, like every other unanswerable case.
+func TestSchemaIndex_GetStatus_UnknownWarehouseIsNotAWarning(t *testing.T) {
+	ci := &mockCacheInvalidator{}
+	h, p := readyProjectWithCache(t, ci)
+
+	w := httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status?warehouse_id=wh_gone", p.ID, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want the status still served", w.Code)
+	}
+	got := decodeStatus(t, w)
+	if !got.Cached {
+		t.Error("cached = false for a warehouse that is not on the project; that is unanswerable, not empty")
+	}
+	if len(ci.datasourceAsked) != 0 {
+		t.Errorf("asked the cache about %v, want no lookup for an id the project does not have", ci.datasourceAsked)
+	}
+}
+
+// TestSchemaIndex_GetStatus_DatasourceLookupFailureStillServesTheStatus: the
+// narrow lookup is best-effort for the same reason the wide one is.
+func TestSchemaIndex_GetStatus_DatasourceLookupFailureStillServesTheStatus(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	p := &models.Project{
+		Name: "t", Domain: "gaming", Category: "match3",
+		SchemaIndexStatus:    models.SchemaIndexStatusReady,
+		SchemaIndexUpdatedAt: &now,
+		Warehouses:           []models.WarehouseConfig{{ID: "wh_primary", Provider: "postgres"}},
+	}
+	projRepo := newMockProjectRepo()
+	if err := projRepo.Create(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil,
+		&mockCacheInvalidator{datasourceErr: errors.New("mongo is down")}, nil)
+
+	w := httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status?warehouse_id=wh_primary", p.ID, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want the status served despite the lookup failing", w.Code)
+	}
+	if got := decodeStatus(t, w); !got.Cached {
+		t.Error("cached = false on a failed lookup; an unanswerable question is not a missing cache")
+	}
+}
+
 func TestSchemaIndex_GetStatus_MissingProject(t *testing.T) {
 	h := NewSchemaIndexHandler(newMockProjectRepo(), newMockProgress(), nil, nil, nil, nil, nil)
 	w := httptest.NewRecorder()
@@ -726,6 +835,9 @@ type mockCacheInvalidator struct {
 	err                   error
 	lastCachedAt          time.Time
 	lastErr               error
+	perDatasource         map[string]time.Time // what DatasourceCachedAt answers, by warehouse id
+	datasourceErr         error
+	datasourceAsked       []string // captures the warehouse ids DatasourceCachedAt was asked about
 	tables                []string
 	tablesErr             error
 	listTablesWarehouseID string // captures the warehouse id ListTables was scoped to
@@ -738,6 +850,11 @@ func (m *mockCacheInvalidator) Invalidate(_ context.Context, projectID string) e
 
 func (m *mockCacheInvalidator) LastCachedAt(_ context.Context, _ string) (time.Time, error) {
 	return m.lastCachedAt, m.lastErr
+}
+
+func (m *mockCacheInvalidator) DatasourceCachedAt(_ context.Context, _, warehouseID string) (time.Time, error) {
+	m.datasourceAsked = append(m.datasourceAsked, warehouseID)
+	return m.perDatasource[warehouseID], m.datasourceErr
 }
 
 func (m *mockCacheInvalidator) ListTables(_ context.Context, _, warehouseID string) ([]string, error) {

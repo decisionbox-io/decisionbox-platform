@@ -506,6 +506,8 @@ export interface SchemaIndexStatus {
   // so `ready` outlives them — read the two together, never `status` alone.
   // Optional because an API older than this field omits it; treat only an
   // explicit `false` as "the cache is gone".
+  // Project-wide by default; scoped to one datasource when the request passed
+  // `warehouse_id`.
   cached?: boolean;
   last_cached_at?: string; // RFC 3339; empty when cached is false
 }
@@ -2498,8 +2500,16 @@ export const api = {
   // every 2s while the project-detail page is live; POST retry is only
   // valid from `failed`; POST reindex forces a full rebuild from any
   // state (drops the collection + flips to pending_indexing).
-  getSchemaIndexStatus: (projectId: string) =>
-    request<SchemaIndexStatus>(`/api/v1/projects/${projectId}/schema-index/status`),
+  // warehouseId narrows `cached` / `last_cached_at` to ONE datasource; omit it
+  // for the project-wide answer. A per-datasource surface must pass it: on a
+  // multi-warehouse project indexed at different times the project-wide
+  // maximum stays recent while the datasource on screen has nothing left.
+  getSchemaIndexStatus: (projectId: string, warehouseId?: string) =>
+    request<SchemaIndexStatus>(
+      `/api/v1/projects/${projectId}/schema-index/status${
+        warehouseId ? `?warehouse_id=${encodeURIComponent(warehouseId)}` : ''
+      }`
+    ),
   // listSchemaIndexRuns returns the durable per-datasource index-run history,
   // newest first. Unlike status (live, project-level, reset each run) these
   // records survive the next run — they back the Data Warehouse panel's history
