@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Provider abstracts LLM chat operations.
@@ -315,24 +316,79 @@ type ModelLister interface {
 	ListModels(ctx context.Context) ([]RemoteModel, error)
 }
 
-// secretEchoPattern strips strings that look like API keys echoed back
-// from an upstream's error response. Some gateways include the request
-// headers in 4xx bodies; without this, a 401 "live_error" could leak
-// the caller's bearer token into the dashboard.
-var secretEchoPattern = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9_\-\.]+|x-api-key[:=]\s*[A-Za-z0-9_\-\.]+|api-key[:=]\s*[A-Za-z0-9_\-\.]+)`)
+// echoedValueChars matches a credential's own characters. Wide because
+// a bearer token may be standard base64 ("+", "/", "=" padding) as well
+// as base64url or a dotted JWT.
+const echoedValueChars = `[A-Za-z0-9_\-\.\+/=~]+`
 
-// SanitizeErrorBody trims whitespace, truncates to maxLen runes, and
-// masks sequences that look like API keys or Authorization headers so
-// the snippet can safely be included in user-facing error messages.
-// Intended for provider ListModels and Chat error paths that include
-// the raw upstream response body for debuggability.
+// secretEchoPattern masks a credential an upstream echoed back as a
+// header line. Some gateways put the request headers in a 4xx body,
+// which would otherwise reach the dashboard.
+var secretEchoPattern = regexp.MustCompile(`(?i)(sk-` + echoedValueChars +
+	`|Bearer\s+` + echoedValueChars +
+	`|x-api-key[:=]\s*` + echoedValueChars +
+	`|api-key[:=]\s*` + echoedValueChars + `)`)
+
+// jsonStringAtom is one JSON string with its escapes. The closing quote
+// is optional because a clipped body arrives without it, and a value cut
+// mid-token must still match rather than travel on as a partial key.
+const jsonStringAtom = `"[^"\\]*(?:\\.[^"\\]*)*"?`
+
+// quotedSecretEchoPattern masks the same headers when the upstream
+// renders them as JSON, which secretEchoPattern cannot reach: it needs
+// the name followed directly by ":" or "=", and JSON puts a quote
+// between them. The whole value goes, at any arity — an http.Header is
+// a map[string][]string, and which of its values is live is not
+// something a sanitizer can know — but the header's NAME is kept, since
+// knowing which credential to rotate is the actionable half.
+//
+// Matched as JSON strings rather than up to the next delimiter, because
+// a delimiter can appear inside one. Still best-effort: a credential
+// nested deeper, or in a format other than JSON, needs its own pattern.
+// What closes the class is a provider not quoting a raw upstream body
+// into an error at all (#665).
+var quotedSecretEchoPattern = regexp.MustCompile(
+	`(?i)("(?:authorization|(?:x-)?api[-_]?key|access[-_]?token)"\s*:\s*)` +
+		`(?:\[\s*(?:` + jsonStringAtom + `\s*,?\s*)*\]?|` + jsonStringAtom + `)`)
+
+// SanitizeErrorBody masks anything that looks like a credential in an
+// upstream error body, trims it and cuts it to maxLen bytes, so the
+// snippet is safe to show. For the provider ListModels and Chat paths
+// that quote a raw response body for debuggability.
+//
+// A positive maxLen also bounds the WORK: the input is cut first, since
+// several of those paths read their body with an unbounded io.ReadAll
+// and scanning megabytes to show 300 bytes is pointless. Nothing
+// escapes the mask that way — content past the cut cannot reach the
+// output either, and a credential straddling it keeps the marker that
+// makes it recognisable. Masking can lengthen a string, so the cut runs
+// again after it.
 func SanitizeErrorBody(body []byte, maxLen int) string {
+	if maxLen > 0 && len(body) > maxLen {
+		body = body[:runeBoundaryBefore(string(body), maxLen)]
+	}
 	s := strings.TrimSpace(string(body))
+	s = quotedSecretEchoPattern.ReplaceAllString(s, "${1}\"[REDACTED]\"")
 	s = secretEchoPattern.ReplaceAllString(s, "[REDACTED]")
 	if maxLen > 0 && len(s) > maxLen {
-		s = s[:maxLen] + "..."
+		s = s[:runeBoundaryBefore(s, maxLen)] + "..."
 	}
 	return s
+}
+
+// runeBoundaryBefore returns the largest index at or below n that
+// starts a rune, so a cut never halves a multi-byte character. These
+// snippets travel into JSON error responses and logs, where a broken
+// character shows up as a replacement glyph in a message someone is
+// trying to read an upstream's complaint out of.
+func runeBoundaryBefore(s string, n int) int {
+	if n >= len(s) {
+		return len(s)
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return n
 }
 
 // RemoteModel is one row returned by an upstream list endpoint.

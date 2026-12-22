@@ -579,7 +579,9 @@ func initEmbeddingProvider(ctx context.Context, project *models.Project, secretP
 		"credential_src": source,
 	}).Info("Embedding provider initialized")
 
-	return provider, nil
+	// The only construction site, so wrapping here gives every consumer a
+	// retry without a call site mentioning one.
+	return ai.WithEmbeddingRetry(provider), nil
 }
 
 // initLLMProvider builds the provider for a project's DEFAULT layer.
