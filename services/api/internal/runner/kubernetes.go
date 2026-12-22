@@ -70,6 +70,14 @@ func NewKubernetesRunner(cfg Config) (*KubernetesRunner, error) {
 	}, nil
 }
 
+// agentContainerName is the one container buildJob creates. Named rather than
+// written twice because every pod-log read has to ask for it by name: in a
+// namespace with an injected sidecar the pod has more than one container and
+// the log API refuses a request that does not say which — so a mismatch would
+// break log recovery on exactly the clusters that have a service mesh, and
+// nowhere else.
+const agentContainerName = "agent"
+
 // jobSpec holds the variable parts for building a K8s Job.
 type jobSpec struct {
 	name      string
@@ -131,7 +139,7 @@ func (r *KubernetesRunner) buildJob(spec jobSpec) *batchv1.Job {
 					},
 					Containers: []corev1.Container{
 						{
-							Name:  "agent",
+							Name:  agentContainerName,
 							Image: r.config.AgentImage,
 							Args:  spec.args,
 							Env:   envVars,
@@ -586,7 +594,12 @@ func (r *KubernetesRunner) readPodLogs(ctx context.Context, jobName string) []by
 		return nil
 	}
 
-	req := r.client.CoreV1().Pods(r.config.Namespace).GetLogs(pods.Items[0].Name, &corev1.PodLogOptions{})
+	// Container named for the same reason tailPodLogs names it: a pod with an
+	// injected sidecar has more than one, and the log API refuses a request
+	// that does not say which.
+	req := r.client.CoreV1().Pods(r.config.Namespace).GetLogs(pods.Items[0].Name, &corev1.PodLogOptions{
+		Container: agentContainerName,
+	})
 	stream, err := req.Stream(ctx)
 	if err != nil {
 		return nil
@@ -892,7 +905,10 @@ var podLogTail = func(ctx context.Context, client kubernetes.Interface, namespac
 	// here. TailLines is also what bounds this read: the response is at most
 	// that many lines, so readTail terminates without needing a ceiling of
 	// its own, and it holds only the last errorTailBytes of them at a time.
-	req := client.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{TailLines: &tailLines})
+	req := client.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{
+		Container: agentContainerName,
+		TailLines: &tailLines,
+	})
 	stream, err := req.Stream(ctx)
 	if err != nil {
 		return "", err

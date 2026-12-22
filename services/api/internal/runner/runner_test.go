@@ -9,6 +9,10 @@ import (
 	"time"
 
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"testing/iotest"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -16,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 // --- Config tests ---
@@ -2235,6 +2240,122 @@ func TestKubernetesRunner_TailPodLogs_BoundsAStalledRead(t *testing.T) {
 	}
 	if !sawDeadline {
 		t.Error("the log read was given a context with no deadline")
+	}
+}
+
+// TestKubernetesRunner_PodLogTail_NamesTheAgentContainer: in a namespace with
+// an injected sidecar the pod has more than one container, and the log API
+// refuses a request that does not say which — so an unnamed request fails on
+// exactly the clusters that run a service mesh, and only there. Checked
+// against a real typed client over a recording server rather than the fake
+// clientset, which ignores PodLogOptions entirely.
+func TestKubernetesRunner_PodLogTail_NamesTheAgentContainer(t *testing.T) {
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		_, _ = w.Write([]byte("FATAL something went wrong\n"))
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+
+	out, err := podLogTail(context.Background(), client, "test-ns", "pod-sidecar")
+	if err != nil {
+		t.Fatalf("podLogTail: %v", err)
+	}
+	if out != "FATAL something went wrong\n" {
+		t.Errorf("read %q, want the server's body", out)
+	}
+	if !strings.HasSuffix(gotPath, "/namespaces/test-ns/pods/pod-sidecar/log") {
+		t.Errorf("path = %q, want the pod's log subresource", gotPath)
+	}
+	q, err := url.ParseQuery(gotQuery)
+	if err != nil {
+		t.Fatalf("query %q: %v", gotQuery, err)
+	}
+	if q.Get("container") != agentContainerName {
+		t.Errorf("container = %q, want %q", q.Get("container"), agentContainerName)
+	}
+	if q.Get("tailLines") != strconv.Itoa(podLogTailLines) {
+		t.Errorf("tailLines = %q, want %d", q.Get("tailLines"), podLogTailLines)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader: an unhandled Go
+// panic writes a header at column 0 and then a stack, with no zap level on
+// either — so "does this output explain the failure" has to recognise the
+// header, or a truncated termination message holding only the stack tail looks
+// as uninformative as the wider log that still has the panic in it, and the
+// run records a stack frame as its reason.
+func TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader(t *testing.T) {
+	const frame = "\tgithub.com/decisionbox-io/decisionbox/services/agent/internal/discovery.(*Orchestrator).analyse(0xc000420)\n" +
+		"\t/app/services/agent/internal/discovery/analysis.go:118 +0x2c4"
+	stubPodLogTail(t, "panic: runtime error: index out of range [3] with length 2\n\ngoroutine 42 [running]:\n"+frame, nil)
+
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-panic",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-panic"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 2,
+					Reason:   "Error",
+					Message:  frame, // all the kubelet's 2 KiB cap left
+				}},
+			}},
+		},
+	})
+
+	got := r.getPodErrorMessage(context.Background(), "discovery-run-panic")
+	if got != "panic: runtime error: index out of range [3] with length 2" {
+		t.Errorf("error = %q, want the panic header the wider log still held", got)
+	}
+}
+
+// TestExtractErrorMessage_RuntimeCrashHeaderBeatsAStackFrame pins the same
+// rule at the extractor, where every runner mode shares it. The fallback's own
+// comment says the last line is "what makes a panic readable"; with a
+// multi-line stack the last line is a frame, and this is what makes the
+// comment true.
+func TestExtractErrorMessage_RuntimeCrashHeaderBeatsAStackFrame(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		want   string
+	}{
+		{
+			name: "panic",
+			stderr: "INFO  starting discovery\n" +
+				"panic: runtime error: invalid memory address or nil pointer dereference\n" +
+				"[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x4a1b2c]\n" +
+				"\ngoroutine 1 [running]:\n\tmain.main()\n\t/app/main.go:42 +0x1d",
+			want: "panic: runtime error: invalid memory address or nil pointer dereference",
+		},
+		{
+			name:   "fatal runtime error",
+			stderr: "INFO  indexing\nfatal error: concurrent map writes\n\ngoroutine 7 [running]:\n\truntime.throw(0x1)",
+			want:   "fatal error: concurrent map writes",
+		},
+		{
+			name: "a log line that merely mentions a panic is not the crash",
+			stderr: `{"level":"info","msg":"recovered from panic: in a plugin hook"}` + "\n" +
+				`{"level":"fatal","error":"warehouse unreachable"}`,
+			want: "warehouse unreachable",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractErrorMessage(tc.stderr, fmt.Errorf("exit status 2")); got != tc.want {
+				t.Errorf("extractErrorMessage = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

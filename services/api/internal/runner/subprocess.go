@@ -455,12 +455,28 @@ func stderrLines(stderr string) []string {
 	return strings.Split(strings.TrimSpace(ansiSGRPattern.ReplaceAllString(stderr, "")), "\n")
 }
 
+// runtimeCrashPrefixes are how the Go runtime announces a crash: a header at
+// column 0, followed by a goroutine stack. Neither carries a zap level, so
+// without this a crashed agent's reason is whatever the backwards walk below
+// settles on — which for a panic is the LAST line, i.e. a stack frame. The
+// fallback comment says the last line is "what makes a panic readable"; with a
+// multi-line stack it is not, and this is what makes that true.
+//
+// Matched as a prefix, not a substring: a log line that happens to mention a
+// panic ("recovered from panic: …") is not the crash.
+var runtimeCrashPrefixes = []string{"panic: ", "fatal error: "}
+
 // diagnosticLine returns the message from the last FATAL or ERROR line, or ""
 // when the output carries none. Walks backwards: the most relevant error is
 // the last one.
 func diagnosticLine(lines []string) string {
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := lines[i]
+		for _, prefix := range runtimeCrashPrefixes {
+			if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+				return strings.TrimSpace(line)
+			}
+		}
 		// Look for FATAL log lines (agent uses zap which outputs "FATAL" in the level field)
 		if strings.Contains(line, "FATAL") || strings.Contains(line, "\"level\":\"fatal\"") {
 			// Try to extract the message field

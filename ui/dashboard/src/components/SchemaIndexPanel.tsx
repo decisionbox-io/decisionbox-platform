@@ -160,6 +160,13 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
   // settled status, not the 2s poll), and skipped entirely when the
   // project-wide answer is already false, because the banner is amber then and
   // the roll-up is suppressed.
+  //
+  // Keyed on the same settle signals the roll-up uses, not on the datasource
+  // ids alone. A re-index that repopulates one datasource leaves the id set
+  // and the project-wide flag unchanged — the flag was already true on the
+  // strength of another datasource — so ids alone would keep showing "no
+  // usable cached schema" for a datasource that has just been rebuilt, and go
+  // on recommending a re-index that already happened.
   const runDatasourceIds = useMemo(
     () => [...new Set((runs ?? []).map((r) => r.datasource_id).filter(Boolean))].sort().join(','),
     [runs]
@@ -188,7 +195,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
       setCachedByDatasource(next);
     });
     return () => { alive = false; };
-  }, [projectId, runDatasourceIds, projectCached]);
+  }, [projectId, runDatasourceIds, projectCached, settledStatus, settledUpdatedAt, settledError, pollNonce]);
 
   // The API already returns one newest run per datasource; dedup defensively in
   // case an older client/server returns a full list.

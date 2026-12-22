@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  */
 import '@testing-library/jest-dom';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
 import { SchemaIndexPanel } from '@/components/SchemaIndexPanel';
 import { api } from '@/lib/api';
@@ -365,6 +365,41 @@ describe('SchemaIndexPanel', () => {
     // And the panel as a whole is not amber: the project does have a usable
     // cache, so the Run button and the banner are unaffected.
     expect(screen.queryByText(/no usable cached schema matches/i)).not.toBeInTheDocument();
+  });
+
+  it('stops warning about a datasource once its re-index has repopulated the cache', async () => {
+    // The trap: a re-index that rebuilds the secondary leaves the datasource
+    // id set unchanged AND the project-wide flag unchanged (it was already
+    // true on the primary's strength), so keying the lookup on those alone
+    // kept recommending a re-index that had just happened.
+    let secondaryCached = false;
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockImplementation(
+      (_p: string, warehouseId?: string) => {
+        if (warehouseId === 'wh_b') return Promise.resolve({ status: 'ready', cached: secondaryCached });
+        if (warehouseId === 'wh_a') return Promise.resolve({ status: 'ready', cached: true });
+        return Promise.resolve({ status: 'ready', cached: true, updated_at: updatedAt });
+      }
+    );
+    let updatedAt = '2026-09-01T14:20:00Z';
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [
+        { datasource_id: 'wh_a', datasource_name: 'Redshift', run_id: 'a', kind: 'tables', objects_indexed: 42, blurbs_generated: 42, status: 'ready', finished_at: '2026-09-01T14:20:00Z' },
+        { datasource_id: 'wh_b', datasource_name: 'Snowflake', run_id: 'b', kind: 'tables', objects_indexed: 10, blurbs_generated: 10, status: 'ready', finished_at: '2026-09-01T14:25:00Z' },
+      ],
+    });
+    mount();
+    await waitFor(() => expect(screen.getByText(/no usable cached schema — re-index to rebuild it/i)).toBeInTheDocument());
+
+    // The re-index lands: same datasources, same project-wide answer, new
+    // ready timestamp. A focus event is what the panel re-polls on.
+    secondaryCached = true;
+    updatedAt = '2026-09-01T15:00:00Z';
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+
+    await waitFor(() =>
+      expect(screen.queryByText(/no usable cached schema — re-index to rebuild it/i)).not.toBeInTheDocument()
+    );
+    expect(screen.getByText(/10 tables/)).toBeInTheDocument();
   });
 
   it('leaves every roll-up row alone when each datasource is cached', async () => {
