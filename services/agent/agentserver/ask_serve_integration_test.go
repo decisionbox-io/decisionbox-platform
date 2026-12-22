@@ -250,9 +250,9 @@ func TestInteg_AskServe_EndToEnd(t *testing.T) {
 	}
 	// Backdate the retention stamp Save just wrote, so this run has something
 	// to slide. Answering a question about a datasource is a USE of its cached
-	// schema — the thing the retention clock is supposed to run from — and the
-	// touch happens where the project runtime is built, which no unit test
-	// reaches.
+	// schema — the thing the retention clock is supposed to run from — and
+	// only the real entrypoint wires the project's datasources to the turn
+	// path that records it.
 	staleUse := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	if _, err := mongoClient.Collection("project_schema_cache").UpdateMany(ctx,
 		bson.M{"project_id": projectID},

@@ -4,6 +4,8 @@ package database
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -172,7 +174,7 @@ func TestInteg_SchemaCache_EnsureIndexes_RetentionChangeRecreatesTheTTL(t *testi
 // A row written before last_used_at existed is dated from its index time. A
 // TTL index ignores a document whose field is missing, so without this such a
 // cache would be exempt from the reaper for good.
-func TestInteg_SchemaCache_EnsureIndexes_DatesPreExistingRows(t *testing.T) {
+func TestInteg_SchemaCache_BackfillDatesPreExistingRows(t *testing.T) {
 	ctx := context.Background()
 	col := testDB.Collection(retentionTestCollection)
 
@@ -195,45 +197,150 @@ func TestInteg_SchemaCache_EnsureIndexes_DatesPreExistingRows(t *testing.T) {
 		t.Fatalf("seed pre-upgrade rows: %v", err)
 	}
 
-	if err := NewSchemaCacheRepository(testDB).EnsureIndexes(ctx); err != nil {
+	repo := NewSchemaCacheRepository(testDB)
+	if err := repo.EnsureIndexes(ctx); err != nil {
 		t.Fatalf("EnsureIndexes: %v", err)
 	}
+	if err := repo.BackfillLastUsedAt(ctx); err != nil {
+		t.Fatalf("BackfillLastUsedAt: %v", err)
+	}
 
-	cur, err := col.Find(ctx, bson.M{"project_id": project})
-	if err != nil {
-		t.Fatalf("read back: %v", err)
-	}
-	defer func() { _ = cur.Close(ctx) }()
-	var rows []struct {
-		WarehouseID string    `bson:"warehouse_id"`
-		SchemaKey   string    `bson:"schema_key"`
-		EntryKind   string    `bson:"entry_kind"`
-		CachedAt    time.Time `bson:"cached_at"`
-		LastUsedAt  time.Time `bson:"last_used_at"`
-	}
-	if err := cur.All(ctx, &rows); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if len(rows) != 3 {
-		t.Fatalf("got %d rows, want 3", len(rows))
-	}
-	for _, r := range rows {
-		switch {
-		case r.WarehouseID == "ga":
-			if !r.LastUsedAt.Equal(usedAt) {
-				t.Errorf("an already-stamped row was re-dated: last_used_at = %s, want %s", r.LastUsedAt, usedAt)
+	// Keyed by datasource + what the row is, because a catalog row carries no
+	// schema_key at all and the two kinds have to be told apart.
+	stamps := func() map[string]time.Time {
+		t.Helper()
+		cur, err := col.Find(ctx, bson.M{"project_id": project})
+		if err != nil {
+			t.Fatalf("read back: %v", err)
+		}
+		defer func() { _ = cur.Close(ctx) }()
+		var rows []struct {
+			WarehouseID string    `bson:"warehouse_id"`
+			SchemaKey   string    `bson:"schema_key"`
+			EntryKind   string    `bson:"entry_kind"`
+			LastUsedAt  time.Time `bson:"last_used_at"`
+		}
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		out := make(map[string]time.Time, len(rows))
+		for _, r := range rows {
+			what := r.SchemaKey
+			if r.EntryKind != "" {
+				what = r.EntryKind
 			}
-		default:
-			if !r.LastUsedAt.Equal(indexedAt) {
-				t.Errorf("row %q/%q: last_used_at = %s, want its index time %s", r.SchemaKey, r.EntryKind, r.LastUsedAt, indexedAt)
-			}
+			out[r.WarehouseID+"/"+what] = r.LastUsedAt
+		}
+		return out
+	}
+
+	got := stamps()
+	want := map[string]time.Time{
+		// Dated from when they were indexed: idle ever since.
+		"default/dbo.orders": indexedAt,
+		"default/catalog":    indexedAt,
+		// Already stamped by this release, so not re-dated.
+		"ga/dbo.items": usedAt,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("read back %d rows (%v), want %d", len(got), got, len(want))
+	}
+	for key, at := range want {
+		if !got[key].Equal(at) {
+			t.Errorf("row %q: last_used_at = %s, want %s", key, got[key], at)
 		}
 	}
 
-	// Self-retiring: a second run has nothing left to match.
+	// Self-retiring: nothing of this project is left unstamped, and a second
+	// run changes nothing — which is what makes every boot after the migration
+	// a lookup that finds nothing rather than a write over every cached row.
+	// Scoped to this project on purpose: other tests in this package seed raw
+	// rows with no last_used_at, which no write path in the product does.
 	if n, err := col.CountDocuments(ctx, bson.M{"project_id": project, "last_used_at": bson.M{"$exists": false}}); err != nil {
 		t.Fatalf("count unstamped: %v", err)
 	} else if n != 0 {
 		t.Fatalf("%d rows are still unstamped and so exempt from the reaper", n)
+	}
+	if err := repo.BackfillLastUsedAt(ctx); err != nil {
+		t.Fatalf("BackfillLastUsedAt a second time: %v", err)
+	}
+	for key, at := range stamps() {
+		if !at.Equal(got[key]) {
+			t.Errorf("a second run re-dated %q: %s → %s", key, got[key], at)
+		}
+	}
+}
+
+// Replicas of the same release boot together after a retention change. Each
+// one sees IndexOptionsConflict before any of them has dropped the index, so
+// all but one find it already gone when they get there — which must be the
+// normal outcome it is, not a failed boot that crash-restarts the replica
+// until it wins a race.
+func TestInteg_SchemaCache_EnsureIndexes_ConcurrentReplicasAgree(t *testing.T) {
+	ctx := context.Background()
+	col := testDB.Collection(retentionTestCollection)
+
+	t.Setenv(schemaCacheIdleRetentionEnv, "96h")
+	// Two, which is the shape a rolling restart after a retention change
+	// actually has. A larger herd is not a property this boot path promises
+	// anywhere — the legacy index drops above it have the same exposure, and
+	// the deployment guide says to keep one API replica through an upgrade.
+	const replicas = 2
+	errs := make(chan error, replicas)
+	var start sync.WaitGroup
+	start.Add(1)
+	for i := 0; i < replicas; i++ {
+		repo := NewSchemaCacheRepository(testDB)
+		go func() {
+			start.Wait()
+			errs <- repo.EnsureIndexes(ctx)
+		}()
+	}
+	start.Done()
+	for i := 0; i < replicas; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("replica %d failed its boot: %v", i, err)
+		}
+	}
+
+	spec := indexSpec(t, col, schemaCacheIdleTTLIndexName)
+	if spec == nil || spec.ExpireAfterSeconds == nil || *spec.ExpireAfterSeconds != 96*60*60 {
+		t.Fatalf("TTL after the concurrent boots = %+v, want expireAfterSeconds 345600", spec)
+	}
+
+	t.Setenv(schemaCacheIdleRetentionEnv, "")
+	if err := NewSchemaCacheRepository(testDB).EnsureIndexes(ctx); err != nil {
+		t.Fatalf("EnsureIndexes back at the default: %v", err)
+	}
+}
+
+// The decision the concurrent case rests on, exercised directly rather than
+// by winning a race: a failed reconciliation is a success when the index
+// already carries the retention this process wanted, and the failure it looks
+// like when it does not.
+func TestInteg_SchemaCache_IdleTTLSettledBy(t *testing.T) {
+	ctx := context.Background()
+
+	t.Setenv(schemaCacheIdleRetentionEnv, "120h")
+	repo := NewSchemaCacheRepository(testDB)
+	if err := repo.EnsureIndexes(ctx); err != nil {
+		t.Fatalf("EnsureIndexes at 120h: %v", err)
+	}
+
+	cause := errors.New("recreate schema cache idle TTL index: index build aborted")
+	if err := repo.idleTTLSettledBy(ctx, cause); err != nil {
+		t.Errorf("settled = %v, want nil — the index already carries 120h", err)
+	}
+
+	// A different retention is not this process's answer, however it got there.
+	t.Setenv(schemaCacheIdleRetentionEnv, "240h")
+	other := NewSchemaCacheRepository(testDB)
+	if err := other.idleTTLSettledBy(ctx, cause); !errors.Is(err, cause) {
+		t.Errorf("settled = %v, want the cause returned — the index carries 120h, not 240h", err)
+	}
+
+	t.Setenv(schemaCacheIdleRetentionEnv, "")
+	if err := NewSchemaCacheRepository(testDB).EnsureIndexes(ctx); err != nil {
+		t.Fatalf("EnsureIndexes back at the default: %v", err)
 	}
 }

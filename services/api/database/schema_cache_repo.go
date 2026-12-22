@@ -138,15 +138,10 @@ func (r *SchemaCacheRepository) IdleRetention() time.Duration { return r.idleRet
 // boot: an API serving requests with no retention index is a storage leak
 // nothing would report.
 //
-// Rows written before last_used_at existed are stamped first. A TTL index
-// ignores a document whose field is missing, so without that a cache indexed
-// by an earlier release would be exempt from the reaper for good — the one
-// state in which "an unused cache is eventually reclaimed" would be false.
+// Rows written before last_used_at existed are exempt from it until
+// BackfillLastUsedAt dates them, which the boot runs next — a TTL index
+// ignores a document whose field is missing.
 func (r *SchemaCacheRepository) EnsureIndexes(ctx context.Context) error {
-	if err := r.backfillLastUsedAt(ctx); err != nil {
-		return err
-	}
-
 	ttl := mongo.IndexModel{
 		Keys: bson.D{{Key: "last_used_at", Value: 1}},
 		Options: options.Index().
@@ -165,30 +160,89 @@ func (r *SchemaCacheRepository) EnsureIndexes(ctx context.Context) error {
 		"index":     schemaCacheIdleTTLIndexName,
 		"retention": r.idleRetention.String(),
 	}).Info("Schema cache idle retention changed; recreating the TTL index")
-	if _, err := r.col.Indexes().DropOne(ctx, schemaCacheIdleTTLIndexName); err != nil {
-		return fmt.Errorf("drop schema cache idle TTL index before recreating it at %s: %w", r.idleRetention, err)
+	// Either of the next two commands can fail because another replica of the
+	// same release is applying the same setting: the index can already be
+	// gone when this one drops it, and Mongo aborts an index build whose
+	// index is dropped under it. Neither means this boot got it wrong, so
+	// both are judged on the state they leave rather than on whether this
+	// process's own command landed.
+	if _, err := r.col.Indexes().DropOne(ctx, schemaCacheIdleTTLIndexName); err != nil && !isIndexNotFound(err) {
+		return r.idleTTLSettledBy(ctx, fmt.Errorf("drop schema cache idle TTL index before recreating it at %s: %w", r.idleRetention, err))
 	}
 	if _, err := r.col.Indexes().CreateOne(ctx, ttl); err != nil {
-		return fmt.Errorf("recreate schema cache idle TTL index at %s: %w", r.idleRetention, err)
+		return r.idleTTLSettledBy(ctx, fmt.Errorf("recreate schema cache idle TTL index at %s: %w", r.idleRetention, err))
 	}
 	return nil
 }
 
-// backfillLastUsedAt gives every row written before last_used_at existed the
+// idleTTLSettledBy answers whether a failed reconciliation still left the
+// retention this process wanted on the index. If it did, the boot is correct
+// — what this process was trying to achieve has been achieved, by whichever
+// replica got there — and cause is swallowed. If it did not, cause is the
+// failure it looks like and the boot fails on it.
+//
+// This is deliberately not a retry loop. The contract is the state of the
+// index, not the success of two particular commands, and a boot that cannot
+// confirm the state should fail loudly and be restarted rather than spin.
+func (r *SchemaCacheRepository) idleTTLSettledBy(ctx context.Context, cause error) error {
+	want := int32(r.idleRetention.Seconds())
+	specs, err := r.col.Indexes().ListSpecifications(ctx)
+	if err != nil {
+		return cause
+	}
+	for _, spec := range specs {
+		if spec == nil || spec.Name != schemaCacheIdleTTLIndexName {
+			continue
+		}
+		if spec.ExpireAfterSeconds != nil && *spec.ExpireAfterSeconds == want {
+			apilog.WithFields(apilog.Fields{
+				"index":     schemaCacheIdleTTLIndexName,
+				"retention": r.idleRetention.String(),
+			}).Info("Schema cache idle retention was applied by another process; continuing")
+			return nil
+		}
+	}
+	return cause
+}
+
+// BackfillLastUsedAt gives every row written before last_used_at existed the
 // only honest value available for it: the time it was indexed. A row indexed
 // then never read since has been idle since it was indexed, so cached_at IS
 // its last-used time, and dating it from the upgrade instead would hand an
-// abandoned project a fresh lease.
+// abandoned project a fresh lease. Without it such a row is exempt from the
+// retention for good, because a TTL index ignores a document whose field is
+// missing.
 //
-// Idempotent and self-retiring — after it has run nothing matches it, and
-// every row written from here on is stamped on the way in.
-func (r *SchemaCacheRepository) backfillLastUsedAt(ctx context.Context) error {
-	res, err := r.col.UpdateMany(ctx,
-		bson.M{"last_used_at": bson.M{"$exists": false}},
+// Run AFTER EnsureIndexes, and not inside it, for two reasons. The index is
+// what makes the "which rows are unstamped" question an index seek rather
+// than a walk over documents that each carry sample data — so on every boot
+// after the migration this costs a single lookup that finds nothing. And the
+// one boot that does the work is a write over every cached row, which has no
+// business sharing the deadline the index creations run under: a deployment
+// large enough for it to take a while would fail to come up at all, rather
+// than come up slowly once.
+//
+// Idempotent and self-retiring: after it has run nothing matches it, and
+// every row written from here on is stamped on the way in. A run cut short
+// leaves the rows it did stamp stamped, and the next boot finishes the job.
+func (r *SchemaCacheRepository) BackfillLastUsedAt(ctx context.Context) error {
+	unstamped := bson.M{"last_used_at": bson.M{"$exists": false}}
+
+	// The cheap question first, so the steady state is a lookup and not an
+	// UpdateMany that matches nothing.
+	err := r.col.FindOne(ctx, unstamped, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("look for undated schema cache rows: %w", err)
+	}
+
+	res, err := r.col.UpdateMany(ctx, unstamped,
 		mongo.Pipeline{{{Key: "$set", Value: bson.M{"last_used_at": "$cached_at"}}}},
 	)
 	if err != nil {
-		return fmt.Errorf("backfill schema cache last_used_at: %w", err)
+		return fmt.Errorf("date undated schema cache rows: %w", err)
 	}
 	if res.ModifiedCount > 0 {
 		apilog.WithField("rows", res.ModifiedCount).

@@ -612,13 +612,22 @@ func InitDatabase(ctx context.Context, db *DB) error {
 		}).Debug("Collection initialized")
 	}
 
-	// The schema cache's idle retention — the one index above the declarative
-	// table cannot express, because its expiry is configuration rather than a
+	// The schema cache's idle retention — the one index the declarative table
+	// above cannot express, because its expiry is configuration rather than a
 	// constant. It runs after the loop so the legacy TTL on cached_at is
 	// already gone, and before anything serves a request, so a boot either has
 	// the reaper this release intends or does not come up at all.
-	if err := NewSchemaCacheRepository(db).EnsureIndexes(initCtx); err != nil {
+	schemaCache := NewSchemaCacheRepository(db)
+	if err := schemaCache.EnsureIndexes(initCtx); err != nil {
 		return fmt.Errorf("init project_schema_cache idle retention: %w", err)
+	}
+	// Then date the rows an earlier release wrote without the field the
+	// retention expires on. On ctx rather than initCtx: it is a one-time
+	// write over every cached row of the deployment, and holding it to the
+	// deadline the index creations share would turn a slow migration into an
+	// API that never comes up. Every later boot is one index lookup.
+	if err := schemaCache.BackfillLastUsedAt(ctx); err != nil {
+		return fmt.Errorf("init project_schema_cache retention stamps: %w", err)
 	}
 
 	return nil

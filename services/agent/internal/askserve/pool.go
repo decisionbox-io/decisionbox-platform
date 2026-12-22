@@ -86,6 +86,14 @@ func (p *pool) acquire(ctx context.Context, projectID string) (*ProjectRuntime, 
 		return nil, nil, e.err
 	}
 
+	// A turn is about to use this runtime. Reported on every acquire and not
+	// only on the build, because evictIdle reclaims an entry only once it has
+	// been quiet for the whole idle TTL — and acquire and release both push
+	// lastUsed forward. A project queried steadily therefore keeps one
+	// runtime indefinitely, and anything hanging off the build would hear
+	// about the first turn and never again.
+	e.rt.noteUse(ctx)
+
 	return e.rt, func() { p.release(projectID) }, nil
 }
 
