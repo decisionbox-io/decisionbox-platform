@@ -710,6 +710,7 @@ func TestKubernetesRunner_WatchJob_KeepsAnAuthoritativeDeadlineReason(t *testing
 			},
 			Status: corev1.PodStatus{
 				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: agentContainerName,
 					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 						ExitCode: 137,
 						Reason:   "Error",
@@ -764,6 +765,7 @@ func TestKubernetesRunner_WatchJob_StillPrefersThePodForAnOrdinaryFailure(t *tes
 			},
 			Status: corev1.PodStatus{
 				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: agentContainerName,
 					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 						ExitCode: 1,
 						Reason:   "Error",
@@ -1627,6 +1629,7 @@ func TestKubernetesRunner_PodErrorMessage_IsScopedToTheAttemptsJob(t *testing.T)
 			},
 			Status: corev1.PodStatus{
 				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: agentContainerName,
 					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 						ExitCode: 1,
 						Reason:   "Error",
@@ -1693,6 +1696,7 @@ func TestKubernetesRunner_PodErrorMessage_ParsesALogTailMessage(t *testing.T) {
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 1,
 					Reason:   "Error",
@@ -1724,6 +1728,7 @@ func TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough(t *te
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 1,
 					Reason:   "Error",
@@ -1764,6 +1769,7 @@ func TestKubernetesRunner_PodErrorMessage_TruncatedMessageDefersToTheWiderLog(t 
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 2,
 					Reason:   "Error",
@@ -1794,6 +1800,7 @@ func TestKubernetesRunner_PodErrorMessage_FragmentIsBetterThanNothing(t *testing
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 2,
 					Reason:   "Error",
@@ -1828,6 +1835,7 @@ func TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty(t *te
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 1,
 					Reason:   "Error",
@@ -1861,6 +1869,7 @@ func TestKubernetesRunner_PodErrorMessage_AKillBeatsALogTail(t *testing.T) {
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 137,
 					Reason:   "OOMKilled",
@@ -1904,6 +1913,7 @@ func TestKubernetesRunner_PodErrorMessage_StartupFailureKeepsTheRuntimeMessage(t
 				},
 				Status: corev1.PodStatus{
 					ContainerStatuses: []corev1.ContainerStatus{{
+						Name: agentContainerName,
 						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 							ExitCode: 128,
 							Reason:   reason,
@@ -1953,6 +1963,7 @@ func TestKubernetesRunner_PodErrorMessage_ReadsAPodLevelKill(t *testing.T) {
 					Reason:  tc.reason,
 					Message: tc.message,
 					ContainerStatuses: []corev1.ContainerStatus{{
+						Name: agentContainerName,
 						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 							ExitCode: 137,
 							Reason:   "Error", // what Kubernetes actually leaves here
@@ -1986,6 +1997,7 @@ func TestKubernetesRunner_PodErrorMessage_AnUnremarkablePodReasonIsIgnored(t *te
 				Status: corev1.PodStatus{
 					Reason: podReason,
 					ContainerStatuses: []corev1.ContainerStatus{{
+						Name: agentContainerName,
 						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 							ExitCode: 1,
 							Reason:   "Error",
@@ -2017,6 +2029,7 @@ func TestKubernetesRunner_PodErrorMessage_GenericErrorReasonDefersToTheOutput(t 
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 1,
 					Reason:   "Error",
@@ -2045,6 +2058,7 @@ func TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode(t *testing.T) {
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 137,
 					Reason:   "OOMKilled",
@@ -2056,6 +2070,77 @@ func TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode(t *testing.T) {
 	got := r.getPodErrorMessage(context.Background(), "discovery-run-xyz")
 	if got != "Container exited with code 137: OOMKilled" {
 		t.Errorf("error = %q, want the exit-code fallback", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_DiagnosesTheAgentNotASidecar: in a
+// namespace with an injected sidecar the pod has more than one container, and
+// the first with a non-zero exit is not necessarily the one that matters.
+// Taking it would pair a sidecar's exit status with the agent's log tail and
+// report the result as the run's failure.
+func TestKubernetesRunner_PodErrorMessage_DiagnosesTheAgentNotASidecar(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-meshed",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-meshed"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					// Listed first, as a mesh sidecar usually is.
+					Name: "istio-proxy",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 2, Reason: "Error", Message: "envoy: epoll_wait failed",
+					}},
+				},
+				{
+					Name: agentContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1, Reason: "Error",
+						Message: `{"level":"fatal","error":"no datasets configured in project"}`,
+					}},
+				},
+			},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-meshed"); got != "no datasets configured in project" {
+		t.Errorf("error = %q, want the agent's own reason, not the sidecar's", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_ASidecarOnlyFailureIsReportedAsItself:
+// the agent exited cleanly and something else in the pod did not. Its log
+// cannot explain another container's exit, so the other container is named
+// rather than recovered from.
+func TestKubernetesRunner_PodErrorMessage_ASidecarOnlyFailureIsReportedAsItself(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-sidecar-only",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-sidecar-only"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:  agentContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}},
+				},
+				{
+					Name: "istio-proxy",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 2, Reason: "Error",
+					}},
+				},
+			},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-sidecar-only"); got != "Container istio-proxy exited with code 2: Error" {
+		t.Errorf("error = %q, want the failing container named as itself", got)
 	}
 }
 
@@ -2072,6 +2157,7 @@ func TestKubernetesRunner_PodErrorMessage_IgnoresASuccessfulContainer(t *testing
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 0,
 					Message:  "clean exit",
@@ -2100,6 +2186,7 @@ func TestKubernetesRunner_PodErrorMessage_UnreadableLogKeepsTheExitCode(t *testi
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 2,
 					Reason:   "Error",
@@ -2304,6 +2391,7 @@ func TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader(t *testing.T) {
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 2,
 					Reason:   "Error",

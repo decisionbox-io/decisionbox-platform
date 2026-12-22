@@ -343,8 +343,8 @@ func TestSchemaIndex_GetStatus_ScopesTheCacheToOneDatasource(t *testing.T) {
 	if err := projRepo.Create(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
-	// Only the secondary has rows: the project-wide answer is recent, over an
-	// expired primary.
+	// Only the secondary has rows: the primary has gone cold underneath a
+	// project that still looks indexed.
 	ci := &mockCacheInvalidator{perConfig: cachedUnder(secondary, fresh)}
 	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, ci, nil)
 
@@ -366,17 +366,61 @@ func TestSchemaIndex_GetStatus_ScopesTheCacheToOneDatasource(t *testing.T) {
 	if got := decodeStatus(t, w); !got.Cached {
 		t.Error("cached = false for a datasource that still has cached rows")
 	}
+}
 
-	// And with no warehouse_id: the project-wide answer, which asks about
-	// every datasource at once and is still cached on the strength of one.
-	w = httptest.NewRecorder()
-	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
-	if got := decodeStatus(t, w); !got.Cached {
-		t.Error("the project-wide answer changed; it must stay the max across datasources")
+// TestSchemaIndex_GetStatus_UnscopedAnswersForThePrimary is the difference
+// between a fact nobody acts on and the one that decides whether a run can
+// proceed. "Is anything cached" is true as soon as ONE datasource has rows —
+// so a project whose primary has gone cold while a secondary is still warm
+// would answer `true` and show a green banner, and its next run would fail:
+// discoverSchemas and buildDatasourceContext both treat a cold primary as
+// fatal, and a cold secondary as a datasource to skip with a warning.
+func TestSchemaIndex_GetStatus_UnscopedAnswersForThePrimary(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	fresh := time.Date(2026, 4, 25, 10, 30, 0, 0, time.UTC)
+	primary := models.WarehouseConfig{ID: "wh_primary", Provider: "postgres", Datasets: []string{"public"}}
+	secondary := models.WarehouseConfig{ID: "wh_secondary", Provider: "snowflake", Datasets: []string{"sales"}}
+	newHandler := func(t *testing.T, ci SchemaCacheInvalidator) (*SchemaIndexHandler, *models.Project) {
+		t.Helper()
+		p := &models.Project{
+			Name: "t", Domain: "gaming", Category: "match3",
+			SchemaIndexStatus:    models.SchemaIndexStatusReady,
+			SchemaIndexUpdatedAt: &now,
+			Warehouses:           []models.WarehouseConfig{primary, secondary},
+			PrimaryWarehouseID:   "wh_primary",
+		}
+		projRepo := newMockProjectRepo()
+		if err := projRepo.Create(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		return NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, ci, nil), p
 	}
-	if last := ci.configsAsked[len(ci.configsAsked)-1]; len(last) != 2 {
-		t.Errorf("project-wide lookup asked about %d datasources, want both", len(last))
-	}
+
+	t.Run("cold primary, warm secondary", func(t *testing.T) {
+		ci := &mockCacheInvalidator{perConfig: cachedUnder(secondary, fresh)}
+		h, p := newHandler(t, ci)
+
+		w := httptest.NewRecorder()
+		h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
+		if got := decodeStatus(t, w); got.Cached {
+			t.Error("cached = true over a cold primary; that project's next run fails")
+		}
+		if len(ci.configsAsked) != 1 || len(ci.configsAsked[0]) != 1 || ci.configsAsked[0][0].WarehouseID != "wh_primary" {
+			t.Errorf("asked about %v, want the primary alone", ci.configsAsked)
+		}
+	})
+
+	t.Run("warm primary, cold secondary", func(t *testing.T) {
+		// The run proceeds, degraded, and the secondary is reported on its own
+		// roll-up line — so the banner must stay quiet.
+		h, p := newHandler(t, &mockCacheInvalidator{perConfig: cachedUnder(primary, fresh)})
+
+		w := httptest.NewRecorder()
+		h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
+		if got := decodeStatus(t, w); !got.Cached {
+			t.Error("cached = false with a usable primary; the run can proceed")
+		}
+	})
 }
 
 // TestSchemaIndex_GetStatus_RowsFromAPreviousConfigurationAreNotACache is the

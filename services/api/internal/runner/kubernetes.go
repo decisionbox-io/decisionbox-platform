@@ -758,11 +758,13 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 		return "Pod terminated: " + pod.Status.Reason
 	}
 
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.State.Terminated == nil || cs.State.Terminated.ExitCode == 0 {
-			continue
-		}
-		term := cs.State.Terminated
+	// The AGENT's container, by name. A namespace with an injected sidecar has
+	// more than one, and the first with a non-zero exit is not necessarily the
+	// one that matters: taking it would pair a sidecar's exit status with the
+	// agent's log tail and report the result as the run's failure.
+	agent := containerStatus(pod, agentContainerName)
+	if agent != nil && agent.State.Terminated != nil && agent.State.Terminated.ExitCode != 0 {
+		term := agent.State.Terminated
 
 		// 2. A kill named at CONTAINER level — in practice OOMKilled, the one
 		// kill Kubernetes records here. The container was running and
@@ -848,7 +850,29 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 		// 7. Nothing usable: no kill, no message, no readable log.
 		return containerExitSummary(term)
 	}
+
+	// The agent is not what failed. Something else in the pod exited non-zero
+	// — a sidecar — and the agent's log cannot explain another container's
+	// exit, so it is reported as itself rather than recovered from.
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name == agentContainerName || cs.State.Terminated == nil || cs.State.Terminated.ExitCode == 0 {
+			continue
+		}
+		return fmt.Sprintf("Container %s exited with code %d: %s",
+			cs.Name, cs.State.Terminated.ExitCode, cs.State.Terminated.Reason)
+	}
 	return ""
+}
+
+// containerStatus returns one container's status by name, or nil.
+func containerStatus(pod corev1.Pod, name string) *corev1.ContainerStatus {
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == name {
+			return &pod.Status.ContainerStatuses[i]
+		}
+	}
+	return nil
 }
 
 // namesAKill reports whether a Kubernetes reason names a kill of a RUNNING

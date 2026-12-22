@@ -433,12 +433,18 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 // configuration it is on now, and whether the question could be answered at
 // all.
 //
-// The subject is the project, or — with `?warehouse_id=` — one of its
-// datasources. The caller that needs the narrow answer is the per-datasource
-// "Indexing" section on the Data Warehouse settings panel: it already filters
-// its run history to one datasource, and answering it with the project-wide
-// maximum let a datasource whose own rows had expired keep showing a green
-// Ready and a historical table count while its schema editor was empty.
+// The subject is one datasource: the one `?warehouse_id=` names, or the
+// project's PRIMARY when it names none.
+//
+// The primary, not the newest across all of them. "Is anything cached" is not
+// a fact anybody acts on, and reading it that way is a lie in the direction
+// that matters: a project whose primary has gone cold while a secondary is
+// still warm answers `true` and shows a green banner, and that project's next
+// run FAILS — discoverSchemas and buildDatasourceContext both treat a cold
+// primary as fatal and a cold secondary as a datasource to skip with a
+// warning. So the unscoped answer is the primary's, which is the one that
+// decides whether a run can proceed; each secondary is reported on its own
+// line, by a request that names it.
 //
 // Scoped to the current configuration in both cases. Rows written under a
 // previous warehouse config survive a dataset-list or connection change — the
@@ -452,33 +458,28 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 // parameter is worth. It is reported as unanswerable, which is the
 // no-warning answer.
 func (h *SchemaIndexHandler) cachedAt(ctx context.Context, p *models.Project, projectID, whID string) (time.Time, bool) {
-	var keys []database.WarehouseCacheKey
-	if whID == "" {
-		for _, wh := range p.EffectiveWarehouses() {
-			id := wh.ID
-			if id == "" {
-				id = models.DefaultWarehouseID
-			}
-			keys = append(keys, database.WarehouseCacheKey{WarehouseID: id, ConfigHash: wh.CacheHash()})
-		}
-		if len(keys) == 0 {
-			// No datasource at all: nothing can be cached, and nothing is
-			// wrong. A project in that state has never been indexed either,
-			// so its status is not `ready` and the dashboard reads neither.
-			return time.Time{}, false
-		}
-	} else {
-		wh, ok := p.WarehouseByID(whID)
-		if !ok {
+	// WarehouseByID("") resolves to the project's primary, which is what the
+	// unscoped question means — see the doc comment.
+	wh, ok := p.WarehouseByID(whID)
+	if !ok {
+		if whID != "" {
 			apilog.WithFields(apilog.Fields{
 				"project_id": projectID, "warehouse_id": whID,
 			}).Warn("schema-index: status asked about a warehouse that is not on the project; serving status without the cache state")
-			return time.Time{}, false
 		}
-		keys = []database.WarehouseCacheKey{{WarehouseID: whID, ConfigHash: wh.CacheHash()}}
+		// Or: the project has no datasource at all. Nothing can be cached and
+		// nothing is wrong — such a project has never been indexed either, so
+		// its status is not `ready` and the dashboard reads neither field.
+		return time.Time{}, false
+	}
+	id := wh.ID
+	if id == "" {
+		id = models.DefaultWarehouseID
 	}
 
-	last, err := h.cacheRepo.CachedAtForConfigs(ctx, projectID, keys)
+	last, err := h.cacheRepo.CachedAtForConfigs(ctx, projectID, []database.WarehouseCacheKey{
+		{WarehouseID: id, ConfigHash: wh.CacheHash()},
+	})
 	if err != nil {
 		// Best-effort, like the progress lookup: a status request that fails
 		// outright costs the dashboard its only view of the indexing
