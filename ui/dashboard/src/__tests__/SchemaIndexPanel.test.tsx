@@ -301,12 +301,15 @@ describe('SchemaIndexPanel', () => {
     // A green "Ready · last built 22 May" with the warning buried below is the
     // same lie in smaller type.
     const heading = screen.getByText(/Schema index:/);
-    expect(heading).toHaveTextContent('Schema index: Ready, but the cached schema is gone');
+    expect(heading).toHaveTextContent('Schema index: Ready, but there is no usable cached schema');
     expect(heading).not.toHaveTextContent(/last built/i);
-    // Actionable: the sentence says the rows are gone and names the fix, and
-    // the control that applies it is on screen.
-    expect(screen.getByText(/no cached table schemas remain for this project/i)).toBeInTheDocument();
-    expect(screen.getByText(/Re-index to rebuild them/i)).toBeInTheDocument();
+    // Actionable, and no more specific than the API was. `cached: false` has
+    // two causes the dashboard cannot tell apart — reaped rows, or rows built
+    // for a configuration the project has left, which still exist — so a
+    // sentence claiming they were deleted would be the next wrong status.
+    expect(screen.getByText(/no cached schema matches this project's current data-source configuration/i)).toBeInTheDocument();
+    expect(screen.getByText(/expired, was cleared, or the configuration changed/i)).toBeInTheDocument();
+    expect(screen.getByText(/Re-index to rebuild it/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Re-index/i })).toBeInTheDocument();
   });
 
@@ -331,7 +334,7 @@ describe('SchemaIndexPanel', () => {
     mountHideWhenReady();
     await waitFor(() => expect(mockedApi.getSchemaIndexStatus).toHaveBeenCalled());
     expect(screen.queryByText(/Schema index:/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/cached schema is gone/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no usable cached schema/i)).not.toBeInTheDocument();
   });
 
   it('suppresses the per-datasource roll-up when the cache behind it is gone', async () => {
@@ -345,7 +348,7 @@ describe('SchemaIndexPanel', () => {
       ],
     });
     mount();
-    await waitFor(() => expect(screen.getByText(/cached schema is gone/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/no usable cached schema/i)).toBeInTheDocument());
     expect(screen.queryByText(/42 tables/)).not.toBeInTheDocument();
     expect(screen.queryByText('Redshift')).not.toBeInTheDocument();
   });

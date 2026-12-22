@@ -656,8 +656,17 @@ func (r *KubernetesRunner) watchJob(jobName, runID string, onFailure func(string
 
 				// This attempt's Job, not the run — a resumed run's previous
 				// Job lingers for its TTL under the same run-id.
-				if podErr := r.getPodErrorMessage(ctx, jobName); podErr != "" {
-					errMsg = podErr
+				//
+				// Not when the Job's own reason names a kill. A Job that
+				// failed on ActiveDeadlineSeconds reports `DeadlineExceeded`
+				// here and nothing in the pod improves on it — the container
+				// was killed from outside, so its last log line is what the
+				// agent happened to be doing, and overwriting an authoritative
+				// reason with a plausible wrong one is worse than leaving it.
+				if !namesAKill(cond.Reason) {
+					if podErr := r.getPodErrorMessage(ctx, jobName); podErr != "" {
+						errMsg = podErr
+					}
 				}
 
 				apilog.WithFields(apilog.Fields{
@@ -721,36 +730,57 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 	}
 
 	pod := pods.Items[0]
+
+	// 1. A kill named at POD level. Kubernetes does not put every kill in the
+	// container's terminated reason: an eviction sets pod.Status.Reason to
+	// `Evicted` (with the node pressure in pod.Status.Message), and a
+	// deadline kill sets `DeadlineExceeded` there, while the container's own
+	// reason stays the generic `Error`. Reading only the container status
+	// would diagnose an evicted or timed-out agent from an unrelated earlier
+	// line of its log.
+	if namesAKill(pod.Status.Reason) {
+		if msg := strings.TrimSpace(pod.Status.Message); msg != "" {
+			return fmt.Sprintf("Pod terminated (%s): %s", pod.Status.Reason, msg)
+		}
+		return "Pod terminated: " + pod.Status.Reason
+	}
+
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.State.Terminated == nil || cs.State.Terminated.ExitCode == 0 {
 			continue
 		}
 		term := cs.State.Terminated
 
-		// 1. A kill the kubelet performed. The container was running and
+		// 2. A kill named at CONTAINER level — in practice OOMKilled, the one
+		// kill Kubernetes records here. The container was running and
 		// something outside it stopped it, so its own output describes what it
-		// was doing, not why it stopped — and the reason is the only record of
-		// the kill. An OOM kill is the case that matters: the agent is
-		// SIGKILLed mid-write, so it never logs the kill, but it has logged
-		// plenty before it and the policy below attaches THAT as the
-		// termination message. Parsing it returns an unrelated earlier line or
-		// a bare SIGKILL, losing the one word that tells an operator to raise
-		// the memory limit.
-		//
-		// An allow-list, not "anything but Error". A container that never ran
-		// (ContainerCannotRun, StartError) carries the runtime's own
-		// diagnosis in its message — "exec format error", "permission
-		// denied" — and has no log at all, so for those the message is the
-		// answer and the sources below handle them. `Error` is excluded too,
-		// and is why a precedence rule would be wrong: Kubernetes sets it for
-		// every non-zero exit, so it diagnoses nothing.
-		if killedByKubelet(term.Reason) {
+		// was doing, not why it stopped, and the reason is the only record of
+		// the kill. It is also the case the termination-message policy makes
+		// worst: the agent is SIGKILLed mid-write, so it never logs the kill,
+		// but it has logged plenty before it and the kubelet attaches THAT as
+		// the message. Parsing it returns an unrelated earlier line or a bare
+		// SIGKILL, losing the one word that says to raise the memory limit.
+		if namesAKill(term.Reason) {
 			return containerExitSummary(term)
+		}
+
+		// 3. A container that never ran. Here the message is not agent output
+		// at all — it is the runtime's own diagnosis ("exec format error" on a
+		// wrong-architecture image, a permission error on the entrypoint) —
+		// and there is no log behind it. Returned verbatim, because
+		// extractErrorMessage is built for the agent's line-structured zap
+		// output: it keeps the last line and truncates at 200 bytes, which on
+		// a containerd or runc error means dropping the prefix that says which
+		// step failed, or the actionable half of a long one.
+		if neverRan(term.Reason) {
+			if msg := strings.TrimSpace(term.Message); msg != "" {
+				return msg
+			}
 		}
 
 		exitErr := exitStatusError(int64(term.ExitCode))
 
-		// 2. The termination message. Under
+		// 4. The termination message. Under
 		// TerminationMessageFallbackToLogsOnError (set in buildJob) this is a
 		// raw log tail, so it is parsed rather than pasted — pasting it would
 		// put a few hundred lines of INFO into the run's error field and bury
@@ -761,7 +791,7 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 			return extractErrorMessage(term.Message, exitErr)
 		}
 
-		// 3. No message: read a bounded tail of the pod's log directly. This
+		// 5. No message: read a bounded tail of the pod's log directly. This
 		// covers a kubelet that could not attach one, and a Job created
 		// before this release and still within its TTL.
 		if logs := r.tailPodLogs(ctx, pod.Name); logs != "" {
@@ -785,23 +815,42 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 			return extractErrorMessage(logs, exitErr)
 		}
 
-		// 4. Nothing usable: no diagnosis, no message, no readable log.
+		// 6. Nothing usable: no diagnosis, no message, no readable log.
 		return containerExitSummary(term)
 	}
 	return ""
 }
 
-// killedByKubelet reports whether this terminated reason names a kill of a
-// RUNNING container — the case where the container's own output cannot explain
-// its end and the reason is the whole diagnosis.
+// namesAKill reports whether a Kubernetes reason names a kill of a RUNNING
+// workload — the case where the workload's own output cannot explain its end,
+// because what ended it was outside the process.
+//
+// Matched against whichever field carries it, because Kubernetes does not use
+// one: `OOMKilled` is the container's terminated reason, `Evicted` is the
+// pod's status reason, and `DeadlineExceeded` appears as the pod's status
+// reason and as the Job condition's. Checking only one field is how two of
+// these became unreachable.
 //
 // Deliberately a short allow-list. A reason outside it is either generic
-// (`Error`, which every non-zero exit gets) or a container that never started,
-// whose message carries the runtime's own diagnosis; both are better served by
-// the container's output than by the word.
-func killedByKubelet(reason string) bool {
+// (`Error`, which every non-zero exit gets, and `BackoffLimitExceeded`, which
+// only says a pod failed) or a container that never started, whose message
+// carries the runtime's own diagnosis — all better served by the workload's
+// own output than by the word.
+func namesAKill(reason string) bool {
 	switch reason {
 	case "OOMKilled", "DeadlineExceeded", "Evicted":
+		return true
+	default:
+		return false
+	}
+}
+
+// neverRan reports whether a terminated reason means the container failed
+// before its entrypoint executed, so its termination message is the container
+// runtime's diagnosis rather than anything the agent wrote.
+func neverRan(reason string) bool {
+	switch reason {
+	case "ContainerCannotRun", "StartError":
 		return true
 	default:
 		return false

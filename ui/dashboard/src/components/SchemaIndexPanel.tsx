@@ -296,7 +296,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
   // not invent a warning.
   const cacheGone = status?.status === 'ready' && status?.cached === false;
   const phaseLabel = (() => {
-    if (cacheGone) return 'Ready, but the cached schema is gone';
+    if (cacheGone) return 'Ready, but there is no usable cached schema';
     if (status?.status === 'ready') return 'Ready';
     if (status?.status === 'failed') return 'Failed';
     if (status?.status === 'cancelled') return 'Cancelled';
@@ -484,16 +484,22 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
                 Blurb LLM tokens — In {progress?.input_tokens ?? 0} · Out {progress?.output_tokens ?? 0}
               </Text>
             )}
-          {/* What the operator can do about it. Says what is true and nothing
-              more: the rows are gone and re-indexing rebuilds them. It does
-              not promise that the next run will heal the cache by itself —
-              whether it can depends on the release, and a panel that
+          {/* What the operator can do about it, without claiming more than the
+              API said. `cached: false` has two causes and the dashboard cannot
+              tell them apart: the rows were reaped or cleared, OR they were
+              built for a warehouse configuration the project has since left —
+              in which case they still exist and the schema editor can still
+              show them. Saying they were "cleared or expired" would be the
+              next contradictory status, right after a configuration edit.
+              It also does not promise that the next run will heal the cache by
+              itself: whether it can depends on the release, and a panel that
               over-promises is the same defect as one that over-reassures. */}
           {cacheGone && (
             <Text size="xs">
-              The index is marked ready, but no cached table schemas remain for this project
-              {updatedDate ? ` (last built ${updatedDate})` : ''} — they were cleared or expired.
-              Re-index to rebuild them.
+              The index is marked ready
+              {updatedDate ? ` (last built ${updatedDate})` : ''}, but no cached schema matches this
+              project&apos;s current data-source configuration — it expired, was cleared, or the
+              configuration changed since it was built. Re-index to rebuild it.
             </Text>
           )}
           {status.status === 'failed' && status.error && (

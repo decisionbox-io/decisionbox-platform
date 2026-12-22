@@ -126,6 +126,8 @@ curl http://localhost:8080/api/v1/projects/{id}/schema-index/status
 
 The dashboard renders `ready` + `cached: false` as an amber, actionable panel with a **Re-index** button, on the project page and on the Data Warehouse settings panel's per-datasource line (which asks with its own `warehouse_id`). The panel is shown even on the surfaces that normally hide a `ready` index, since this is the one `ready` there is something to do about.
 
+It says "no cached schema matches the current configuration", not "the cache was cleared": `cached: false` has two causes and nothing on the page can tell them apart. The rows were reaped or cleared — or they were built for a configuration the project has since left, in which case they still exist and the schema editor can still show them.
+
 The project page's panel asks the project-wide question, so on a multi-warehouse project it goes amber when **no** data source has cached rows left. One expired data source alongside a live one is reported on that data source's own line, under Data Warehouse settings.
 
 ## Per-datasource run history

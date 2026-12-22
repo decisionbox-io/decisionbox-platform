@@ -77,9 +77,9 @@ describe('SchemaIndexHistory', () => {
     (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready', cached: false });
     (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun, olderRun] });
     mount();
-    await waitFor(() => expect(screen.getByText(/No cached table schemas remain/i)).toBeInTheDocument());
-    expect(screen.getByText(/Ready, cache gone/i)).toBeInTheDocument();
-    expect(screen.getByText(/Re-index to rebuild them/i)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText(/No cached schema matches this data source's current configuration/i)).toBeInTheDocument());
+    expect(screen.getByText(/Ready, no usable cache/i)).toBeInTheDocument();
+    expect(screen.getByText(/expired, was cleared, or the configuration changed/i)).toBeInTheDocument();
     // The stale count is what read as current.
     expect(screen.queryByText(/42 tables indexed/)).not.toBeInTheDocument();
     // The durable history is still legitimately a history — those runs
@@ -95,7 +95,7 @@ describe('SchemaIndexHistory', () => {
     (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready', cached: false });
     (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun] });
     mount('wh_primary', 'Redshift');
-    await waitFor(() => expect(screen.getByText(/No cached table schemas remain/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/No cached schema matches/i)).toBeInTheDocument());
     expect(mockedApi.getSchemaIndexStatus).toHaveBeenCalledWith('p1', 'wh_primary');
   });
 
@@ -107,7 +107,7 @@ describe('SchemaIndexHistory', () => {
     (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun] });
     mount();
     await waitFor(() => expect(screen.getByText(/42 tables indexed/)).toBeInTheDocument());
-    expect(screen.queryByText(/cache gone/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no usable cache/i)).not.toBeInTheDocument();
   });
 
   it('reports Ready (not "not indexed") for a pre-feature index with no run rows', async () => {

@@ -671,6 +671,117 @@ func TestKubernetesRunner_Run_OmitsQdrantEnvWhenUnset(t *testing.T) {
 	}
 }
 
+// TestKubernetesRunner_WatchJob_KeepsAnAuthoritativeDeadlineReason: a Job that
+// failed on ActiveDeadlineSeconds reports `DeadlineExceeded` on its own
+// condition, and nothing in the pod improves on that. The container was killed
+// from outside, so its last log line is whatever the agent happened to be
+// doing — and overwriting an authoritative reason with a plausible wrong one
+// is worse than leaving it, which is what the unconditional overwrite did once
+// the pod could answer with agent output.
+func TestKubernetesRunner_WatchJob_KeepsAnAuthoritativeDeadlineReason(t *testing.T) {
+	prevTick := watchTickInterval
+	watchTickInterval = 5 * time.Millisecond
+	t.Cleanup(func() { watchTickInterval = prevTick })
+	prevWindow := watchTotalWindow
+	watchTotalWindow = func(_ int) time.Duration { return 2 * time.Second }
+	t.Cleanup(func() { watchTotalWindow = prevWindow })
+
+	const jobName = "discovery-run-deadline"
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "test-ns"},
+			Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  "DeadlineExceeded",
+				Message: "Job was active longer than specified deadline",
+			}}},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "pod-deadline", Namespace: "test-ns",
+				Labels: map[string]string{"job-name": jobName},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137,
+						Reason:   "Error",
+						Message:  `{"level":"error","error":"query timed out after 30s"}`,
+					}},
+				}},
+			},
+		},
+	)
+
+	got := make(chan string, 1)
+	go r.watchJob(jobName, "run-deadline-1", func(_, msg string) { got <- msg })
+
+	select {
+	case msg := <-got:
+		if msg != "K8s Job failed (DeadlineExceeded): Job was active longer than specified deadline" {
+			t.Errorf("recorded %q, want the Job's own deadline reason", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher never reported the failed Job")
+	}
+}
+
+// TestKubernetesRunner_WatchJob_StillPrefersThePodForAnOrdinaryFailure is the
+// other side of that guard: a Job whose condition only says a pod failed
+// (`BackoffLimitExceeded`, or no reason at all) carries no diagnosis, and the
+// pod's own account is the whole point of reading it.
+func TestKubernetesRunner_WatchJob_StillPrefersThePodForAnOrdinaryFailure(t *testing.T) {
+	prevTick := watchTickInterval
+	watchTickInterval = 5 * time.Millisecond
+	t.Cleanup(func() { watchTickInterval = prevTick })
+	prevWindow := watchTotalWindow
+	watchTotalWindow = func(_ int) time.Duration { return 2 * time.Second }
+	t.Cleanup(func() { watchTotalWindow = prevWindow })
+
+	const jobName = "discovery-run-backoff"
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "test-ns"},
+			Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  "BackoffLimitExceeded",
+				Message: "Job has reached the specified backoff limit",
+			}}},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "pod-backoff", Namespace: "test-ns",
+				Labels: map[string]string{"job-name": jobName},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1,
+						Reason:   "Error",
+						Message:  `{"level":"fatal","error":"no datasets configured in project"}`,
+					}},
+				}},
+			},
+		},
+	)
+
+	got := make(chan string, 1)
+	go r.watchJob(jobName, "run-backoff-1", func(_, msg string) { got <- msg })
+
+	select {
+	case msg := <-got:
+		if msg != "no datasets configured in project" {
+			t.Errorf("recorded %q, want the pod's own reason", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher never reported the failed Job")
+	}
+}
+
 // TestKubernetesRunner_WatchJob_ExitsSilentlyOnExhaustion pins the
 // design rationale review surfaced: the watcher
 // MUST exit silently when its window expires without observing a
@@ -1690,11 +1801,22 @@ func TestKubernetesRunner_PodErrorMessage_AKillBeatsALogTail(t *testing.T) {
 
 // TestKubernetesRunner_PodErrorMessage_StartupFailureKeepsTheRuntimeMessage is
 // the limit on that rule. A container that never ran has no log to show, and
-// the kubelet's message carries the runtime's own diagnosis — "exec format
-// error" on a wrong-architecture image, a permission error on the entrypoint.
-// Answering ContainerCannotRun with the category alone would drop the only
-// sentence that says what to change.
+// its message carries the runtime's own diagnosis — "exec format error" on a
+// wrong-architecture image, a permission error on the entrypoint.
+//
+// Returned verbatim, not through extractErrorMessage: that extractor is built
+// for the agent's line-structured zap output, so it keeps the LAST line and
+// truncates at 200 bytes, and a containerd or runc error is a long single
+// sentence whose actionable half is at the end of a prefix. The message here
+// is a real one, long enough that truncation would bite.
 func TestKubernetesRunner_PodErrorMessage_StartupFailureKeepsTheRuntimeMessage(t *testing.T) {
+	const runtimeErr = "failed to create containerd task: failed to create shim task: OCI runtime create failed: " +
+		"runc create failed: unable to start container process: exec: \"/app/decisionbox-agent\": " +
+		"permission denied: unknown"
+	if len(runtimeErr) <= 200 {
+		t.Fatalf("the fixture is %d bytes; it has to exceed the extractor's 200-byte truncation to prove anything", len(runtimeErr))
+	}
+
 	for _, reason := range []string{"ContainerCannotRun", "StartError"} {
 		t.Run(reason, func(t *testing.T) {
 			r := newFakeK8sRunner()
@@ -1709,15 +1831,96 @@ func TestKubernetesRunner_PodErrorMessage_StartupFailureKeepsTheRuntimeMessage(t
 						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 							ExitCode: 128,
 							Reason:   reason,
-							Message:  "failed to create task: exec format error",
+							Message:  runtimeErr,
 						}},
 					}},
 				},
 			})
 
 			got := r.getPodErrorMessage(context.Background(), "discovery-run-"+reason)
-			if got != "failed to create task: exec format error" {
-				t.Errorf("error = %q, want the runtime's own diagnosis", got)
+			if got != runtimeErr {
+				t.Errorf("error = %q, want the runtime's own diagnosis whole", got)
+			}
+		})
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_ReadsAPodLevelKill covers the kills
+// Kubernetes does NOT record on the container. An eviction sets the reason on
+// the POD (with the node pressure in its message) and a deadline kill does the
+// same, while the container's own reason stays the generic `Error` — so a
+// container-only check left both unreachable and diagnosed an evicted agent
+// from an unrelated earlier line of its log.
+func TestKubernetesRunner_PodErrorMessage_ReadsAPodLevelKill(t *testing.T) {
+	cases := []struct {
+		reason  string
+		message string
+		want    string
+	}{
+		{"Evicted", "The node was low on resource: memory. Container agent was using 2Gi, which exceeds its request of 1Gi.",
+			"Pod terminated (Evicted): The node was low on resource: memory. Container agent was using 2Gi, which exceeds its request of 1Gi."},
+		{"DeadlineExceeded", "", "Pod terminated: DeadlineExceeded"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			// A log that reads plausibly and explains nothing: if the
+			// container status won, this is what the run would record.
+			stubPodLogTail(t, `{"level":"error","error":"query timed out after 30s"}`, nil)
+			r := newFakeK8sRunner()
+			r.client = fake.NewClientset(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pod-" + tc.reason,
+					Namespace: "test-ns",
+					Labels:    map[string]string{"job-name": "discovery-run-" + tc.reason},
+				},
+				Status: corev1.PodStatus{
+					Reason:  tc.reason,
+					Message: tc.message,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 137,
+							Reason:   "Error", // what Kubernetes actually leaves here
+							Message:  `{"level":"error","error":"query timed out after 30s"}`,
+						}},
+					}},
+				},
+			})
+
+			if got := r.getPodErrorMessage(context.Background(), "discovery-run-"+tc.reason); got != tc.want {
+				t.Errorf("error = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_AnUnremarkablePodReasonIsIgnored keeps
+// the pod-level check from swallowing the container's own account. A pod whose
+// status reason is empty or generic says nothing, and the container's output
+// is the answer.
+func TestKubernetesRunner_PodErrorMessage_AnUnremarkablePodReasonIsIgnored(t *testing.T) {
+	for _, podReason := range []string{"", "Error", "PodFailurePolicy"} {
+		t.Run("pod reason "+podReason, func(t *testing.T) {
+			r := newFakeK8sRunner()
+			r.client = fake.NewClientset(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pod-generic-status",
+					Namespace: "test-ns",
+					Labels:    map[string]string{"job-name": "discovery-run-generic-status"},
+				},
+				Status: corev1.PodStatus{
+					Reason: podReason,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 1,
+							Reason:   "Error",
+							Message:  `{"level":"fatal","error":"no datasets configured in project"}`,
+						}},
+					}},
+				},
+			})
+
+			if got := r.getPodErrorMessage(context.Background(), "discovery-run-generic-status"); got != "no datasets configured in project" {
+				t.Errorf("error = %q, want the container's own reason", got)
 			}
 		})
 	}

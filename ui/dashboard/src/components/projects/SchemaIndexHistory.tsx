@@ -159,17 +159,23 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
       );
     }
     if (live === 'ready') {
-      // Ready with nothing cached behind it. The link directly below this line
-      // goes to the schema editor, whose page says "No indexed tables for this
-      // data source yet" — the other half of the same contradiction, and the
-      // reason this note belongs here and not only on the project page. Only
-      // an explicit `false` counts; an API older than the field omits it.
+      // Ready with no usable cache behind it. The link directly below this
+      // line goes to the schema editor, whose page says "No indexed tables for
+      // this data source yet" — the other half of the same contradiction, and
+      // the reason this note belongs here and not only on the project page.
+      // Only an explicit `false` counts; an API older than the field omits it.
+      //
+      // Says "no usable cached schema", not "the rows are gone": the API
+      // answers this per data source AND per warehouse configuration, so a
+      // configuration change reads as a miss while the old rows still exist
+      // and the editor can still show them.
       if (status?.cached === false) {
         return (
           <Group gap="xs" wrap="nowrap">
-            <Badge color="yellow" variant="light" size="sm">Ready, cache gone</Badge>
+            <Badge color="yellow" variant="light" size="sm">Ready, no usable cache</Badge>
             <Text size="xs" c="orange">
-              No cached table schemas remain — they were cleared or expired. Re-index to rebuild them.
+              No cached schema matches this data source&apos;s current configuration — it expired, was
+              cleared, or the configuration changed. Re-index to rebuild it.
             </Text>
           </Group>
         );
