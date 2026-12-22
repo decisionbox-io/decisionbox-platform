@@ -1655,13 +1655,13 @@ func TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty(t *te
 	}
 }
 
-// TestKubernetesRunner_PodErrorMessage_KubeletDiagnosisBeatsALogTail is the
-// case the termination-message policy creates and nearly broke: an OOM-killed
-// agent is SIGKILLed mid-write, so it cannot log the kill — but it has logged
-// plenty BEFORE it, and the kubelet attaches that as the termination message.
-// Parsing it returns an unrelated earlier line, or a bare SIGKILL, and loses
-// the one word that tells an operator to raise the memory limit.
-func TestKubernetesRunner_PodErrorMessage_KubeletDiagnosisBeatsALogTail(t *testing.T) {
+// TestKubernetesRunner_PodErrorMessage_AKillBeatsALogTail is the case the
+// termination-message policy creates and nearly broke: an OOM-killed agent is
+// SIGKILLed mid-write, so it cannot log the kill — but it has logged plenty
+// BEFORE it, and the kubelet attaches that as the termination message. Parsing
+// it returns an unrelated earlier line, or a bare SIGKILL, and loses the one
+// word that tells an operator to raise the memory limit.
+func TestKubernetesRunner_PodErrorMessage_AKillBeatsALogTail(t *testing.T) {
 	// A log tail that reads plausibly and explains nothing. If the tail won,
 	// the run would be recorded as having failed on a timed-out query.
 	stubPodLogTail(t, `{"level":"error","error":"query timed out after 30s"}`, nil)
@@ -1685,6 +1685,41 @@ func TestKubernetesRunner_PodErrorMessage_KubeletDiagnosisBeatsALogTail(t *testi
 
 	if got := r.getPodErrorMessage(context.Background(), "discovery-run-oom"); got != "Container exited with code 137: OOMKilled" {
 		t.Errorf("error = %q, want the kubelet's own diagnosis", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_StartupFailureKeepsTheRuntimeMessage is
+// the limit on that rule. A container that never ran has no log to show, and
+// the kubelet's message carries the runtime's own diagnosis — "exec format
+// error" on a wrong-architecture image, a permission error on the entrypoint.
+// Answering ContainerCannotRun with the category alone would drop the only
+// sentence that says what to change.
+func TestKubernetesRunner_PodErrorMessage_StartupFailureKeepsTheRuntimeMessage(t *testing.T) {
+	for _, reason := range []string{"ContainerCannotRun", "StartError"} {
+		t.Run(reason, func(t *testing.T) {
+			r := newFakeK8sRunner()
+			r.client = fake.NewClientset(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pod-" + reason,
+					Namespace: "test-ns",
+					Labels:    map[string]string{"job-name": "discovery-run-" + reason},
+				},
+				Status: corev1.PodStatus{
+					ContainerStatuses: []corev1.ContainerStatus{{
+						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 128,
+							Reason:   reason,
+							Message:  "failed to create task: exec format error",
+						}},
+					}},
+				},
+			})
+
+			got := r.getPodErrorMessage(context.Background(), "discovery-run-"+reason)
+			if got != "failed to create task: exec format error" {
+				t.Errorf("error = %q, want the runtime's own diagnosis", got)
+			}
+		})
 	}
 }
 
@@ -1892,6 +1927,40 @@ func TestReadTail_SurfacesAReadFailure(t *testing.T) {
 	r := io.MultiReader(strings.NewReader("INFO starting\n"), iotest.ErrReader(fmt.Errorf("connection reset")))
 	if _, err := readTail(r, errorTailBytes); err == nil {
 		t.Error("readTail swallowed a read failure")
+	}
+}
+
+// TestKubernetesRunner_TailPodLogs_BoundsAStalledRead: watchJob runs detached
+// from any request (its ctx is context.Background()) and the in-cluster client
+// sets no per-request timeout, so a stalled kubelet or log stream would block
+// the very call that is about to report the failure — leaving a crashed run
+// non-terminal. Strictly worse than a less legible message, which is why this
+// read carries its own deadline and an expiry answers "".
+func TestKubernetesRunner_TailPodLogs_BoundsAStalledRead(t *testing.T) {
+	var sawDeadline bool
+	prev := podLogTail
+	podLogTail = func(ctx context.Context, _ kubernetes.Interface, _, _ string) (string, error) {
+		_, sawDeadline = ctx.Deadline()
+		// What a stalled read looks like once the deadline fires.
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	t.Cleanup(func() { podLogTail = prev })
+
+	r := newFakeK8sRunner()
+	done := make(chan string, 1)
+	go func() { done <- r.tailPodLogs(context.Background(), "pod-stalled") }()
+
+	select {
+	case got := <-done:
+		if got != "" {
+			t.Errorf("tail = %q, want empty so the caller falls back to the exit summary", got)
+		}
+	case <-time.After(podLogTailTimeout + 10*time.Second):
+		t.Fatal("tailPodLogs did not return; the read is unbounded")
+	}
+	if !sawDeadline {
+		t.Error("the log read was given a context with no deadline")
 	}
 }
 

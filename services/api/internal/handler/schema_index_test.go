@@ -210,12 +210,26 @@ func readyProjectWithCache(t *testing.T, ci SchemaCacheInvalidator) (*SchemaInde
 		Name: "t", Domain: "gaming", Category: "match3",
 		SchemaIndexStatus:    models.SchemaIndexStatusReady,
 		SchemaIndexUpdatedAt: &now,
+		// A ready project always has a datasource, and the readiness lookup is
+		// keyed on each datasource's current config hash — so a project
+		// without one would exercise a state that cannot be ready.
+		Warehouses: []models.WarehouseConfig{{ID: "wh_primary", Provider: "postgres", Datasets: []string{"public"}}},
 	}
 	projRepo := newMockProjectRepo()
 	if err := projRepo.Create(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
 	return NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, ci, nil), p
+}
+
+// cachedUnder builds the mock's answer for one warehouse at its CURRENT
+// configuration — the only configuration a readiness answer may count.
+func cachedUnder(wh models.WarehouseConfig, at time.Time) map[string]time.Time {
+	id := wh.ID
+	if id == "" {
+		id = models.DefaultWarehouseID
+	}
+	return map[string]time.Time{id + "@" + wh.CacheHash(): at}
 }
 
 // TestSchemaIndex_GetStatus_ReportsAnEmptyCache is the defect this field
@@ -254,7 +268,8 @@ func TestSchemaIndex_GetStatus_ReportsAnEmptyCache(t *testing.T) {
 // warning on a project with nothing wrong with it.
 func TestSchemaIndex_GetStatus_ReportsACatalogOnlyCacheAsCached(t *testing.T) {
 	when := time.Date(2026, 4, 25, 10, 30, 0, 0, time.UTC)
-	h, p := readyProjectWithCache(t, &mockCacheInvalidator{lastCachedAt: when})
+	wh := models.WarehouseConfig{ID: "wh_primary", Provider: "postgres", Datasets: []string{"public"}}
+	h, p := readyProjectWithCache(t, &mockCacheInvalidator{perConfig: cachedUnder(wh, when)})
 
 	w := httptest.NewRecorder()
 	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
@@ -290,7 +305,7 @@ func TestSchemaIndex_GetStatus_NoCacheRepoIsNotAWarning(t *testing.T) {
 // indexing lifecycle — nor invent a warning about a cache that is probably
 // fine.
 func TestSchemaIndex_GetStatus_CacheLookupFailureStillServesTheStatus(t *testing.T) {
-	h, p := readyProjectWithCache(t, &mockCacheInvalidator{lastErr: errors.New("mongo is down")})
+	h, p := readyProjectWithCache(t, &mockCacheInvalidator{configErr: errors.New("mongo is down")})
 
 	w := httptest.NewRecorder()
 	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
@@ -315,26 +330,22 @@ func TestSchemaIndex_GetStatus_CacheLookupFailureStillServesTheStatus(t *testing
 func TestSchemaIndex_GetStatus_ScopesTheCacheToOneDatasource(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	fresh := time.Date(2026, 4, 25, 10, 30, 0, 0, time.UTC)
+	primary := models.WarehouseConfig{ID: "wh_primary", Provider: "postgres", Datasets: []string{"public"}}
+	secondary := models.WarehouseConfig{ID: "wh_secondary", Provider: "snowflake", Datasets: []string{"sales"}}
 	p := &models.Project{
 		Name: "t", Domain: "gaming", Category: "match3",
 		SchemaIndexStatus:    models.SchemaIndexStatusReady,
 		SchemaIndexUpdatedAt: &now,
-		Warehouses: []models.WarehouseConfig{
-			{ID: "wh_primary", Provider: "postgres"},
-			{ID: "wh_secondary", Provider: "snowflake"},
-		},
-		PrimaryWarehouseID: "wh_primary",
+		Warehouses:           []models.WarehouseConfig{primary, secondary},
+		PrimaryWarehouseID:   "wh_primary",
 	}
 	projRepo := newMockProjectRepo()
 	if err := projRepo.Create(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
-	ci := &mockCacheInvalidator{
-		// The project-wide answer is the secondary's: a recent max over an
-		// expired primary.
-		lastCachedAt:  fresh,
-		perDatasource: map[string]time.Time{"wh_secondary": fresh},
-	}
+	// Only the secondary has rows: the project-wide answer is recent, over an
+	// expired primary.
+	ci := &mockCacheInvalidator{perConfig: cachedUnder(secondary, fresh)}
 	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, ci, nil)
 
 	w := httptest.NewRecorder()
@@ -342,12 +353,11 @@ func TestSchemaIndex_GetStatus_ScopesTheCacheToOneDatasource(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d", w.Code)
 	}
-	got := decodeStatus(t, w)
-	if got.Cached {
+	if got := decodeStatus(t, w); got.Cached {
 		t.Error("cached = true for a datasource whose own rows are gone")
 	}
-	if len(ci.datasourceAsked) != 1 || ci.datasourceAsked[0] != "wh_primary" {
-		t.Errorf("asked about %v, want the warehouse the request named", ci.datasourceAsked)
+	if len(ci.configsAsked) != 1 || len(ci.configsAsked[0]) != 1 || ci.configsAsked[0][0].WarehouseID != "wh_primary" {
+		t.Errorf("asked about %v, want just the warehouse the request named", ci.configsAsked)
 	}
 
 	// The same project, asked about the datasource that still has rows.
@@ -357,11 +367,54 @@ func TestSchemaIndex_GetStatus_ScopesTheCacheToOneDatasource(t *testing.T) {
 		t.Error("cached = false for a datasource that still has cached rows")
 	}
 
-	// And with no warehouse_id: the project-wide answer, unchanged.
+	// And with no warehouse_id: the project-wide answer, which asks about
+	// every datasource at once and is still cached on the strength of one.
 	w = httptest.NewRecorder()
 	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
 	if got := decodeStatus(t, w); !got.Cached {
 		t.Error("the project-wide answer changed; it must stay the max across datasources")
+	}
+	if last := ci.configsAsked[len(ci.configsAsked)-1]; len(last) != 2 {
+		t.Errorf("project-wide lookup asked about %d datasources, want both", len(last))
+	}
+}
+
+// TestSchemaIndex_GetStatus_RowsFromAPreviousConfigurationAreNotACache is the
+// readiness question's other half. Changing a dataset list or a connection
+// moves the warehouse's config hash and deletes nothing: the status stays
+// `ready`, the old rows stay in the collection, and the agent's own read —
+// keyed on the hash — sees none of them. Counting them would report a cache
+// discovery cannot use, which is exactly the kind of lie this field exists to
+// stop telling.
+func TestSchemaIndex_GetStatus_RowsFromAPreviousConfigurationAreNotACache(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	before := models.WarehouseConfig{ID: "wh_primary", Provider: "postgres", Datasets: []string{"public"}}
+	after := models.WarehouseConfig{ID: "wh_primary", Provider: "postgres", Datasets: []string{"public", "staging"}}
+	if before.CacheHash() == after.CacheHash() {
+		t.Fatal("the two configurations hash the same; this test proves nothing")
+	}
+	p := &models.Project{
+		Name: "t", Domain: "gaming", Category: "match3",
+		SchemaIndexStatus:    models.SchemaIndexStatusReady,
+		SchemaIndexUpdatedAt: &now,
+		Warehouses:           []models.WarehouseConfig{after},
+	}
+	projRepo := newMockProjectRepo()
+	if err := projRepo.Create(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	// The only rows are the ones the PREVIOUS configuration wrote.
+	ci := &mockCacheInvalidator{perConfig: cachedUnder(before, now.Add(-time.Hour))}
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, ci, nil)
+
+	w := httptest.NewRecorder()
+	h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
+	got := decodeStatus(t, w)
+	if got.Cached {
+		t.Error("cached = true on rows written under a configuration the project has left")
+	}
+	if len(ci.configsAsked) != 1 || ci.configsAsked[0][0].ConfigHash != after.CacheHash() {
+		t.Errorf("asked about %v, want the configuration the project is on now", ci.configsAsked)
 	}
 }
 
@@ -383,27 +436,15 @@ func TestSchemaIndex_GetStatus_UnknownWarehouseIsNotAWarning(t *testing.T) {
 	if !got.Cached {
 		t.Error("cached = false for a warehouse that is not on the project; that is unanswerable, not empty")
 	}
-	if len(ci.datasourceAsked) != 0 {
-		t.Errorf("asked the cache about %v, want no lookup for an id the project does not have", ci.datasourceAsked)
+	if len(ci.configsAsked) != 0 {
+		t.Errorf("asked the cache about %v, want no lookup for an id the project does not have", ci.configsAsked)
 	}
 }
 
 // TestSchemaIndex_GetStatus_DatasourceLookupFailureStillServesTheStatus: the
 // narrow lookup is best-effort for the same reason the wide one is.
 func TestSchemaIndex_GetStatus_DatasourceLookupFailureStillServesTheStatus(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Second)
-	p := &models.Project{
-		Name: "t", Domain: "gaming", Category: "match3",
-		SchemaIndexStatus:    models.SchemaIndexStatusReady,
-		SchemaIndexUpdatedAt: &now,
-		Warehouses:           []models.WarehouseConfig{{ID: "wh_primary", Provider: "postgres"}},
-	}
-	projRepo := newMockProjectRepo()
-	if err := projRepo.Create(context.Background(), p); err != nil {
-		t.Fatal(err)
-	}
-	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil,
-		&mockCacheInvalidator{datasourceErr: errors.New("mongo is down")}, nil)
+	h, p := readyProjectWithCache(t, &mockCacheInvalidator{configErr: errors.New("mongo is down")})
 
 	w := httptest.NewRecorder()
 	h.GetStatus(w, newReq("GET", "/schema-index/status?warehouse_id=wh_primary", p.ID, ""))
@@ -835,9 +876,9 @@ type mockCacheInvalidator struct {
 	err                   error
 	lastCachedAt          time.Time
 	lastErr               error
-	perDatasource         map[string]time.Time // what DatasourceCachedAt answers, by warehouse id
-	datasourceErr         error
-	datasourceAsked       []string // captures the warehouse ids DatasourceCachedAt was asked about
+	perConfig             map[string]time.Time           // what CachedAtForConfigs answers, by "<warehouse id>@<config hash>"
+	configErr             error                          //
+	configsAsked          [][]database.WarehouseCacheKey // captures every key set CachedAtForConfigs was asked about
 	tables                []string
 	tablesErr             error
 	listTablesWarehouseID string // captures the warehouse id ListTables was scoped to
@@ -852,9 +893,19 @@ func (m *mockCacheInvalidator) LastCachedAt(_ context.Context, _ string) (time.T
 	return m.lastCachedAt, m.lastErr
 }
 
-func (m *mockCacheInvalidator) DatasourceCachedAt(_ context.Context, _, warehouseID string) (time.Time, error) {
-	m.datasourceAsked = append(m.datasourceAsked, warehouseID)
-	return m.perDatasource[warehouseID], m.datasourceErr
+func (m *mockCacheInvalidator) CachedAtForConfigs(_ context.Context, _ string, keys []database.WarehouseCacheKey) (time.Time, error) {
+	m.configsAsked = append(m.configsAsked, keys)
+	if m.configErr != nil {
+		return time.Time{}, m.configErr
+	}
+	// The repository answers with the most recent match across the key set.
+	var newest time.Time
+	for _, k := range keys {
+		if at, ok := m.perConfig[k.WarehouseID+"@"+k.ConfigHash]; ok && at.After(newest) {
+			newest = at
+		}
+	}
+	return newest, nil
 }
 
 func (m *mockCacheInvalidator) ListTables(_ context.Context, _, warehouseID string) ([]string, error) {

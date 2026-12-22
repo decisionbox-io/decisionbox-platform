@@ -84,12 +84,15 @@ type IndexCanceller interface {
 type SchemaCacheInvalidator interface {
 	Invalidate(ctx context.Context, projectID string) error
 	LastCachedAt(ctx context.Context, projectID string) (time.Time, error)
-	// DatasourceCachedAt answers the same question for ONE of the project's
-	// warehouses. /status needs it because the dashboard asks that question on
-	// a per-datasource surface: on a multi-warehouse project indexed at
-	// different times, the project-wide max stays recent while the datasource
-	// on screen has nothing left.
-	DatasourceCachedAt(ctx context.Context, projectID, warehouseID string) (time.Time, error)
+	// CachedAtForConfigs answers /status's readiness question: has this
+	// project — or one named datasource of it — got cached rows written under
+	// the configuration it is on NOW. Both halves matter. The datasource,
+	// because the dashboard asks on a per-datasource surface and a
+	// multi-warehouse project's project-wide maximum hides a datasource whose
+	// own rows have gone. The configuration, because changing a dataset list
+	// or a connection moves the config hash and deletes nothing, so the rows
+	// left behind are rows the agent's own read will not see.
+	CachedAtForConfigs(ctx context.Context, projectID string, keys []database.WarehouseCacheKey) (time.Time, error)
 	ListTables(ctx context.Context, projectID, warehouseID string) ([]string, error)
 }
 
@@ -426,8 +429,9 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// cachedAt answers when this request's subject was last cached, and whether
-// the question could be answered at all.
+// cachedAt answers when this request's subject was last cached under the
+// configuration it is on now, and whether the question could be answered at
+// all.
 //
 // The subject is the project, or — with `?warehouse_id=` — one of its
 // datasources. The caller that needs the narrow answer is the per-datasource
@@ -436,24 +440,45 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 // maximum let a datasource whose own rows had expired keep showing a green
 // Ready and a historical table count while its schema editor was empty.
 //
+// Scoped to the current configuration in both cases. Rows written under a
+// previous warehouse config survive a dataset-list or connection change — the
+// status stays `ready`, nothing deletes them, and the agent's own read, keyed
+// on the config hash, sees none of them. Counting those rows would report a
+// cache discovery cannot use.
+//
 // An id that is not on the project is not an error here. This endpoint is
 // polled, and failing the whole status — the lifecycle view the dashboard has
 // no other source for — over one query parameter would cost more than the
 // parameter is worth. It is reported as unanswerable, which is the
 // no-warning answer.
 func (h *SchemaIndexHandler) cachedAt(ctx context.Context, p *models.Project, projectID, whID string) (time.Time, bool) {
-	var last time.Time
-	var err error
+	var keys []database.WarehouseCacheKey
 	if whID == "" {
-		last, err = h.cacheRepo.LastCachedAt(ctx, projectID)
-	} else if _, ok := p.WarehouseByID(whID); !ok {
-		apilog.WithFields(apilog.Fields{
-			"project_id": projectID, "warehouse_id": whID,
-		}).Warn("schema-index: status asked about a warehouse that is not on the project; serving status without the cache state")
-		return time.Time{}, false
+		for _, wh := range p.EffectiveWarehouses() {
+			id := wh.ID
+			if id == "" {
+				id = models.DefaultWarehouseID
+			}
+			keys = append(keys, database.WarehouseCacheKey{WarehouseID: id, ConfigHash: wh.CacheHash()})
+		}
+		if len(keys) == 0 {
+			// No datasource at all: nothing can be cached, and nothing is
+			// wrong. A project in that state has never been indexed either,
+			// so its status is not `ready` and the dashboard reads neither.
+			return time.Time{}, false
+		}
 	} else {
-		last, err = h.cacheRepo.DatasourceCachedAt(ctx, projectID, whID)
+		wh, ok := p.WarehouseByID(whID)
+		if !ok {
+			apilog.WithFields(apilog.Fields{
+				"project_id": projectID, "warehouse_id": whID,
+			}).Warn("schema-index: status asked about a warehouse that is not on the project; serving status without the cache state")
+			return time.Time{}, false
+		}
+		keys = []database.WarehouseCacheKey{{WarehouseID: whID, ConfigHash: wh.CacheHash()}}
 	}
+
+	last, err := h.cacheRepo.CachedAtForConfigs(ctx, projectID, keys)
 	if err != nil {
 		// Best-effort, like the progress lookup: a status request that fails
 		// outright costs the dashboard its only view of the indexing

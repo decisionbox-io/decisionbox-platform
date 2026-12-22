@@ -727,21 +727,24 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 		}
 		term := cs.State.Terminated
 
-		// 1. A reason the kubelet actually diagnosed. OOMKilled,
-		// DeadlineExceeded, ContainerCannotRun — the kubelet knows something
-		// the container could not say, because in each case it is what ended
-		// it, and the log tail then shows what the agent was doing rather than
-		// why it stopped. An OOM kill in particular arrives WITH a log tail
-		// under the policy below (the process is SIGKILLed, so the tail is
-		// whatever it had already written), and parsing that tail returns an
-		// unrelated earlier line or a bare SIGKILL — losing the one word that
-		// tells an operator to raise the memory limit.
+		// 1. A kill the kubelet performed. The container was running and
+		// something outside it stopped it, so its own output describes what it
+		// was doing, not why it stopped — and the reason is the only record of
+		// the kill. An OOM kill is the case that matters: the agent is
+		// SIGKILLed mid-write, so it never logs the kill, but it has logged
+		// plenty before it and the policy below attaches THAT as the
+		// termination message. Parsing it returns an unrelated earlier line or
+		// a bare SIGKILL, losing the one word that tells an operator to raise
+		// the memory limit.
 		//
-		// `Error` is the exception and the reason this check is a filter
-		// rather than a precedence rule: Kubernetes sets it for EVERY non-zero
-		// exit, so it diagnoses nothing and must defer to the container's own
-		// output.
-		if diagnosedByKubelet(term.Reason) {
+		// An allow-list, not "anything but Error". A container that never ran
+		// (ContainerCannotRun, StartError) carries the runtime's own
+		// diagnosis in its message — "exec format error", "permission
+		// denied" — and has no log at all, so for those the message is the
+		// answer and the sources below handle them. `Error` is excluded too,
+		// and is why a precedence rule would be wrong: Kubernetes sets it for
+		// every non-zero exit, so it diagnoses nothing.
+		if killedByKubelet(term.Reason) {
 			return containerExitSummary(term)
 		}
 
@@ -771,6 +774,11 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 			// text. The recovered message is returned to the caller and lands
 			// on the run, where it belongs; the log gets the fact that a
 			// recovery was needed, which is the part an operator acts on.
+			//
+			// The returned message is NOT redacted, here or in the Docker and
+			// subprocess runners that share extractErrorMessage — tracked as
+			// #677, because deciding what to redact changes what every failed
+			// run records in every mode.
 			apilog.WithFields(apilog.Fields{
 				"job": jobName, "pod": pod.Name, "exit_code": term.ExitCode,
 			}).Warn("Agent pod exited non-zero with no termination message; recovered its reason from the pod log")
@@ -783,16 +791,20 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 	return ""
 }
 
-// diagnosedByKubelet reports whether a container's terminated reason says
-// something the container's own output cannot. Every non-zero exit gets
-// `Error`, and a container that exited 0 gets `Completed`, so neither is a
-// diagnosis; everything else the kubelet writes there names how it ended.
-func diagnosedByKubelet(reason string) bool {
+// killedByKubelet reports whether this terminated reason names a kill of a
+// RUNNING container — the case where the container's own output cannot explain
+// its end and the reason is the whole diagnosis.
+//
+// Deliberately a short allow-list. A reason outside it is either generic
+// (`Error`, which every non-zero exit gets) or a container that never started,
+// whose message carries the runtime's own diagnosis; both are better served by
+// the container's output than by the word.
+func killedByKubelet(reason string) bool {
 	switch reason {
-	case "", "Error", "Completed":
-		return false
-	default:
+	case "OOMKilled", "DeadlineExceeded", "Evicted":
 		return true
+	default:
+		return false
 	}
 }
 
@@ -858,6 +870,11 @@ func readTail(r io.Reader, max int) (string, error) {
 // stays cheap on a pod that logged for hours.
 const podLogTailLines = 200
 
+// podLogTailTimeout bounds the diagnostic log read. Generous for a 200-line
+// fetch and short enough that a stalled read cannot hold up the failure
+// report that depends on it.
+const podLogTailTimeout = 15 * time.Second
+
 // tailPodLogs returns the tail of a pod's log, capped at errorTailBytes and
 // trimmed to whole lines, or "" when it cannot be read.
 //
@@ -865,6 +882,16 @@ const podLogTailLines = 200
 // RunSync returns it to the caller. This one feeds an error message, so it is
 // bounded on both axes.
 func (r *KubernetesRunner) tailPodLogs(ctx context.Context, podName string) string {
+	// Its own deadline, because the caller's may be context.Background():
+	// watchJob runs detached from any request, and the in-cluster client sets
+	// no per-request timeout. A kubelet or log stream that stalls would then
+	// block here for ever, and the caller is the path that reports the
+	// failure — so a log we cannot read would leave a crashed run
+	// non-terminal, which is strictly worse than the failure being less
+	// legible. The exit summary is always available as the answer.
+	ctx, cancel := context.WithTimeout(ctx, podLogTailTimeout)
+	defer cancel()
+
 	out, err := podLogTail(ctx, r.client, r.config.Namespace, podName)
 	if err != nil {
 		apilog.WithFields(apilog.Fields{
