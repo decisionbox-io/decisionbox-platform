@@ -825,16 +825,37 @@ func TestKubernetesRunner_JobFailureMessage_AppliesTheSameRuleEverywhere(t *test
 		},
 	}
 
+	// The interim condition the controller publishes BEFORE the terminal one.
+	// Status.Failed moves before either, so a poll can land in that window.
+	failureTargetJob := func(reason, message string) *batchv1.Job {
+		j := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "test-ns"}}
+		j.Status.Conditions = []batchv1.JobCondition{{
+			Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue,
+			Reason: reason, Message: message,
+		}}
+		j.Status.Failed = 1
+		return j
+	}
+
 	cases := []struct {
-		name    string
-		job     *batchv1.Job
-		want    string
-		wantWhy string
+		name string
+		job  *batchv1.Job
+		want string
 	}{
 		{
 			name: "a deadline kill is the Job's to report",
 			job:  failedJob("DeadlineExceeded", "Job was active longer than specified deadline"),
 			want: "K8s Job failed (DeadlineExceeded): Job was active longer than specified deadline",
+		},
+		{
+			name: "a kill named only on the interim FailureTarget condition still wins",
+			job:  failureTargetJob("DeadlineExceeded", "Job was active longer than specified deadline"),
+			want: "K8s Job failed (DeadlineExceeded): Job was active longer than specified deadline",
+		},
+		{
+			name: "an interim condition with no kill reason says only that a failure is coming",
+			job:  failureTargetJob("BackoffLimitExceeded", "Job has reached the specified backoff limit"),
+			want: "query timed out after 30s",
 		},
 		{
 			name: "an ordinary failure defers to the pod",

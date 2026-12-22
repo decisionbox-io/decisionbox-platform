@@ -723,22 +723,41 @@ func (r *KubernetesRunner) jobFailureMessage(ctx context.Context, job *batchv1.J
 	if job == nil {
 		return ""
 	}
+
+	// A kill named on EITHER condition. The controller publishes
+	// JobFailureTarget first and the terminal JobFailed after it, and every
+	// caller here polls Status.Failed — which the pod's own termination moves
+	// before either — so there is a window in which the authoritative reason
+	// exists only on the interim condition. Looking at JobFailed alone let a
+	// poll land in that window, fall through to the pod, and record an
+	// unrelated earlier application error for a deadline kill.
 	for _, cond := range job.Status.Conditions {
-		if cond.Type != batchv1.JobFailed || cond.Status != corev1.ConditionTrue {
+		if cond.Status != corev1.ConditionTrue {
+			continue
+		}
+		if cond.Type != batchv1.JobFailed && cond.Type != batchv1.JobFailureTarget {
 			continue
 		}
 		if namesAKill(cond.Reason) {
 			return jobConditionMessage(cond)
 		}
-		if podErr := r.getPodErrorMessage(ctx, job.Name); podErr != "" {
-			return podErr
-		}
-		return jobConditionMessage(cond)
 	}
-	// Failed pods without a terminal Job condition yet — the controller marks
-	// the condition asynchronously, and the synchronous runners poll
-	// Status.Failed, which moves first.
-	return r.getPodErrorMessage(ctx, job.Name)
+
+	// Otherwise the pod's own account, which is the point of reading it.
+	if podErr := r.getPodErrorMessage(ctx, job.Name); podErr != "" {
+		return podErr
+	}
+
+	// Then the terminal condition's own wording, when there is one.
+	// Deliberately not JobFailureTarget's: an interim condition with no kill
+	// reason says only that a failure is coming, and the terminal condition
+	// that follows will say it better.
+	for _, cond := range job.Status.Conditions {
+		if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+			return jobConditionMessage(cond)
+		}
+	}
+	return ""
 }
 
 // jobConditionMessage renders a Job's own failure condition.
