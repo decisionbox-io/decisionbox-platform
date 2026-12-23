@@ -344,3 +344,93 @@ func TestInteg_SchemaCache_IdleTTLSettledBy(t *testing.T) {
 		t.Fatalf("EnsureIndexes back at the default: %v", err)
 	}
 }
+
+// The acceptance criterion itself, observed rather than inferred: MongoDB
+// deletes the cache of a datasource nothing has used, and spares the one a run
+// touched. Everything else in this file checks the index DEFINITION and the
+// stamping; this is the only test that waits for the reaper to run and looks
+// at what it did.
+//
+// The TTL monitor wakes once a minute by default, which is most of a minute of
+// nothing. ttlMonitorSleepSecs cuts that to a second where the server lets us
+// set it, and the poll below tolerates either.
+func TestInteg_SchemaCache_ReaperTakesTheIdleDatasourceAndSparesTheUsedOne(t *testing.T) {
+	ctx := context.Background()
+	col := testDB.Collection(retentionTestCollection)
+	const project = "proj-reaper-integ"
+
+	admin := col.Database().Client().Database("admin")
+	if err := admin.RunCommand(ctx, bson.D{
+		{Key: "setParameter", Value: 1}, {Key: "ttlMonitorSleepSecs", Value: 1},
+	}).Err(); err != nil {
+		t.Logf("could not speed up the TTL monitor (%v); falling back to its default minute", err)
+	} else {
+		t.Cleanup(func() {
+			_ = admin.RunCommand(ctx, bson.D{
+				{Key: "setParameter", Value: 1}, {Key: "ttlMonitorSleepSecs", Value: 60},
+			}).Err()
+		})
+	}
+
+	t.Cleanup(func() {
+		if _, err := col.DeleteMany(ctx, bson.M{"project_id": project}); err != nil {
+			t.Logf("cleanup: %v", err)
+		}
+	})
+
+	// An hour's retention, and both datasources last used two hours ago: as
+	// things stand the reaper is entitled to take all of it.
+	t.Setenv(schemaCacheIdleRetentionEnv, "1h")
+	repo := NewSchemaCacheRepository(testDB)
+	if err := repo.EnsureIndexes(ctx); err != nil {
+		t.Fatalf("EnsureIndexes at 1h: %v", err)
+	}
+	t.Cleanup(func() {
+		t.Setenv(schemaCacheIdleRetentionEnv, "")
+		if err := NewSchemaCacheRepository(testDB).EnsureIndexes(ctx); err != nil {
+			t.Logf("restore the default retention: %v", err)
+		}
+	})
+
+	idle := time.Now().UTC().Add(-2 * time.Hour)
+	if _, err := col.InsertMany(ctx, []interface{}{
+		bson.M{"project_id": project, "warehouse_id": "used", "warehouse_hash": "h", "schema_key": "dbo.orders", "cached_at": idle, "last_used_at": idle},
+		bson.M{"project_id": project, "warehouse_id": "used", "warehouse_hash": "h", "entry_kind": "catalog", "refs": bson.A{"sessions"}, "cached_at": idle, "last_used_at": idle},
+		bson.M{"project_id": project, "warehouse_id": "idle", "warehouse_hash": "h", "schema_key": "dbo.events", "cached_at": idle, "last_used_at": idle},
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// A run needs the first datasource. This is the whole mechanism: the API
+	// owns the index, the agent owns the write, and the only thing standing
+	// between this datasource and the reaper is that stamp moving.
+	if _, err := col.UpdateMany(ctx,
+		bson.M{"project_id": project, "warehouse_id": "used", "warehouse_hash": "h"},
+		bson.M{"$set": bson.M{"last_used_at": time.Now().UTC()}},
+	); err != nil {
+		t.Fatalf("touch the used datasource: %v", err)
+	}
+
+	count := func(datasource string) int64 {
+		t.Helper()
+		n, err := col.CountDocuments(ctx, bson.M{"project_id": project, "warehouse_id": datasource})
+		if err != nil {
+			t.Fatalf("count %s: %v", datasource, err)
+		}
+		return n
+	}
+
+	deadline := time.Now().Add(90 * time.Second)
+	for count("idle") > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Second)
+	}
+
+	if n := count("idle"); n != 0 {
+		t.Errorf("the untouched datasource still has %d rows — nothing was reaped", n)
+	}
+	// Both of them: the tables AND the catalog row, which is the half a
+	// filtered touch would have left behind for the reaper.
+	if n := count("used"); n != 2 {
+		t.Errorf("the touched datasource has %d rows, want 2 — its cache was reaped under a run that was using it", n)
+	}
+}
