@@ -1250,7 +1250,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	if dc != nil {
 		// The routing cards, which are a function of dc alone. The curated
 		// correlations appended with them are resolved later and are not here.
-		fixedParts.Datasources = buildDatasourcesPromptSection(dc, correlationGuidance{})
+		fixedParts.Datasources = renderDatasourcesPromptSection(dc, correlationGuidance{}, partialAreaIDs(analysisAreas, focus.areas))
 	}
 
 	// The ledger is read first, then the rest of the prior-knowledge block is
@@ -1326,7 +1326,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		if correlatable(dc) {
 			guidance = o.curatedCorrelations(ctx, dc)
 		}
-		explorationPrompt += buildDatasourcesPromptSection(dc, guidance)
+		explorationPrompt += renderDatasourcesPromptSection(dc, guidance, partialAreaIDs(analysisAreas, focus.areas))
 		o.logCorrelationContract(dc, guidance)
 	}
 

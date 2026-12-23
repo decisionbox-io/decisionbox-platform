@@ -275,6 +275,8 @@ func TestRunDiscovery_ExplorationUsesTheFocus(t *testing.T) {
 		"areasDesc := focus.desc",
 		"Datasets: datasetsStr, AreasDesc: areasDesc,",
 		`strings.ReplaceAll(explorationPrompt, "{{ANALYSIS_AREAS}}", areasDesc)`,
+		"renderDatasourcesPromptSection(dc, guidance, partialAreaIDs(analysisAreas, focus.areas))",
+		"renderDatasourcesPromptSection(dc, correlationGuidance{}, partialAreaIDs(analysisAreas, focus.areas))",
 		"o.previousContextFrame(projectCtx, prevRecs, feedbackSummaries, lrc, focus.areas)",
 		"o.areaNamesCSV(focus.areas)",
 	} {
