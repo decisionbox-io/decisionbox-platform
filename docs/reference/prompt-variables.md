@@ -13,7 +13,7 @@ Template variables in prompt files use the `{{VARIABLE_NAME}}` syntax. The agent
 | `{{FILTER}}` | `exploration.md` | SQL WHERE clause | SQL fragment |
 | `{{FILTER_CONTEXT}}` | `exploration.md` | Human-readable filter description | Text |
 | `{{FILTER_RULE}}` | `exploration.md` | SQL construction rule for the filter | Text |
-| `{{ANALYSIS_AREAS}}` | `exploration.md` | List of analysis areas with descriptions | Multi-line text |
+| `{{ANALYSIS_AREAS}}` | `exploration.md` | List of analysis areas with descriptions; on a run of selected areas, only those, with each one's brief | Multi-line text |
 | `{{DIALECT}}` | `base_context.md`, `exploration.md`, `analysis_*.md`, `recommendations.md` | Warehouse SQL dialect name returned by `provider.SQLDialect()` (e.g. `"BigQuery Standard SQL"`, `"Microsoft SQL Server T-SQL …"`, `"PostgreSQL …"`). | Plain text |
 | `{{REF:tablename}}` | any prompt | Dialect-correct fully-qualified table reference produced by `provider.QuoteRef(refDataset, "tablename")` — e.g. `` `events_prod`.`sessions` `` on BigQuery, `[dbo].[sessions]` on SQL Server, `"public"."sessions"` on PostgreSQL. The identifier must match `[A-Za-z_][A-Za-z0-9_]*`; placeholders that don't match (empty name, embedded dot, leading digit) are passed through unchanged so a malformed marker is visible in the rendered prompt. | Plain text |
 | `{{TOTAL_QUERIES}}` | `analysis_*.md` | Count of relevant exploration queries | Integer |
@@ -213,6 +213,8 @@ Formatted list of all analysis areas the agent should explore.
 - Level Difficulty: Difficulty spikes and frustration points
 - Booster Usage: Power-up usage patterns and purchase opportunities
 ```
+
+On a run of selected areas (`areas` on the discover request, `--areas` on the agent), the list holds only the selected areas, followed by a line saying the run covers only them and should spend its exploration steps on them. Each selected area's keywords and its own analysis prompt follow as a quoted brief, so exploration knows which tables and fields the area needs: `{{DATASET}}` in the brief is filled in, `{{TOTAL_QUERIES}}` and `{{QUERY_RESULTS}}` say they are filled in once exploration has finished, and the model is told not to follow the brief's output format. The briefs share a fixed size limit (16,000 characters), so a brief that does not fit keeps its opening and says the rest was left out. A selection that matches no area, or matches every area, renders the full list as above.
 
 ### {{TOTAL_QUERIES}}
 

@@ -234,6 +234,15 @@ func (o *Orchestrator) buildGroupedCatalog(dc *datasourceContext, keywords []str
 // renders nothing at all, and the section is byte-for-byte the one every
 // existing project receives.
 func buildDatasourcesPromptSection(dc *datasourceContext, guidance correlationGuidance) string {
+	return renderDatasourcesPromptSection(dc, guidance, nil)
+}
+
+// renderDatasourcesPromptSection is buildDatasourcesPromptSection with an
+// optional area filter. only nil lists every enabled area of each
+// datasource's pack, which is what a full run has always rendered. A partial
+// run passes the selected area ids, so the section does not name an area the
+// run was told to leave alone.
+func renderDatasourcesPromptSection(dc *datasourceContext, guidance correlationGuidance, only map[string]struct{}) string {
 	mixed := runHasNonSQLDatasource(dc)
 	var b strings.Builder
 	b.WriteString("\n\n## Datasources (multi-warehouse)\n\n")
@@ -260,7 +269,7 @@ func buildDatasourcesPromptSection(dc *datasourceContext, guidance correlationGu
 				fmt.Fprintf(&b, "  - Key metrics: %s\n", strings.Join(d.card.KeyMetrics, ", "))
 			}
 		}
-		if areas := datasourceFocusAreas(d.prompts); areas != "" {
+		if areas := datasourceFocusAreas(d.prompts, only); areas != "" {
 			fmt.Fprintf(&b, "  - Focus areas (this datasource's domain pack): %s\n", areas)
 		}
 		// The datasource's own request format, under its own entry: on a
@@ -577,17 +586,35 @@ func writeDatasourceHeadline(b *strings.Builder, d datasourceDescriptor, named b
 // datasource's own domain-pack prompts, so the agent knows what THIS
 // datasource is meant to surface. Empty when the datasource has no
 // per-warehouse prompts (it then inherits the project-level areas).
-func datasourceFocusAreas(prompts *models.ProjectPrompts) string {
+func datasourceFocusAreas(prompts *models.ProjectPrompts, only map[string]struct{}) string {
 	if prompts == nil || len(prompts.AnalysisAreas) == 0 {
 		return ""
 	}
 	names := make([]string, 0, len(prompts.AnalysisAreas))
-	for _, a := range prompts.AnalysisAreas {
+	for id, a := range prompts.AnalysisAreas {
+		if only != nil {
+			if _, ok := only[id]; !ok {
+				continue
+			}
+		}
 		if a.Enabled && a.Name != "" {
 			names = append(names, a.Name)
 		}
 	}
 	return strings.Join(names, ", ")
+}
+
+// partialAreaIDs is the filter a partial run applies to each datasource's
+// focus areas. A full run returns nil, which leaves those lists unchanged.
+func partialAreaIDs(all, focus []AnalysisArea) map[string]struct{} {
+	if len(focus) == 0 || len(focus) == len(all) {
+		return nil
+	}
+	only := make(map[string]struct{}, len(focus))
+	for _, a := range focus {
+		only[a.ID] = struct{}{}
+	}
+	return only
 }
 
 // buildValidationRouting builds one verifier WarehouseInfo + Executor per

@@ -53,7 +53,7 @@ func TestOrderWarehousesPrimaryFirst(t *testing.T) {
 }
 
 func TestDatasourceFocusAreas(t *testing.T) {
-	if datasourceFocusAreas(nil) != "" {
+	if datasourceFocusAreas(nil, nil) != "" {
 		t.Error("nil prompts → empty")
 	}
 	p := &models.ProjectPrompts{AnalysisAreas: map[string]models.AnalysisAreaConfig{
@@ -61,12 +61,41 @@ func TestDatasourceFocusAreas(t *testing.T) {
 		"b": {Name: "Disabled Area", Enabled: false},
 		"c": {Name: "", Enabled: true},
 	}}
-	got := datasourceFocusAreas(p)
+	got := datasourceFocusAreas(p, nil)
 	if !strings.Contains(got, "Catalog Performance") {
 		t.Errorf("enabled area missing: %q", got)
 	}
 	if strings.Contains(got, "Disabled Area") {
 		t.Errorf("disabled area leaked: %q", got)
+	}
+}
+
+func TestPartialRun_DatasourcesSectionOmitsUnselectedAreas(t *testing.T) {
+	dc := &datasourceContext{descriptors: []datasourceDescriptor{
+		{id: "default", label: "Sales", provider: "postgres", tableCount: 2},
+		{
+			id: "wh_catalog", label: "Catalog", provider: "oracle", tableCount: 3,
+			prompts: &models.ProjectPrompts{AnalysisAreas: map[string]models.AnalysisAreaConfig{
+				"genre":  {Name: "Genre Performance", Enabled: true},
+				"stock":  {Name: "Stock Cover", Enabled: true},
+				"hidden": {Name: "Disabled Area", Enabled: false},
+			}},
+		},
+	}}
+	all := []AnalysisArea{{ID: "genre", Name: "Genre Performance"}, {ID: "stock", Name: "Stock Cover"}}
+	focus := []AnalysisArea{{ID: "stock", Name: "Stock Cover"}}
+
+	full := renderDatasourcesPromptSection(dc, correlationGuidance{}, partialAreaIDs(all, all))
+	if !strings.Contains(full, "Genre Performance") || !strings.Contains(full, "Stock Cover") {
+		t.Errorf("full run dropped a focus area:\n%s", full)
+	}
+
+	partial := renderDatasourcesPromptSection(dc, correlationGuidance{}, partialAreaIDs(all, focus))
+	if !strings.Contains(partial, "Stock Cover") {
+		t.Errorf("partial run lost the selected focus area:\n%s", partial)
+	}
+	if strings.Contains(partial, "Genre Performance") || strings.Contains(partial, "Disabled Area") {
+		t.Errorf("partial run still names an area it is not analysing:\n%s", partial)
 	}
 }
 
