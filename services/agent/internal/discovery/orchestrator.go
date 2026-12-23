@@ -1140,7 +1140,18 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// the SchemaProvider wired below. This is the architectural change
 	// that bounds prompt growth (full discussion in
 	// docs/architecture/agent-on-demand-schema.md).
-	keywords := o.collectAreaKeywords(analysisAreas)
+	//
+	// A partial run explores for its selected areas only — see
+	// focusExploration — so the catalog's keyword hints come from those
+	// areas, not from the ones the run will never analyse.
+	focus := o.focusExploration(analysisAreas, opts.SelectedAreas, prompts.AnalysisAreas, datasetsStr)
+	if len(focus.areas) != len(analysisAreas) {
+		applog.WithFields(applog.Fields{
+			"requested": opts.SelectedAreas,
+			"matched":   len(focus.areas),
+		}).Info("Partial run — exploration focused on the selected areas")
+	}
+	keywords := o.collectAreaKeywords(focus.areas)
 
 	// Multi-warehouse (multi-hop) discovery: when the run wires more than
 	// one datasource, build a per-datasource execution context — one
@@ -1187,7 +1198,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		pj, _ := json.MarshalIndent(o.profile, "", "  ")
 		profileStr = string(pj)
 	}
-	areasDesc := o.buildAnalysisAreasDescription(analysisAreas)
+	areasDesc := focus.desc
 
 	// Prepare base context (shared across all prompts — substituted once).
 	// {{LANGUAGE}} resolves to the project's configured output language;
@@ -1248,8 +1259,12 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// feedback, the earlier recommendations and the open-thread queue are all
 	// in the same block, and a findings budget that does not know what they
 	// cost is sized against room they have already taken.
+	//
+	// The saturation reading names the run's own areas: on a partial run,
+	// listing the unselected ones as "open ground" would send exploration
+	// to areas this run does not analyse.
 	lrc := o.loadLedgerReadContext(ctx)
-	frame := o.previousContextFrame(projectCtx, prevRecs, feedbackSummaries, lrc, analysisAreas)
+	frame := o.previousContextFrame(projectCtx, prevRecs, feedbackSummaries, lrc, focus.areas)
 	fixedParts.PriorHistory = frame.cost()
 	o.fitPriorFindings(lrc, o.fixedPromptTokens(ctx, fixedParts), o.priorContextRoom(ctx, fixedParts))
 
@@ -1325,7 +1340,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// Inject project knowledge sources (no-op if no enterprise plugin loaded
 	// or no sources indexed). Query phrased to surface broad domain context
 	// useful for any exploration step.
-	knowledgeQuery := fmt.Sprintf("data exploration for %s; analysis areas: %s", datasetsStr, o.areaNamesCSV(analysisAreas))
+	knowledgeQuery := fmt.Sprintf("data exploration for %s; analysis areas: %s", datasetsStr, o.areaNamesCSV(focus.areas))
 	explorationPrompt = o.injectKnowledgeSources(ctx, explorationPrompt, knowledgeQuery, knowledgeTopKExploration, llmlayer.LayerExploration, o.baseContextFindingIDs)
 
 	// Phase 3: Autonomous exploration
