@@ -227,19 +227,29 @@ func (s *turnStore) Finalize(ctx context.Context, fin TurnFinal) error {
 	return nil
 }
 
-// SweepOrphans marks any still-running turn as failed. Called on startup and
-// graceful shutdown so a turn stranded by a pod restart reaches a terminal
-// status with its partial transcript preserved — the same semantics a dead
-// discovery run gets. Returns the number of turns swept.
+// SweepOrphans marks any still-running turn this process was executing as
+// failed. Called on startup and graceful shutdown so a turn stranded by a
+// pod restart reaches a terminal status with its partial transcript
+// preserved — the same semantics a dead discovery run gets. Returns the
+// number of turns swept.
 //
-// NOTE: this sweeps ALL running turns, which is correct for the single-replica
-// deployment ask-serve runs in for Phase 1 (helm askServe.replicaCount: 1). A
-// multi-replica deployment would need per-turn ownership/lease so one pod's
-// boot doesn't fail another pod's live turns; that hardening is tracked as a
-// follow-up and is why the chart documents single-replica for now.
+// Turns the API runs itself (executor AskTurnExecutorAPI) are left alone:
+// they share this collection, and this process restarting does not stop
+// them. Their later finish only updates a running record, so sweeping them
+// would drop the answer.
+//
+// NOTE: among the turns this process runs, the sweep still covers every
+// running one. That is correct for the single-replica deployment ask-serve
+// runs in for Phase 1 (helm askServe.replicaCount: 1). A multi-replica
+// deployment would need a per-turn lease so one pod's boot doesn't fail
+// another pod's live turns; that hardening is tracked as a follow-up and is
+// why the chart documents single-replica for now.
 func (s *turnStore) SweepOrphans(ctx context.Context) (int, error) {
 	res, err := s.turns.UpdateMany(ctx,
-		bson.M{"status": commonmodels.AskTurnStatusRunning},
+		bson.M{
+			"status":   commonmodels.AskTurnStatusRunning,
+			"executor": bson.M{"$ne": commonmodels.AskTurnExecutorAPI},
+		},
 		bson.M{"$set": bson.M{
 			"status":       commonmodels.AskTurnStatusFailed,
 			"error":        "ask-serve restarted while the turn was in progress",
