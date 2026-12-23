@@ -153,6 +153,10 @@ func runAskServe(cfg *config.Config) error {
 		labels := make(map[string]string, len(warehouses))
 		whTables := make(map[string]map[string]bool, len(warehouses))
 		whHasTables := make(map[string]bool, len(warehouses))
+		// The datasources whose cached schema this project's turns are
+		// answered from, each with the config hash it was read at. Collected
+		// here and touched per turn, below.
+		var touchable []touchTarget
 		for _, wh := range warehouses {
 			whID := warehouseID(wh)
 			labels[whID] = wh.Label
@@ -177,6 +181,14 @@ func runAskServe(cfg *config.Config) error {
 				// Not indexed yet — query_data still works against it.
 				continue
 			}
+			// Answering questions about this datasource is exactly the use
+			// the retention clock is meant to run from, so each indexed
+			// datasource is recorded here and touched per turn below. It
+			// cannot be touched HERE: a project queried steadily keeps one
+			// runtime for as long as it stays busy, so a build-time touch
+			// would fire once and then let an Ask-only project's cache lapse
+			// under continuous use.
+			touchable = append(touchable, touchTarget{id: whID, hash: discovery.WarehouseConfigHash(wh)})
 			opts := discovery.CacheSchemaProviderOptions{
 				ProjectID:   projectID,
 				WarehouseID: whID,
@@ -387,6 +399,16 @@ func runAskServe(cfg *config.Config) error {
 			PrimaryID:       primaryID,
 			BusinessSummary: project.BusinessSummary,
 			Build:           warehouseBuild,
+			// Every turn is a use of the cached schemas it is answered from,
+			// so every turn slides their retention. Not the runtime build:
+			// a project queried steadily keeps one runtime for as long as it
+			// stays busy, and an Ask-only project would then have its cache
+			// reclaimed while it was still being asked questions.
+			OnUse: func(turnCtx context.Context) {
+				for _, t := range touchable {
+					discovery.TouchCache(turnCtx, schemaCache, projectID, t.id, t.hash)
+				}
+			},
 		}), nil
 	}
 
@@ -402,6 +424,15 @@ func runAskServe(cfg *config.Config) error {
 // warehouseID returns the warehouse's id, normalising the empty id (a legacy /
 // single-warehouse primary) to the reserved "default" so it matches the
 // per-warehouse schema-cache and Qdrant keys written by the indexer.
+// touchTarget is one datasource whose cached schema a project's turns read,
+// with the config hash it was read at — the hash matters because a touch is
+// scoped to the configuration the rows belong to, and a wrong one moves
+// nothing while looking like it worked.
+type touchTarget struct {
+	id   string
+	hash string
+}
+
 func warehouseID(wh models.WarehouseConfig) string {
 	if wh.ID == "" {
 		return models.DefaultWarehouseID

@@ -131,6 +131,7 @@ mongorestore --uri="$MONGODB_URI" --db=decisionbox ./backup/decisionbox
 | `feedback` | Important | Small |
 | `discovery_runs` | Low (ephemeral) | Medium |
 | `discovery_debug_logs` | Low (TTL: 30 days) | Large |
+| `project_schema_cache` | Low (rebuildable by re-indexing; reclaimed after 30 days unused) | Large |
 | `pricing` | Low (auto-seeded) | Tiny |
 
 ## Maintenance
@@ -138,6 +139,8 @@ mongorestore --uri="$MONGODB_URI" --db=decisionbox ./backup/decisionbox
 ### Cleaning Up Old Data
 
 Discovery debug logs have a 30-day TTL index and are cleaned up automatically by MongoDB.
+
+A project's cached warehouse schema (`project_schema_cache`) is reclaimed once nothing has used it for `SCHEMA_CACHE_IDLE_RETENTION` (default 30 days) — see [Schema Indexing](../guides/schema-indexing.md#how-long-a-cached-schema-lives). The clock is the last discovery run or Ask turn that needed the cache, so a project in regular use is never reclaimed; one that is reclaimed needs a re-index before it can run again. Raise the setting if you keep projects that are run rarely and would rather pay for the storage than for a rebuild.
 
 Discovery results accumulate indefinitely. Consider periodically archiving or deleting old discoveries:
 

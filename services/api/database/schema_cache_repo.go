@@ -7,10 +7,38 @@ import (
 	"sort"
 	"time"
 
+	"github.com/decisionbox-io/decisionbox/libs/go-common/config"
+	apilog "github.com/decisionbox-io/decisionbox/services/api/internal/log"
 	"github.com/decisionbox-io/decisionbox/services/api/models"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+// Retention of an idle schema cache.
+const (
+	// schemaCacheIdleTTLIndexName is fixed so a changed retention is
+	// recognisable as the SAME index with different options — which is what
+	// lets EnsureIndexes recreate it — rather than as a second, unrelated TTL
+	// reaping the collection on its own schedule.
+	schemaCacheIdleTTLIndexName = "ttl_schema_cache_idle"
+
+	// schemaCacheIdleRetentionEnv configures how long an UNUSED cache
+	// survives. The clock is last_used_at, so it only ever runs on a project
+	// nothing has asked anything of: a project in daily use never reaches it.
+	//
+	// An env var rather than a constant because what counts as abandoned is a
+	// deployment's call. A single-tenant install with a handful of projects
+	// pays almost nothing to keep every cache indefinitely, while a large
+	// multi-tenant one reclaims real storage by retiring the caches of
+	// projects nobody has opened in months.
+	schemaCacheIdleRetentionEnv = "SCHEMA_CACHE_IDLE_RETENTION"
+
+	// defaultSchemaCacheIdleRetention is 30 days — comfortably longer than
+	// any plausible gap between two runs of a project that is still in use,
+	// including one discovered quarterly by someone who took a long holiday
+	// in between.
+	defaultSchemaCacheIdleRetention = 720 * time.Hour
 )
 
 // schemaCacheWarehouseCond scopes a schema-cache query to one warehouse. The
@@ -37,6 +65,14 @@ type SchemaCacheEntry struct {
 	SchemaKey     string             `bson:"schema_key"`
 	Schema        models.TableSchema `bson:"schema"`
 	CachedAt      time.Time          `bson:"cached_at"`
+
+	// LastUsedAt is when a run last NEEDED this row, which is a different
+	// question from when it was indexed and is the one the retention TTL
+	// answers. The agent stamps it on write and slides it on each use; the
+	// API never writes it, and nothing here reads it — it is carried so a
+	// decode of this shape does not silently drop the field that decides
+	// whether the row survives.
+	LastUsedAt time.Time `bson:"last_used_at"`
 }
 
 // SchemaCacheRepository provides the API-side surface for the
@@ -45,15 +81,174 @@ type SchemaCacheEntry struct {
 // user clicks "Clear schema cache", list what's indexed, and — for the schema
 // editor — read one table's full schema and apply single-row column removals /
 // table deletions.
+//
+// It also owns the collection's retention index (EnsureIndexes), because the
+// API is the process that provisions indexes at boot and the expiry is a
+// deployment setting rather than a constant.
 type SchemaCacheRepository struct {
 	col *mongo.Collection
+	// idleRetention is how long a cache nothing has used survives; see
+	// EnsureIndexes, which is what applies it.
+	idleRetention time.Duration
 }
 
 // NewSchemaCacheRepository wires the repo against project_schema_cache.
 // Collection name must stay in sync with the agent-side
 // CollectionSchemaCache constant and the index definition in init.go.
 func NewSchemaCacheRepository(db *DB) *SchemaCacheRepository {
-	return &SchemaCacheRepository{col: db.Collection("project_schema_cache")}
+	return &SchemaCacheRepository{
+		col:           db.Collection("project_schema_cache"),
+		idleRetention: schemaCacheIdleRetention(),
+	}
+}
+
+// schemaCacheIdleRetention resolves the configured lifetime of an unused
+// cache. Resolved once per repository, at construction, and applied to the
+// index by EnsureIndexes — so a change takes effect on the next API boot.
+//
+// A non-positive value falls back to the default instead of being honoured.
+// Mongo reads expireAfterSeconds 0 as "expire at the instant in the field",
+// which would delete every schema cache in the deployment on the next reaper
+// pass — the opposite of what anyone writing 0 or a negative duration means
+// by it, and not a mistake worth letting a deployment make.
+func schemaCacheIdleRetention() time.Duration {
+	retention := config.GetEnvAsDuration(schemaCacheIdleRetentionEnv, defaultSchemaCacheIdleRetention)
+	if retention <= 0 {
+		return defaultSchemaCacheIdleRetention
+	}
+	return retention
+}
+
+// IdleRetention reports the configured lifetime of an unused cache. Exposed
+// for the startup log line and the test that asserts the TTL matches it.
+func (r *SchemaCacheRepository) IdleRetention() time.Duration { return r.idleRetention }
+
+// EnsureIndexes applies the idle retention: a TTL on last_used_at, which the
+// agent stamps when it writes a datasource's cache and slides whenever a run
+// reads it. A project in use therefore never reaches the expiry, and one
+// nobody has asked anything of for IdleRetention() has its cache reclaimed.
+//
+// It lives here rather than in the declarative index table because the expiry
+// is configuration, and Mongo will not change an existing index's options in
+// place: a deployment that edits SCHEMA_CACHE_IDLE_RETENTION would fail every
+// boot on IndexOptionsConflict instead of taking the new value. So a conflict
+// is recognised and answered by dropping the index and creating it again —
+// the dance DiscoveryCheckpointRepository.EnsureIndexes already does for
+// DISCOVERY_CHECKPOINT_RETENTION. Any other failure is returned and fails the
+// boot: an API serving requests with no retention index is a storage leak
+// nothing would report.
+//
+// Rows written before last_used_at existed are exempt from it until
+// BackfillLastUsedAt dates them, which the boot runs next — a TTL index
+// ignores a document whose field is missing.
+func (r *SchemaCacheRepository) EnsureIndexes(ctx context.Context) error {
+	ttl := mongo.IndexModel{
+		Keys: bson.D{{Key: "last_used_at", Value: 1}},
+		Options: options.Index().
+			SetName(schemaCacheIdleTTLIndexName).
+			SetExpireAfterSeconds(int32(r.idleRetention.Seconds())),
+	}
+	_, err := r.col.Indexes().CreateOne(ctx, ttl)
+	if err == nil {
+		return nil
+	}
+	if !isIndexOptionsConflict(err) {
+		return fmt.Errorf("ensure schema cache idle TTL index: %w", err)
+	}
+
+	apilog.WithFields(apilog.Fields{
+		"index":     schemaCacheIdleTTLIndexName,
+		"retention": r.idleRetention.String(),
+	}).Info("Schema cache idle retention changed; recreating the TTL index")
+	// Either of the next two commands can fail because another replica of the
+	// same release is applying the same setting: the index can already be
+	// gone when this one drops it, and Mongo aborts an index build whose
+	// index is dropped under it. Neither means this boot got it wrong, so
+	// both are judged on the state they leave rather than on whether this
+	// process's own command landed.
+	if _, err := r.col.Indexes().DropOne(ctx, schemaCacheIdleTTLIndexName); err != nil && !isIndexNotFound(err) {
+		return r.idleTTLSettledBy(ctx, fmt.Errorf("drop schema cache idle TTL index before recreating it at %s: %w", r.idleRetention, err))
+	}
+	if _, err := r.col.Indexes().CreateOne(ctx, ttl); err != nil {
+		return r.idleTTLSettledBy(ctx, fmt.Errorf("recreate schema cache idle TTL index at %s: %w", r.idleRetention, err))
+	}
+	return nil
+}
+
+// idleTTLSettledBy answers whether a failed reconciliation still left the
+// retention this process wanted on the index. If it did, the boot is correct
+// — what this process was trying to achieve has been achieved, by whichever
+// replica got there — and cause is swallowed. If it did not, cause is the
+// failure it looks like and the boot fails on it.
+//
+// This is deliberately not a retry loop. The contract is the state of the
+// index, not the success of two particular commands, and a boot that cannot
+// confirm the state should fail loudly and be restarted rather than spin.
+func (r *SchemaCacheRepository) idleTTLSettledBy(ctx context.Context, cause error) error {
+	want := int32(r.idleRetention.Seconds())
+	specs, err := r.col.Indexes().ListSpecifications(ctx)
+	if err != nil {
+		return cause
+	}
+	for _, spec := range specs {
+		if spec == nil || spec.Name != schemaCacheIdleTTLIndexName {
+			continue
+		}
+		if spec.ExpireAfterSeconds != nil && *spec.ExpireAfterSeconds == want {
+			apilog.WithFields(apilog.Fields{
+				"index":     schemaCacheIdleTTLIndexName,
+				"retention": r.idleRetention.String(),
+			}).Info("Schema cache idle retention was applied by another process; continuing")
+			return nil
+		}
+	}
+	return cause
+}
+
+// BackfillLastUsedAt gives every row written before last_used_at existed the
+// only honest value available for it: the time it was indexed. A row indexed
+// then never read since has been idle since it was indexed, so cached_at IS
+// its last-used time, and dating it from the upgrade instead would hand an
+// abandoned project a fresh lease. Without it such a row is exempt from the
+// retention for good, because a TTL index ignores a document whose field is
+// missing.
+//
+// Run AFTER EnsureIndexes, and not inside it, for two reasons. The index is
+// what makes the "which rows are unstamped" question an index seek rather
+// than a walk over documents that each carry sample data — so on every boot
+// after the migration this costs a single lookup that finds nothing. And the
+// one boot that does the work is a write over every cached row, which has no
+// business sharing the deadline the index creations run under: a deployment
+// large enough for it to take a while would fail to come up at all, rather
+// than come up slowly once.
+//
+// Idempotent and self-retiring: after it has run nothing matches it, and
+// every row written from here on is stamped on the way in. A run cut short
+// leaves the rows it did stamp stamped, and the next boot finishes the job.
+func (r *SchemaCacheRepository) BackfillLastUsedAt(ctx context.Context) error {
+	unstamped := bson.M{"last_used_at": bson.M{"$exists": false}}
+
+	// The cheap question first, so the steady state is a lookup and not an
+	// UpdateMany that matches nothing.
+	err := r.col.FindOne(ctx, unstamped, options.FindOne().SetProjection(bson.M{"_id": 1})).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("look for undated schema cache rows: %w", err)
+	}
+
+	res, err := r.col.UpdateMany(ctx, unstamped,
+		mongo.Pipeline{{{Key: "$set", Value: bson.M{"last_used_at": "$cached_at"}}}},
+	)
+	if err != nil {
+		return fmt.Errorf("date undated schema cache rows: %w", err)
+	}
+	if res.ModifiedCount > 0 {
+		apilog.WithField("rows", res.ModifiedCount).
+			Info("Dated pre-existing schema cache rows from their index time for the idle retention")
+	}
+	return nil
 }
 
 // Invalidate drops every cached schema row for a project so the next

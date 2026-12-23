@@ -248,6 +248,18 @@ func TestInteg_AskServe_EndToEnd(t *testing.T) {
 	); err != nil {
 		t.Fatalf("seed schema cache: %v", err)
 	}
+	// Backdate the retention stamp Save just wrote, so this run has something
+	// to slide. Answering a question about a datasource is a USE of its cached
+	// schema — the thing the retention clock is supposed to run from — and
+	// only the real entrypoint wires the project's datasources to the turn
+	// path that records it.
+	staleUse := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if _, err := mongoClient.Collection("project_schema_cache").UpdateMany(ctx,
+		bson.M{"project_id": projectID},
+		bson.M{"$set": bson.M{"last_used_at": staleUse}},
+	); err != nil {
+		t.Fatalf("backdate the schema cache retention stamp: %v", err)
+	}
 
 	// --- serve config: an ephemeral port and short budgets so nothing inherits
 	// the 12h production defaults. ---
@@ -326,6 +338,23 @@ func TestInteg_AskServe_EndToEnd(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got < 2 {
 		t.Errorf("model was called %d times, want >= 2 (query then answer)", got)
+	}
+
+	// --- and the cache this turn was answered from is no longer idle ---
+	// Without this the retention would still run from the last INDEX, so a
+	// project that is only ever asked questions — never re-indexed — would
+	// lose the cache those questions are answered from.
+	var cacheRow struct {
+		LastUsedAt time.Time `bson:"last_used_at"`
+	}
+	if err := mongoClient.Collection("project_schema_cache").
+		FindOne(ctx, bson.M{"project_id": projectID, "schema_key": "public.events"}).
+		Decode(&cacheRow); err != nil {
+		t.Fatalf("read back the cached table: %v", err)
+	}
+	if !cacheRow.LastUsedAt.After(staleUse) {
+		t.Errorf("last_used_at = %s, still the backdated %s — answering a question did not slide the retention",
+			cacheRow.LastUsedAt, staleUse)
 	}
 
 	// --- graceful shutdown: SIGTERM is the only stop signal runAskServe wires

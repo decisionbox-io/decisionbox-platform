@@ -72,11 +72,21 @@ pending_indexing ──┬─> indexing ──┬─> ready          ── Run 
   warehouse configured), after a manual retry, or after a re-index.
 - **`indexing`** — worker is running. Progress observable via
   `GET /api/v1/projects/{id}/schema-index/status`.
-- **`ready`** — the last indexing run finished. It describes that run, **not** the cache behind it: the status is a stored word with no expiry, while the cached table schemas are reaped on their own clock, so a project can read `ready` over an empty cache. `GET .../schema-index/status` answers both — see [Is the index still there?](#is-the-index-still-there) below.
+- **`ready`** — the last indexing run finished. It describes that run, **not** the cache behind it: the status is a stored word that never expires, while the cached rows are discarded on their own terms (see [How long a cached schema lives](#how-long-a-cached-schema-lives)), so a project can read `ready` over an empty cache. `GET .../schema-index/status` answers both — see [Is the index still there?](#is-the-index-still-there) below.
 - **`failed`** — last attempt failed. Error surfaced in the dashboard;
   user clicks Retry indexing → back to `pending_indexing`.
 - **`cancelled`** — the user stopped the in-flight indexer. Partial progress is discarded; user clicks Retry to start over.
 - **`needs_reindex`** — the platform detected a drift (warehouse swap, dataset list change) that invalidates the current index. The dashboard surfaces a banner; user clicks Re-index to rebuild.
+
+## How long a cached schema lives
+
+The indexed schema is stored in `project_schema_cache` and is **not** on a fixed clock. It is discarded when it stops describing the datasource — a warehouse or dataset config change moves the cache key, a re-index or a **Clear schema cache** deletes it, and so does deleting the project — and otherwise it is kept for as long as the project is in use.
+
+"In use" means a run needed it: a discovery run reading a datasource's cache, an Ask turn answering a question from it, or an index run that reuses the cache rather than rebuilding it. Each stamps the datasource's rows, so a project discovered or asked about regularly keeps its cache indefinitely. Opening the dashboard does not count — the cache panel polls every 2 s, and reading a page is not using the schema.
+
+What is reclaimed is the cache of a project nobody uses. `SCHEMA_CACHE_IDLE_RETENTION` (default `720h`, i.e. 30 days) is how long one survives with nothing asking anything of it; after that MongoDB removes its rows and the project needs a re-index before it can run again. Set it on the **API**, which owns the index — a change takes effect at its next start.
+
+Note that nothing here notices a warehouse whose **physical** schema drifted while its config stayed the same: added columns and new tables reach the index at the next re-index and not before. That is what the [staleness nudge](#triggering-a-re-index) and the manual re-index are for.
 
 ## Triggering a re-index
 
@@ -104,7 +114,7 @@ curl http://localhost:8080/api/v1/projects/{id}/schema-index/status
 
 ## Is the index still there?
 
-`schema_index_status` and the schema cache have independent lifetimes. The status word is written once per indexing run and never expires; the cached rows are reaped. So `ready` outlives them, and a project page that read the status alone showed a green **Ready** over a cache with nothing in it — on the same visit that the schema editor said "No indexed tables for this data source yet".
+`schema_index_status` and the schema cache have independent lifetimes. The status word is written once per indexing run and never expires; the cached rows go when they stop describing the datasource or when nobody uses the project — see [How long a cached schema lives](#how-long-a-cached-schema-lives). So `ready` outlives them, and a project page that read the status alone showed a green **Ready** over a cache with nothing in it — on the same visit that the schema editor said "No indexed tables for this data source yet".
 
 `GET /api/v1/projects/{id}/schema-index/status` therefore answers both questions:
 
@@ -127,7 +137,7 @@ curl http://localhost:8080/api/v1/projects/{id}/schema-index/status
 
 The dashboard renders `ready` + `cached: false` as an amber, actionable panel with a **Re-index** button, on the project page and on the Data Warehouse settings panel's per-datasource line (which asks with its own `warehouse_id`). The panel is shown even on the surfaces that normally hide a `ready` index, since this is the one `ready` there is something to do about.
 
-It says "no cached schema matches the current configuration", not "the cache was cleared": `cached: false` has two causes and nothing on the page can tell them apart. The rows were reaped or cleared — or they were built for a configuration the project has since left, in which case they still exist and the schema editor can still show them.
+It says "no cached schema matches the current configuration", not "the cache was cleared": `cached: false` has several causes and nothing on the page can tell them apart. The rows were cleared, or reclaimed after the project went unused for `SCHEMA_CACHE_IDLE_RETENTION` — or they were built for a configuration the project has since left, in which case they still exist and the schema editor can still show them.
 
 On a multi-warehouse project the banner therefore tracks the **primary** — the one whose absence stops a run — and each secondary is reported on **its own line in the panel's per-datasource roll-up**, which asks per data source: that line says "no usable cached schema" instead of a table count. (The Data Warehouse settings panel shows the per-datasource indexing history for the primary only, so the roll-up is the surface that covers a secondary.)
 
@@ -339,6 +349,7 @@ Qdrant is a hard dependency for the platform. Without `QDRANT_URL` set, schema i
 | `QDRANT_URL` | — | Required. host or host:port for Qdrant gRPC |
 | `QDRANT_API_KEY` | empty | Optional; set on secured Qdrant instances |
 | `BLURB_WORKERS` | 8 | Parallel blurb-generation goroutines |
+| `SCHEMA_CACHE_IDLE_RETENTION` | 720h | How long an **unused** cached schema survives (see above). Read by the API |
 
 The Level-0 catalog rendered into the discovery prompt is capped at
 `schema_render.DefaultCatalogBudgetTokens` (150K). This is a constant
