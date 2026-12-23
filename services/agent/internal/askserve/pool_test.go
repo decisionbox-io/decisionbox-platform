@@ -152,3 +152,68 @@ func TestPool_BuildErrorRetries(t *testing.T) {
 		t.Fatalf("attempts = %d, want 2 (failed entry was dropped and rebuilt)", got)
 	}
 }
+
+// A runtime's lifetime is not a proxy for how recently a project was used:
+// acquire and release both push lastUsed forward, so a project queried
+// steadily keeps the same runtime and the builder never runs again. Anything
+// that has to know a project is still in use — the schema cache's retention —
+// therefore has to hear about every turn, not every build.
+func TestPool_NotesEveryUseOfAWarmRuntime(t *testing.T) {
+	var builds, closes, uses int32
+	build := func(ctx context.Context, projectID string) (*ProjectRuntime, error) {
+		atomic.AddInt32(&builds, 1)
+		return NewProjectRuntime(ProjectRuntimeOptions{
+			Model:         "m",
+			OnUse:         func(context.Context) { atomic.AddInt32(&uses, 1) },
+			SharedClosers: []func() error{func() error { atomic.AddInt32(&closes, 1); return nil }},
+		}), nil
+	}
+	p := newPool(build, Config{PoolMaxProjects: 10, ConnectTimeout: time.Second})
+	defer p.closeAll()
+
+	for i := 0; i < 3; i++ {
+		_, release, err := p.acquire(context.Background(), "proj")
+		if err != nil {
+			t.Fatalf("acquire %d: %v", i, err)
+		}
+		release()
+	}
+
+	if got := atomic.LoadInt32(&builds); got != 1 {
+		t.Fatalf("builds = %d, want 1 — the fixture is not exercising a warm runtime", got)
+	}
+	if got := atomic.LoadInt32(&uses); got != 3 {
+		t.Errorf("uses = %d, want 3 — a warm runtime's turns went unrecorded", got)
+	}
+}
+
+// A build that failed hands out no runtime, so there is no use to report.
+func TestPool_DoesNotNoteUseOnAFailedBuild(t *testing.T) {
+	var uses int32
+	build := func(ctx context.Context, projectID string) (*ProjectRuntime, error) {
+		return nil, errors.New("no credentials for this project")
+	}
+	p := newPool(build, Config{PoolMaxProjects: 10, ConnectTimeout: time.Second})
+	defer p.closeAll()
+
+	if _, _, err := p.acquire(context.Background(), "proj"); err == nil {
+		t.Fatal("acquire should report the build failure")
+	}
+	if got := atomic.LoadInt32(&uses); got != 0 {
+		t.Errorf("uses = %d, want 0", got)
+	}
+}
+
+// A runtime built without the hook is the community/no-op case and must not
+// panic on the turn path.
+func TestPool_NoteUseWithoutAHookIsSafe(t *testing.T) {
+	var builds, closes int32
+	p := newPool(countingBuilder(&builds, &closes), Config{PoolMaxProjects: 10, ConnectTimeout: time.Second})
+	defer p.closeAll()
+
+	_, release, err := p.acquire(context.Background(), "proj")
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	release()
+}

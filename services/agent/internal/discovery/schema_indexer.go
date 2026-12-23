@@ -871,6 +871,14 @@ func (si *SchemaIndexer) resolveSchemas(ctx context.Context, opts IndexOptions) 
 		if cacheErr != nil {
 			applog.WithError(cacheErr).Warn("schema_indexer: schema-cache lookup failed; falling through to fresh discovery")
 		} else if len(hit) > 0 {
+			// The index this run produces is built on these rows, so the run
+			// is a use of them and their retention runs from here. It matters
+			// most on the path that reaches this at all: a retry preserves
+			// the cache, so an index run that failed long ago and is retried
+			// now would otherwise finish `ready` on rows still dated from the
+			// original attempt — and have them reaped shortly afterwards,
+			// leaving a project that reports ready and cannot run.
+			TouchCache(ctx, si.Cache, opts.ProjectID, si.WarehouseID, si.WarehouseHash)
 			applog.WithField("tables", len(hit)).Info("schema_indexer: schema cache hit — skipping catalog pass")
 			return hit, true, nil
 		}

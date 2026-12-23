@@ -146,7 +146,7 @@ func TestInteg_Feedback_MigrationFromTheSharedRecordSchema(t *testing.T) {
 	// --- the migration ---
 	runMigration := func() {
 		t.Helper()
-		if err := dropLegacyIndexes(ctx, col, []bson.D{legacyFeedbackTargetKey}); err != nil {
+		if err := dropLegacyIndexes(ctx, col, []bson.D{legacyFeedbackTargetKey}, nil); err != nil {
 			t.Fatalf("drop legacy indexes: %v", err)
 		}
 		if _, err := col.Indexes().CreateMany(ctx, feedbackIndexes()); err != nil {
@@ -213,7 +213,7 @@ func TestInteg_Feedback_DropLegacyIndexesOnAMissingCollection(t *testing.T) {
 	// an error.
 	ctx := context.Background()
 	col := testDB.Collection("feedback_absent_scratch")
-	if err := dropLegacyIndexes(ctx, col, []bson.D{legacyFeedbackTargetKey}); err != nil {
+	if err := dropLegacyIndexes(ctx, col, []bson.D{legacyFeedbackTargetKey}, nil); err != nil {
 		t.Errorf("dropLegacyIndexes on a collection that does not exist: %v", err)
 	}
 }

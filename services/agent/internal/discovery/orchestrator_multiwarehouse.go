@@ -128,6 +128,11 @@ func (o *Orchestrator) buildDatasourceContext(ctx context.Context) (*datasourceC
 			continue
 		}
 
+		// Indexed, and this run is going to use it — per datasource, because
+		// a run reads each one's cache separately and a project's datasources
+		// are not all touched by every run.
+		TouchCache(ctx, o.schemaCache, o.projectID, id, WarehouseConfigHash(wh))
+
 		if schemas == nil {
 			// A catalog source legitimately has no tables, and by here we know
 			// it is indexed. An empty map says "indexed, and it has none";

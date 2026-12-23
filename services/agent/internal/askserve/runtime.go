@@ -104,6 +104,9 @@ type ProjectRuntime struct {
 	build   WarehouseBuilder
 	maxWarm int
 
+	// onUse is called when a turn takes this runtime; see noteUse.
+	onUse func(ctx context.Context)
+
 	mu   sync.Mutex
 	warm map[string]*connEntry
 
@@ -147,6 +150,27 @@ type ProjectRuntimeOptions struct {
 	// MaxWarmDatasources bounds warm connections per project (0 → default).
 	MaxWarmDatasources int
 	SharedClosers      []func() error
+
+	// OnUse is called at the start of every turn that takes this runtime,
+	// warm or cold. Optional, and the caller decides what "use" means — this
+	// package only knows when one happens.
+	//
+	// It exists because a runtime's lifetime is not a proxy for how recently
+	// a project was used: the pool rebuilds an entry only after it has gone
+	// quiet for the whole idle TTL, so a project queried steadily keeps the
+	// same runtime for as long as it stays busy. Anything that has to know a
+	// project is still in use therefore cannot hang off the build.
+	OnUse func(ctx context.Context)
+}
+
+// noteUse reports that a turn is about to use this runtime. Nil-safe in both
+// directions: a runtime built without an OnUse, and a nil runtime, are both
+// no-ops rather than a panic on a path that only exists to record something.
+func (r *ProjectRuntime) noteUse(ctx context.Context) {
+	if r == nil || r.onUse == nil {
+		return
+	}
+	r.onUse(ctx)
 }
 
 // NewProjectRuntime builds a ProjectRuntime from its options.
@@ -173,6 +197,7 @@ func NewProjectRuntime(opts ProjectRuntimeOptions) *ProjectRuntime {
 		BusinessSummary:   opts.BusinessSummary,
 		build:             opts.Build,
 		maxWarm:           maxWarm,
+		onUse:             opts.OnUse,
 		warm:              make(map[string]*connEntry),
 		sharedClosers:     opts.SharedClosers,
 	}
