@@ -497,18 +497,6 @@ func diagnosticLine(lines []string) string {
 	return ""
 }
 
-// explainsItself reports whether captured output contains a line that says why
-// the run failed, as opposed to only showing what it was doing.
-//
-// The Kubernetes runner needs the question asked separately from
-// extractErrorMessage's answer: it has two sources of the same output and the
-// smaller one is capped by the kubelet, so "does this one explain anything"
-// decides which to spend an API call on. Everything else only ever has one
-// source and goes straight to the answer.
-func explainsItself(output string) bool {
-	return diagnosticLine(stderrLines(output)) != ""
-}
-
 // extractJSONField tries to extract a field value from a JSON-ish log line.
 func extractJSONField(line, field string) string {
 	// Look for "field":"value" or "field": "value"

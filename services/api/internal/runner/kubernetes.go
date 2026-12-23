@@ -143,24 +143,27 @@ func (r *KubernetesRunner) buildJob(spec jobSpec) *batchv1.Job {
 							Image: r.config.AgentImage,
 							Args:  spec.args,
 							Env:   envVars,
-							// Without a policy the kubelet only fills
-							// Terminated.Message from /dev/termination-log,
-							// which the agent never writes — so every failed
-							// run reported the terminated REASON instead, and
-							// Kubernetes sets that to the literal string
-							// "Error" for any non-zero exit. The whole record
-							// of a crash was "Container exited with code 1:
-							// Error".
+							// The termination-message policy is deliberately
+							// left at its default.
 							//
-							// FallbackToLogsOnError makes the kubelet fill the
-							// message with the container's log tail whenever it
-							// exits non-zero, which is the same evidence the
-							// Docker and subprocess runners already parse. No
-							// API call, no RBAC, and it covers every job this
-							// runner creates because they all come through
-							// here. getPodErrorMessage parses it.
-							TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-							SecurityContext:          r.containerSecurityContext(),
+							// FallbackToLogsOnError would have the kubelet copy
+							// the container's log tail into pod status on any
+							// non-zero exit, which is where getPodErrorMessage
+							// could read it with no API call. It is not worth
+							// what it costs: pod status is readable with `get`
+							// on `pods`, without the separate `pods/log`
+							// permission, and the agent's last lines are a
+							// warehouse driver's last lines — a driver asked to
+							// parse a malformed connection string prints it
+							// back, password included. The copy happens when
+							// the kubelet writes, before this runner sees
+							// anything, so nothing downstream can undo it.
+							//
+							// tailPodLogs reads the same evidence, with the
+							// same lifetime, under a permission the chart
+							// already grants. Decided on #586 after review;
+							// the only cost is one GetLogs call per failed Job.
+							SecurityContext: r.containerSecurityContext(),
 							VolumeMounts: []corev1.VolumeMount{
 								{Name: "tmp", MountPath: "/tmp"},
 							},
@@ -845,30 +848,23 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 
 		exitErr := exitStatusError(int64(term.ExitCode))
 
-		// 4. The container's own output, from the termination message. Under
-		// TerminationMessageFallbackToLogsOnError (set in buildJob) this is a
-		// raw log tail, so it is parsed rather than pasted — pasting it would
-		// put a few hundred lines of INFO into the run's error field and bury
-		// the one line that says why. extractErrorMessage returns a short
-		// hand-written message unchanged, so a job that writes its own
-		// /dev/termination-log still reads the way it did.
-		//
-		// Taken only when it EXPLAINS something. The kubelet caps this
-		// fallback at the last ~2 KiB / 80 lines, which a long provider error
-		// or a panic's stack overruns — leaving a non-empty message that is
-		// only a trailing fragment, with the FATAL line that preceded it cut
-		// off. Returning that unconditionally would hand the run a stack frame
-		// as its reason and never consult the wider window below.
-		trimmedMsg := strings.TrimSpace(term.Message)
-		if trimmedMsg != "" && explainsItself(trimmedMsg) {
-			return extractErrorMessage(trimmedMsg, exitErr)
+		// 4. A termination message, when something wrote one. With the
+		// default policy (see buildJob) the kubelet never fills this from the
+		// log, so a message here was written deliberately — to
+		// /dev/termination-log, which nothing in this stack does today, or by
+		// the runtime for the startup failures handled above. Short and
+		// authoritative either way; extractErrorMessage returns a plain
+		// sentence unchanged and still reads a JSON field out of a structured
+		// one.
+		if msg := strings.TrimSpace(term.Message); msg != "" {
+			return extractErrorMessage(msg, exitErr)
 		}
 
-		// 5. The same output through the pod log: 200 lines against the
-		// kubelet's 80, and the only source at all when no message was
-		// attached (a kubelet that lost it, a Job created before this release
-		// and still within its TTL).
-		if logs := r.tailPodLogs(ctx, pod.Name); logs != "" && (trimmedMsg == "" || explainsItself(logs)) {
+		// 5. The usual case: a bounded tail of the pod's log. This is the only
+		// source of the agent's own account, by design — the alternative was a
+		// kubelet policy that copies the log into pod status, where more people
+		// can read it than can read the log itself (see buildJob).
+		if logs := r.tailPodLogs(ctx, pod.Name); logs != "" {
 			// Deliberately WITHOUT the tail itself. The agent's output is a
 			// warehouse driver's output too, and a driver can quote the
 			// connection string it failed to parse, password included — which
@@ -885,19 +881,11 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 			// run records in every mode.
 			apilog.WithFields(apilog.Fields{
 				"job": jobName, "pod": pod.Name, "exit_code": term.ExitCode,
-				"had_termination_message": trimmedMsg != "",
 			}).Warn("Agent pod exited non-zero; recovered its reason from the pod log")
 			return extractErrorMessage(logs, exitErr)
 		}
 
-		// 6. Neither source explained anything, but the message is still the
-		// closest thing to the container's own account — a bare stderr write,
-		// a panic whose stack is all that survived the cap.
-		if trimmedMsg != "" {
-			return extractErrorMessage(trimmedMsg, exitErr)
-		}
-
-		// 7. Nothing usable: no kill, no message, no readable log.
+		// 6. Nothing usable: no kill, no message, no readable log.
 		return containerExitSummary(term)
 	}
 

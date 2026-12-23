@@ -1813,50 +1813,10 @@ func stubPodLogTail(t *testing.T, out string, err error) {
 	t.Cleanup(func() { podLogTail = prev })
 }
 
-// TestKubernetesRunner_PodErrorMessage_ParsesALogTailMessage is the case the
-// TerminationMessageFallbackToLogsOnError policy creates: the kubelet fills
-// Terminated.Message with the container's log tail, so the field holds a few
-// hundred lines of the agent's zap output rather than a sentence. Pasting it
-// into the run's error field would bury the one line that says why, so it is
-// parsed with the same extractor the Docker and subprocess runners use.
-func TestKubernetesRunner_PodErrorMessage_ParsesALogTailMessage(t *testing.T) {
-	logTail := strings.Join([]string{
-		`{"level":"info","msg":"Phase 2: indexing schema"}`,
-		`{"level":"info","msg":"listing tables"}`,
-		`{"level":"fatal","msg":"schema indexing failed","error":"dial tcp 10.0.0.9:5432: connect: connection refused"}`,
-	}, "\n")
-
-	r := newFakeK8sRunner()
-	r.client = fake.NewClientset(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-fatal",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"job-name": "discovery-run-fatal"},
-		},
-		Status: corev1.PodStatus{
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name: agentContainerName,
-				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-					ExitCode: 1,
-					Reason:   "Error",
-					Message:  logTail,
-				}},
-			}},
-		},
-	})
-
-	got := r.getPodErrorMessage(context.Background(), "discovery-run-fatal")
-	if got != "dial tcp 10.0.0.9:5432: connect: connection refused" {
-		t.Errorf("error = %q, want the fatal line's own error field extracted from the log tail", got)
-	}
-}
-
-// TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough pins
-// the other half of parsing the message: a job that really did write a short
-// sentence to /dev/termination-log keeps it verbatim. The extractor's
-// last-non-routine-line fallback is what makes that true, and it is why
-// turning the raw-tail case into a parse did not change the attempt-scoping
-// expectations above.
+// TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough: with
+// the default termination-message policy the kubelet never fills this field
+// from the log, so a message here was written deliberately — and a job that
+// wrote a short sentence to /dev/termination-log keeps it verbatim.
 func TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough(t *testing.T) {
 	r := newFakeK8sRunner()
 	r.client = fake.NewClientset(&corev1.Pod{
@@ -1879,79 +1839,6 @@ func TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough(t *te
 
 	if got := r.getPodErrorMessage(context.Background(), "discovery-run-written"); got != "warehouse credentials rejected" {
 		t.Errorf("error = %q, want the hand-written message unchanged", got)
-	}
-}
-
-// TestKubernetesRunner_PodErrorMessage_TruncatedMessageDefersToTheWiderLog is
-// the cap the policy comes with: the kubelet fills the termination message
-// from the last ~2 KiB / 80 lines of the log, which a long provider error or a
-// panic's stack overruns. What is left is a non-empty message holding only a
-// trailing fragment, with the FATAL line that preceded it cut off — and taking
-// it would hand the run a stack frame as its reason while the wider pod-log
-// window still had the answer.
-func TestKubernetesRunner_PodErrorMessage_TruncatedMessageDefersToTheWiderLog(t *testing.T) {
-	// What survives the cap: the tail of a panic, no level line in it.
-	const fragment = "\tgithub.com/decisionbox-io/decisionbox/services/agent/internal/discovery.(*Orchestrator).RunDiscovery(0xc0001)\n" +
-		"\t/app/services/agent/internal/discovery/orchestrator.go:2514 +0x1a4"
-	// What the wider window still holds.
-	stubPodLogTail(t, strings.Join([]string{
-		`{"level":"fatal","msg":"discovery failed","error":"bigquery: quota exceeded for query usage"}`,
-		fragment,
-	}, "\n"), nil)
-
-	r := newFakeK8sRunner()
-	r.client = fake.NewClientset(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-truncated",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"job-name": "discovery-run-truncated"},
-		},
-		Status: corev1.PodStatus{
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name: agentContainerName,
-				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-					ExitCode: 2,
-					Reason:   "Error",
-					Message:  fragment,
-				}},
-			}},
-		},
-	})
-
-	got := r.getPodErrorMessage(context.Background(), "discovery-run-truncated")
-	if got != "bigquery: quota exceeded for query usage" {
-		t.Errorf("error = %q, want the fatal line the wider log still held", got)
-	}
-}
-
-// TestKubernetesRunner_PodErrorMessage_FragmentIsBetterThanNothing: when
-// neither source explains anything, the message is still the container's own
-// account — a bare stderr write, or a stack that is all that survived. It must
-// not be thrown away for the exit summary.
-func TestKubernetesRunner_PodErrorMessage_FragmentIsBetterThanNothing(t *testing.T) {
-	stubPodLogTail(t, "", nil)
-	r := newFakeK8sRunner()
-	r.client = fake.NewClientset(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-fragment",
-			Namespace: "test-ns",
-			Labels:    map[string]string{"job-name": "discovery-run-fragment"},
-		},
-		Status: corev1.PodStatus{
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name: agentContainerName,
-				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-					ExitCode: 2,
-					Reason:   "Error",
-					Message:  "panic: runtime error: invalid memory address",
-				}},
-			}},
-		},
-	})
-
-	got := r.getPodErrorMessage(context.Background(), "discovery-run-fragment")
-	if got != "panic: runtime error: invalid memory address" {
-		t.Errorf("error = %q, want the container's own last words", got)
 	}
 }
 
@@ -1989,15 +1876,14 @@ func TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty(t *te
 	}
 }
 
-// TestKubernetesRunner_PodErrorMessage_AKillBeatsALogTail is the case the
-// termination-message policy creates and nearly broke: an OOM-killed agent is
-// SIGKILLed mid-write, so it cannot log the kill — but it has logged plenty
-// BEFORE it, and the kubelet attaches that as the termination message. Parsing
-// it returns an unrelated earlier line, or a bare SIGKILL, and loses the one
-// word that tells an operator to raise the memory limit.
-func TestKubernetesRunner_PodErrorMessage_AKillBeatsALogTail(t *testing.T) {
-	// A log tail that reads plausibly and explains nothing. If the tail won,
-	// the run would be recorded as having failed on a timed-out query.
+// TestKubernetesRunner_PodErrorMessage_AKillBeatsTheAgentsOwnOutput: an
+// OOM-killed agent is SIGKILLed mid-write, so it never logs the kill — but it
+// has logged plenty before it, and that log is still readable. Diagnosing from
+// it returns an unrelated earlier line and loses the one word that tells an
+// operator to raise the memory limit, so the kubelet's reason wins.
+func TestKubernetesRunner_PodErrorMessage_AKillBeatsTheAgentsOwnOutput(t *testing.T) {
+	// A log that reads plausibly and explains nothing about the kill. If it
+	// won, the run would be recorded as having failed on a timed-out query.
 	stubPodLogTail(t, `{"level":"error","error":"query timed out after 30s"}`, nil)
 	r := newFakeK8sRunner()
 	r.client = fake.NewClientset(&corev1.Pod{
@@ -2012,7 +1898,9 @@ func TestKubernetesRunner_PodErrorMessage_AKillBeatsALogTail(t *testing.T) {
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 137,
 					Reason:   "OOMKilled",
-					Message:  `{"level":"info","msg":"loading rows"}` + "\n" + `{"level":"error","error":"query timed out after 30s"}`,
+					// No termination message: under the default policy the
+					// kubelet writes none, and a SIGKILLed process writes none
+					// of its own.
 				}},
 			}},
 		},
@@ -2512,10 +2400,9 @@ func TestKubernetesRunner_PodLogTail_NamesTheAgentContainer(t *testing.T) {
 
 // TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader: an unhandled Go
 // panic writes a header at column 0 and then a stack, with no zap level on
-// either — so "does this output explain the failure" has to recognise the
-// header, or a truncated termination message holding only the stack tail looks
-// as uninformative as the wider log that still has the panic in it, and the
-// run records a stack frame as its reason.
+// either — so an extractor looking for a FATAL or ERROR line finds nothing,
+// and without recognising the header the fallback records the last stack
+// frame as the reason.
 func TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader(t *testing.T) {
 	const frame = "\tgithub.com/decisionbox-io/decisionbox/services/agent/internal/discovery.(*Orchestrator).analyse(0xc000420)\n" +
 		"\t/app/services/agent/internal/discovery/analysis.go:118 +0x2c4"
@@ -2534,7 +2421,8 @@ func TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader(t *testing.T) {
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 2,
 					Reason:   "Error",
-					Message:  frame, // all the kubelet's 2 KiB cap left
+					// No termination message, which is the normal case under
+					// the default policy.
 				}},
 			}},
 		},
@@ -2542,7 +2430,7 @@ func TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader(t *testing.T) {
 
 	got := r.getPodErrorMessage(context.Background(), "discovery-run-panic")
 	if got != "panic: runtime error: index out of range [3] with length 2" {
-		t.Errorf("error = %q, want the panic header the wider log still held", got)
+		t.Errorf("error = %q, want the panic header from the pod log", got)
 	}
 }
 
@@ -2625,12 +2513,18 @@ func TestExtractErrorMessage_RuntimeCrashHeaderBeatsAStackFrame(t *testing.T) {
 	}
 }
 
-// TestKubernetesRunner_BuildJob_AsksTheKubeletForTheLogTail is the whole
-// reason a failed run can say what failed on Kubernetes at all. Without the
-// policy the kubelet fills Terminated.Message only from
-// /dev/termination-log, which the agent never writes, and every failure was
-// recorded as the terminated reason — the literal string "Error".
-func TestKubernetesRunner_BuildJob_AsksTheKubeletForTheLogTail(t *testing.T) {
+// TestKubernetesRunner_BuildJob_DoesNotCopyTheLogIntoPodStatus pins a
+// deliberate omission, which is the kind that gets helpfully added back.
+//
+// FallbackToLogsOnError would have the kubelet copy the container's log tail
+// into pod status on any non-zero exit, saving getPodErrorMessage an API call.
+// Pod status is readable with `get` on `pods`, without the separate
+// `pods/log` permission, and the agent's last lines are a warehouse driver's
+// last lines — a driver asked to parse a malformed connection string prints it
+// back, password included. The copy happens when the kubelet writes, before
+// this runner sees anything, so nothing downstream can undo it. tailPodLogs
+// reads the same evidence under a permission the chart already grants.
+func TestKubernetesRunner_BuildJob_DoesNotCopyTheLogIntoPodStatus(t *testing.T) {
 	r := newFakeK8sRunner()
 	job := r.buildJob(jobSpec{
 		name:   "discovery-run-policy",
@@ -2639,8 +2533,8 @@ func TestKubernetesRunner_BuildJob_AsksTheKubeletForTheLogTail(t *testing.T) {
 		cpuReq: "100m", cpuLim: "1", memReq: "128Mi", memLim: "512Mi",
 	})
 	c := job.Spec.Template.Spec.Containers[0]
-	if c.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
-		t.Errorf("TerminationMessagePolicy = %q, want FallbackToLogsOnError", c.TerminationMessagePolicy)
+	if c.TerminationMessagePolicy == corev1.TerminationMessageFallbackToLogsOnError {
+		t.Error("the agent container asks the kubelet to copy its log tail into pod status; it must not")
 	}
 }
 
