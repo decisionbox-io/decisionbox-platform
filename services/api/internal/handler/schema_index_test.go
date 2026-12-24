@@ -2579,3 +2579,63 @@ func TestSchemaIndex_Reindex_ForceWorksWithoutAnyCleanupWired(t *testing.T) {
 		t.Fatal("force must reach the run even where there is no cleanup to perform")
 	}
 }
+
+// The runs endpoint must carry every field the dashboard branches on.
+//
+// `SchemaIndexRunView` is a hand-maintained wire shape beside the stored
+// record, so a field added to the record and not to the view is a feature that
+// exists everywhere except where anyone can see it — which is what happened:
+// `outcome` never reached the dashboard, so a reused run rendered as a rebuild
+// and the forced-rebuild control could never appear. The dashboard's own tests
+// could not catch it, because they mock the API client.
+func TestSchemaIndex_ListRuns_CarriesOutcomeAndReason(t *testing.T) {
+	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3", SchemaIndexStatus: models.SchemaIndexStatusReady}
+	projRepo := newMockProjectRepo()
+	_ = projRepo.Create(context.Background(), p)
+	runs := &mockRunLister{runs: []models.SchemaIndexRun{{
+		ProjectID: p.ID, DatasourceID: "wh_a", RunID: "r1", Kind: "tables",
+		ObjectsIndexed: 1416, BlurbsGenerated: 0,
+		Status:  models.SchemaIndexStatusReady,
+		Outcome: models.SchemaIndexOutcomeReused,
+		Reason:  "unchanged",
+		PhaseDurations: map[string]int64{
+			models.SchemaIndexPhaseStructureFingerprint: 410,
+		},
+		StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(),
+	}}}
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, nil, runs)
+
+	w := httptest.NewRecorder()
+	h.ListRuns(w, newReq("GET", "/schema-index/runs", p.ID, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	body := w.Body.String()
+	for _, want := range []string{`"outcome":"reused"`, `"reason":"unchanged"`, `"structure_fingerprint":410`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("response is missing %s — the dashboard branches on it\n%s", want, body)
+		}
+	}
+}
+
+// A rebuilt run says so rather than saying nothing, so the dashboard does not
+// have to read an absent field as a rebuild on the current path as well as the
+// legacy one.
+func TestSchemaIndex_ListRuns_RebuiltOutcomeSurvivesToo(t *testing.T) {
+	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3", SchemaIndexStatus: models.SchemaIndexStatusReady}
+	projRepo := newMockProjectRepo()
+	_ = projRepo.Create(context.Background(), p)
+	runs := &mockRunLister{runs: []models.SchemaIndexRun{{
+		ProjectID: p.ID, DatasourceID: "wh_a", RunID: "r1", Kind: "tables",
+		Status: models.SchemaIndexStatusReady, Outcome: models.SchemaIndexOutcomeRebuilt,
+		Reason: "structure_changed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	}}}
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, nil, runs)
+
+	w := httptest.NewRecorder()
+	h.ListRuns(w, newReq("GET", "/schema-index/runs", p.ID, ""))
+	if !strings.Contains(w.Body.String(), `"outcome":"rebuilt"`) {
+		t.Errorf("response is missing the rebuilt outcome:\n%s", w.Body.String())
+	}
+}

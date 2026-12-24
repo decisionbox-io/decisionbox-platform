@@ -399,8 +399,15 @@ type SchemaIndexRunView struct {
 	PhaseDurations  map[string]int64 `json:"phase_durations,omitempty"`
 	TokensIn        int              `json:"tokens_in,omitempty"`
 	TokensOut       int              `json:"tokens_out,omitempty"`
-	StartedAt       string           `json:"started_at,omitempty"`
-	FinishedAt      string           `json:"finished_at,omitempty"`
+	// Outcome and Reason are what the run DID and why — `reused` when the
+	// structure had not changed and the existing index was kept. The dashboard
+	// branches on them, so a field added to the stored record and not to this
+	// hand-maintained view is a feature that exists everywhere except where
+	// anyone can see it.
+	Outcome    string `json:"outcome,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
 }
 
 // ListRuns returns a project's per-datasource schema-index run history, newest
@@ -475,6 +482,8 @@ func (h *SchemaIndexHandler) ListRuns(w http.ResponseWriter, r *http.Request) {
 			PhaseDurations:  run.PhaseDurations,
 			TokensIn:        run.TokensIn,
 			TokensOut:       run.TokensOut,
+			Outcome:         run.Outcome,
+			Reason:          run.Reason,
 		}
 		if !run.StartedAt.IsZero() {
 			v.StartedAt = run.StartedAt.UTC().Format(time.RFC3339)

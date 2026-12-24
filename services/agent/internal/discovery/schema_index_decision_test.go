@@ -184,22 +184,24 @@ func TestDecide_StructureReasonWinsOverAModelChange(t *testing.T) {
 // The partial-cache check
 // ---------------------------------------------------------------------------
 
-// A table the warehouse HAS and the last index could not describe is in the
-// structure and not in the cache. Counting it as missing would report a partial
-// cache on every single run, forever, on exactly the warehouses this exists
-// for — one unreadable table out of 1,400 is an ordinary state of affairs.
-func TestDecide_UndescribedTablesAreNotMissingCacheRows(t *testing.T) {
+// A recorded structure covers every table the index was built from, with no
+// allowance for ones the run could not reach — so a cache short of any of them
+// is a cache that is not what the record describes.
+//
+// It was the other way round at first: the record listed the tables the run had
+// missed and this check excused them. Review found the cost — one run later, a
+// table missed because a read timed out is indistinguishable from one that is
+// permanently unreadable, so the allowance made a TRANSIENT failure permanent
+// and every later run reported "unchanged" while that table stayed
+// unsearchable. Such a run now records no baseline at all, which is why there
+// is nothing to excuse here.
+func TestDecide_AnyMissingTableStopsTheSkip(t *testing.T) {
 	fp := FingerprintTables([]TableStructure{
 		tbl("s.orders", col("id", "INT64")),
 		tbl("s.locked", col("id", "INT64")),
 	}, FingerprintSourceBulk)
 	in := DecisionInputs{
-		Stored: &Baseline{
-			Fingerprint:    fp,
-			Undescribed:    []string{"s.locked"},
-			BlurbModel:     "m",
-			EmbeddingModel: "e",
-		},
+		Stored:         &Baseline{Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e"},
 		Current:        fp,
 		BlurbModel:     "m",
 		EmbeddingModel: "e",
@@ -207,13 +209,15 @@ func TestDecide_UndescribedTablesAreNotMissingCacheRows(t *testing.T) {
 		CachedKeys:     keys("s.orders"),
 	}
 	got := Decide(in)
-	if !got.Skip || got.Reason != ReasonUnchanged {
-		t.Fatalf("a table recorded as undescribed must not count as a missing cache row: %+v", got)
+	if got.Skip || got.Reason != ReasonCacheIncomplete {
+		t.Fatalf("a cache short of a recorded table must stop the skip: %+v", got)
+	}
+	if got.MissingCount != 1 || got.MissingKeys[0] != "s.locked" {
+		t.Fatalf("missing = %v (%d)", got.MissingKeys, got.MissingCount)
 	}
 }
 
-// ... but a table that is NOT recorded as undescribed and is missing is the
-// failure this check exists for.
+// The failure this check exists for: a cache that lost several of its rows.
 func TestDecide_MissingKeysAreNamedAndCounted(t *testing.T) {
 	var tables []TableStructure
 	for _, k := range []string{"a", "b", "c", "d", "e", "f"} {

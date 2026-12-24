@@ -25,8 +25,11 @@ type TableHash struct {
 // cache a fact the next run can reason about rather than a blank it has to
 // guess at.
 //
-// Written by the agent on a successful index run, so a stored entry always
-// describes an index that exists. Read at the start of the next run.
+// Written by the agent only after an index run that covered EVERY table the
+// structure named, so a stored entry always describes an index that exists and
+// is complete. A run that could not describe or could not index some of them
+// records nothing and the previous entry is cleared — see
+// SchemaIndexer.recordStructure for why no record beats an optimistic one.
 type SchemaFingerprintEntry struct {
 	ProjectID     string `bson:"project_id" json:"project_id"`
 	WarehouseID   string `bson:"warehouse_id" json:"warehouse_id"`
@@ -37,14 +40,6 @@ type SchemaFingerprintEntry struct {
 	// TableHashes is the per-table breakdown, sorted by key, which is what
 	// says which tables moved and which is compared against the cache.
 	TableHashes []TableHash `bson:"table_hashes" json:"table_hashes"`
-	// UndescribedTables are tables the structure names that the run could not
-	// describe — a permission error, a timeout, a catalogue view that hangs.
-	// Discovery drops such a table with a warning and carries on, so it is in
-	// the warehouse and NOT in the cache. Recorded here because the cache
-	// check would otherwise report a partial cache for this datasource on
-	// every run, forever.
-	UndescribedTables []string `bson:"undescribed_tables,omitempty" json:"undescribed_tables,omitempty"`
-
 	// Source says how the structure was read — bulk, fallback, discovery or
 	// catalog. Diagnostic only and NEVER compared: a deployment that gains or
 	// loses the bulk capability must not read as a changed structure.

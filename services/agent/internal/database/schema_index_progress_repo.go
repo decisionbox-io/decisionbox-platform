@@ -216,7 +216,8 @@ func isValidAgentSchemaIndexPhase(phase string) bool {
 	case models.SchemaIndexPhaseListingTables,
 		models.SchemaIndexPhaseSchemaDiscovery,
 		models.SchemaIndexPhaseDescribingTables,
-		models.SchemaIndexPhaseEmbedding:
+		models.SchemaIndexPhaseEmbedding,
+		models.SchemaIndexPhaseStructureFingerprint:
 		return true
 	}
 	return false

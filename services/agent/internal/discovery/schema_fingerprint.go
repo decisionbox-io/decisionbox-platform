@@ -173,15 +173,33 @@ func fingerprintFromHashes(byKey map[string]string, source string) Fingerprint {
 // reachable from the override for exactly that. Structure here means the same
 // thing it means for tables: what exists and what kind it is.
 func FingerprintCatalog(items []gowarehouse.CatalogItem) Fingerprint {
-	byKey := make(map[string]string, len(items))
+	// EVERY variant of a ref, not just the last one seen.
+	//
+	// A catalog may list the same ref twice under different kinds — a GA4
+	// custom dimension and a custom metric are both `customEvent:<name>` — and
+	// the consumers do not read it as "the last one wins": indexableCatalogItems
+	// keeps the FIRST usable item, and dimensionRefs looks at every kind a ref
+	// carries, excluding a ref that is given more than one because neither
+	// answer is safe to hand to something deciding whether a field identifies a
+	// record.
+	//
+	// Keeping only the last would therefore miss a real change. Remove the
+	// dimension from a ref that also has a metric listed after it and this hash
+	// would not move, so the obsolete dimension stays indexed and stays eligible
+	// to bind two datasources.
+	variants := make(map[string][]ColumnStructure, len(items))
 	for _, it := range items {
 		if it.Ref == "" {
 			continue
 		}
-		byKey[it.Ref] = hashTable(it.Ref, []ColumnStructure{
-			{Name: "kind", Type: it.Kind},
-			{Name: "queryable", Type: fmt.Sprintf("%t", it.Queryable())},
+		variants[it.Ref] = append(variants[it.Ref], ColumnStructure{
+			Name: it.Kind,
+			Type: fmt.Sprintf("%t", it.Queryable()),
 		})
+	}
+	byKey := make(map[string]string, len(variants))
+	for ref, kinds := range variants {
+		byKey[ref] = hashTable(ref, kinds)
 	}
 	return fingerprintFromHashes(byKey, FingerprintSourceCatalog)
 }
@@ -282,11 +300,6 @@ const maxReportedMissingKeys = 20
 // built: the structure it was built from, and the models that built it.
 type Baseline struct {
 	Fingerprint Fingerprint
-	// Undescribed are tables the structure named that the run could not
-	// describe. They are in the structure and NOT in the cache, so the cache
-	// check has to know about them or a warehouse with one unreadable table
-	// reports a partial cache on every run, forever.
-	Undescribed []string
 	// BlurbModel and EmbeddingModel are what wrote the descriptions and the
 	// vectors. An unchanged structure is not the same as nothing to do: a
 	// re-index is also how a new model reaches the index.
@@ -409,20 +422,21 @@ func decideCache(in DecisionInputs) (Decision, bool) {
 		return Decision{}, true
 	}
 
-	// What the cache SHOULD hold: the structure, less the tables this
-	// datasource's last index could not describe. Those are in the warehouse
-	// and were never cached, so counting them as missing would report a
-	// partial cache for good.
-	undescribed := make(map[string]struct{}, len(in.Stored.Undescribed))
-	for _, k := range in.Stored.Undescribed {
-		undescribed[k] = struct{}{}
-	}
-	var expected []string
-	for _, t := range in.Stored.Fingerprint.Tables {
-		if _, skip := undescribed[t.Key]; !skip {
-			expected = append(expected, t.Key)
-		}
-	}
+	// What the cache should hold: every table the recorded structure names.
+	//
+	// There is no allowance for tables the last index could not describe or
+	// could not reach, and that is deliberate — it was the other way round
+	// until review found what the allowance cost. A table missing from the
+	// index because a read timed out or a description failed looks identical,
+	// one run later, to one that is permanently unreadable; recording an
+	// allowance for it made a TRANSIENT failure permanent, because every later
+	// run then reported "unchanged" while that table stayed unsearchable.
+	//
+	// So a run that did not cover the whole structure records no baseline at
+	// all (see SchemaIndexer.recordStructure). Such a datasource never reuses
+	// its index — which is what it did before any of this existed, and the
+	// re-index is how its missing tables get another attempt.
+	expected := in.Stored.Fingerprint.Keys()
 
 	if len(in.CachedKeys) == 0 {
 		return Decision{Reason: ReasonCacheEmpty}, false

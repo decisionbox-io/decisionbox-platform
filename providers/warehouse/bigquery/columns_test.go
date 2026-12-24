@@ -1,6 +1,7 @@
 package bigquery
 
 import (
+	"strings"
 	"testing"
 
 	bq "cloud.google.com/go/bigquery"
@@ -91,5 +92,51 @@ func TestFieldTypeOf_UnknownPassesThrough(t *testing.T) {
 	}
 	if got := fieldTypeOf(""); got != "" {
 		t.Fatalf("fieldTypeOf(\"\") = %q, want \"\"", got)
+	}
+}
+
+// The bulk query must exclude BigQuery's system-defined pseudocolumns.
+//
+// INFORMATION_SCHEMA.COLUMNS lists _PARTITIONTIME and _PARTITIONDATE for an
+// ingestion-time partitioned table; Table.Metadata's schema — which is what the
+// per-table read returns — does not. Without the exclusion the two disagree on
+// every such table, for good, which is the exact failure the capability's
+// contract exists to prevent, on an ordinary BigQuery feature.
+//
+// Asserted on the query text because that is the only place the rule lives: a
+// container-backed check needs a real BigQuery.
+func TestListColumns_QueryExcludesSystemDefinedColumns(t *testing.T) {
+	p := &BigQueryProvider{dataset: "sales", dataProjectID: "proj", config: BigQueryConfig{ProjectID: "proj"}}
+	q := p.bulkColumnsQuery("sales")
+
+	for _, want := range []string{
+		"is_system_defined = 'NO'",
+		"table_type NOT IN ('VIEW', 'MATERIALIZED VIEW')",
+		"INFORMATION_SCHEMA.COLUMNS",
+		"INFORMATION_SCHEMA.TABLES",
+		"ORDER BY c.table_name, c.ordinal_position",
+	} {
+		if !strings.Contains(q, want) {
+			t.Errorf("the bulk query is missing %q:\n%s", want, q)
+		}
+	}
+	// BASE TABLE would drop every external table and snapshot the per-table
+	// path keeps.
+	if strings.Contains(q, "= 'BASE TABLE'") {
+		t.Errorf("the predicate must not be = 'BASE TABLE':\n%s", q)
+	}
+}
+
+// A cross-project read qualifies INFORMATION_SCHEMA with the DATA project: the
+// client runs jobs in the billing project, and an unqualified reference would
+// look for the dataset there.
+func TestListColumns_QueryQualifiesTheDataProject(t *testing.T) {
+	same := &BigQueryProvider{dataset: "sales", dataProjectID: "proj", config: BigQueryConfig{ProjectID: "proj"}}
+	if got := same.bulkColumnsQuery("sales"); !strings.Contains(got, "`sales`.INFORMATION_SCHEMA.COLUMNS") {
+		t.Errorf("a same-project read needs no project prefix:\n%s", got)
+	}
+	cross := &BigQueryProvider{dataset: "sales", dataProjectID: "data-proj", config: BigQueryConfig{ProjectID: "jobs-proj"}}
+	if got := cross.bulkColumnsQuery("sales"); !strings.Contains(got, "`data-proj.sales`.INFORMATION_SCHEMA.COLUMNS") {
+		t.Errorf("a cross-project read must name the data project:\n%s", got)
 	}
 }

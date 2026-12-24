@@ -28,6 +28,8 @@ var bqDatasetID = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 //     the predicate is `table_type NOT IN ('VIEW','MATERIALIZED VIEW')` and
 //     emphatically NOT `= 'BASE TABLE'`, which would silently drop every
 //     external table the per-table path returns.
+//   - The PSEUDOCOLUMNS. INFORMATION_SCHEMA lists system-defined columns such
+//     as _PARTITIONTIME; Table.Metadata does not. Excluded below.
 //   - The TYPE NAMES. The two paths speak different vocabularies for the same
 //     types: Table.Metadata reports a field's legacy FieldType (INTEGER,
 //     FLOAT, BOOLEAN, RECORD) while INFORMATION_SCHEMA reports the standard
@@ -47,26 +49,7 @@ func (p *BigQueryProvider) ListColumns(ctx context.Context, dataset string) ([]g
 		return nil, fmt.Errorf("bigquery: invalid dataset name %q", dataset)
 	}
 
-	// Dataset-scoped INFORMATION_SCHEMA, qualified with the DATA project so a
-	// cross-project read resolves: the client runs jobs in the billing
-	// project, and an unqualified reference would look for the dataset there
-	// (the same reason QualifiedName exists).
-	scope := dataset
-	if p.crossProject() {
-		scope = p.dataProjectID + "." + dataset
-	}
-	query := fmt.Sprintf(
-		"SELECT c.table_name AS table_name, c.column_name AS column_name, "+
-			"c.data_type AS data_type, c.is_nullable AS is_nullable\n"+
-			"FROM `%[1]s`.INFORMATION_SCHEMA.COLUMNS c\n"+
-			"JOIN `%[1]s`.INFORMATION_SCHEMA.TABLES t\n"+
-			"  ON t.table_schema = c.table_schema AND t.table_name = c.table_name\n"+
-			"WHERE t.table_type NOT IN ('VIEW', 'MATERIALIZED VIEW')\n"+
-			"ORDER BY c.table_name, c.ordinal_position",
-		scope,
-	)
-
-	res, err := p.Query(ctx, query, nil)
+	res, err := p.Query(ctx, p.bulkColumnsQuery(dataset), nil)
 	if err != nil {
 		return nil, fmt.Errorf("bigquery: list columns failed: %w", err)
 	}
@@ -157,3 +140,36 @@ func fieldTypeOf(dataType string) string {
 }
 
 var _ gowarehouse.ColumnLister = (*BigQueryProvider)(nil)
+
+// bulkColumnsQuery builds the dataset-scoped INFORMATION_SCHEMA query.
+//
+// Separated from ListColumns so the predicates can be asserted: they are the
+// whole correctness condition of the bulk read, they differ from every other
+// provider's, and they cannot be checked without a real BigQuery otherwise.
+//
+// Qualified with the DATA project so a cross-project read resolves: the client
+// runs jobs in the billing project, and an unqualified reference would look for
+// the dataset there (the same reason QualifiedName exists).
+func (p *BigQueryProvider) bulkColumnsQuery(dataset string) string {
+	scope := dataset
+	if p.crossProject() {
+		scope = p.dataProjectID + "." + dataset
+	}
+	return fmt.Sprintf(
+		"SELECT c.table_name AS table_name, c.column_name AS column_name, "+
+			"c.data_type AS data_type, c.is_nullable AS is_nullable\n"+
+			"FROM `%[1]s`.INFORMATION_SCHEMA.COLUMNS c\n"+
+			"JOIN `%[1]s`.INFORMATION_SCHEMA.TABLES t\n"+
+			"  ON t.table_schema = c.table_schema AND t.table_name = c.table_name\n"+
+			// Dataset.Tables() skips views and materialised views and KEEPS
+			// external tables and snapshots, so this is NOT `= 'BASE TABLE'`.
+			"WHERE t.table_type NOT IN ('VIEW', 'MATERIALIZED VIEW')\n"+
+			// System-defined pseudocolumns (_PARTITIONTIME, _PARTITIONDATE on
+			// an ingestion-time partitioned table) appear here and NOT in
+			// Table.Metadata's schema, which is what the per-table read
+			// returns. Without this the two disagree on every such table.
+			"  AND c.is_system_defined = 'NO'\n"+
+			"ORDER BY c.table_name, c.ordinal_position",
+		scope,
+	)
+}

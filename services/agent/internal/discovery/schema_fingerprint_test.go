@@ -280,3 +280,43 @@ func TestFingerprintCatalog(t *testing.T) {
 		t.Error("an item with no ref must be dropped")
 	}
 }
+
+// A catalog may list the same ref under two kinds — a GA4 custom dimension and
+// a custom metric are both `customEvent:<name>` — and every consumer reads ALL
+// of them: indexableCatalogItems keeps the first usable item, and dimensionRefs
+// excludes a ref given more than one kind, because neither answer is safe to
+// hand to something deciding whether a field identifies a record.
+//
+// Keeping only the last variant would therefore miss a real change: remove the
+// dimension from a ref whose metric is listed after it and the hash would not
+// move, leaving the obsolete dimension indexed and still eligible to bind two
+// datasources.
+func TestFingerprintCatalog_KeepsEveryVariantOfARef(t *testing.T) {
+	both := []gowarehouse.CatalogItem{
+		{Ref: "customEvent:signup", Kind: gowarehouse.ItemKindDimension, Text: "Signup"},
+		{Ref: "customEvent:signup", Kind: gowarehouse.ItemKindMetric, Text: "Signups"},
+	}
+	// The dimension goes; the metric — listed last — stays.
+	metricOnly := []gowarehouse.CatalogItem{both[1]}
+	if FingerprintCatalog(both).Overall == FingerprintCatalog(metricOnly).Overall {
+		t.Fatal("removing one kind of a doubly-listed ref must change the fingerprint; last-one-wins would miss it")
+	}
+	// And the other way round, for a ref whose dimension is listed last.
+	dimensionOnly := []gowarehouse.CatalogItem{both[0]}
+	if FingerprintCatalog(both).Overall == FingerprintCatalog(dimensionOnly).Overall {
+		t.Fatal("removing the metric of a doubly-listed ref must change the fingerprint")
+	}
+	// Order among the variants is not a change.
+	reversed := []gowarehouse.CatalogItem{both[1], both[0]}
+	if FingerprintCatalog(both).Overall != FingerprintCatalog(reversed).Overall {
+		t.Fatal("the order the variants are listed in is not a structural change")
+	}
+	// One of two variants becoming unqueryable is.
+	oneUnavailable := []gowarehouse.CatalogItem{
+		both[0],
+		{Ref: "customEvent:signup", Kind: gowarehouse.ItemKindMetric, Text: "Signups", Unavailable: "no access"},
+	}
+	if FingerprintCatalog(both).Overall == FingerprintCatalog(oneUnavailable).Overall {
+		t.Fatal("one variant of a ref becoming unqueryable must change the fingerprint")
+	}
+}

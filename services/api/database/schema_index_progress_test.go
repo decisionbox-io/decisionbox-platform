@@ -3,6 +3,8 @@ package database
 import (
 	"context"
 	"testing"
+
+	"github.com/decisionbox-io/decisionbox/services/api/models"
 )
 
 // Unit tests for validation branches that don't need Mongo. Full behaviour
@@ -88,6 +90,26 @@ func TestIsValidSchemaIndexStatus(t *testing.T) {
 	for _, v := range []string{"", "done", "Ready", "PENDING"} {
 		if isValidSchemaIndexStatus(v) {
 			t.Errorf("%q should be invalid", v)
+		}
+	}
+}
+
+// Every phase the agent sets must be accepted by the validator on both sides.
+//
+// A phase constant added to models and not to the validator is not a build
+// error: SetPhase fails at runtime, logs a warning, and the dashboard keeps
+// showing the previous phase — which is exactly what happened to the structural
+// read, so a leg that can run for minutes on a fallback provider was invisible.
+func TestIsValidSchemaIndexPhase_AcceptsEveryDeclaredPhase(t *testing.T) {
+	for _, phase := range []string{
+		models.SchemaIndexPhaseListingTables,
+		models.SchemaIndexPhaseSchemaDiscovery,
+		models.SchemaIndexPhaseDescribingTables,
+		models.SchemaIndexPhaseEmbedding,
+		models.SchemaIndexPhaseStructureFingerprint,
+	} {
+		if !isValidSchemaIndexPhase(phase) {
+			t.Errorf("phase %q is declared but rejected: SetPhase would fail at runtime and the dashboard would show the previous phase", phase)
 		}
 	}
 }

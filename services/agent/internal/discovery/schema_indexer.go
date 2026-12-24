@@ -990,7 +990,6 @@ func (si *SchemaIndexer) catalogDecision(ctx context.Context, opts IndexOptions,
 				Tables:  stored.TableHashes,
 				Source:  stored.Source,
 			},
-			Undescribed:    stored.UndescribedTables,
 			BlurbModel:     stored.BlurbModel,
 			EmbeddingModel: stored.EmbeddingModel,
 		},
@@ -1011,7 +1010,10 @@ func (si *SchemaIndexer) catalogDecision(ctx context.Context, opts IndexOptions,
 
 	decision := Decide(in)
 	si.logDecision(decision, in, 0)
-	return structurePass{Decision: decision, Read: read, Current: fp, Stored: stored, Points: count}
+	return structurePass{
+		Decision: decision, Read: read, Current: fp, Stored: stored,
+		Points: count, Objects: int(count), //nolint:gosec // see structurePass.Objects
+	}
 }
 
 // resolveSchemas returns the TableSchema map to index, tagging whether
@@ -1130,9 +1132,19 @@ type structurePass struct {
 	Stored   *models.SchemaFingerprintEntry
 	Duration time.Duration
 	// Points is how many vector points this datasource had when the decision
-	// was taken. Carried because a reused index reports them as its objects
-	// indexed: they ARE indexed, this run simply did not put them there.
+	// was taken.
 	Points uint64
+	// Objects is how many INDEXED OBJECTS a reused run should report, which is
+	// not the same number.
+	//
+	// A rebuilt table-shaped run reports its tables and counts its business
+	// definitions separately, while the point count includes both — so a
+	// datasource with 100 tables and 20 definitions would report 100 after a
+	// rebuild and 120 after reusing the same index. The cached table keys are
+	// the right count there, and they have already been read for the
+	// completeness check. A catalog-shaped source has no definitions and no
+	// table rows, so its point count IS its object count.
+	Objects int
 	// PreviousColumns are the cached columns of the tables that changed, read
 	// at the moment the decision was taken.
 	//
@@ -1227,7 +1239,6 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 			Tables:  stored.TableHashes,
 			Source:  stored.Source,
 		},
-		Undescribed:    stored.UndescribedTables,
 		BlurbModel:     stored.BlurbModel,
 		EmbeddingModel: stored.EmbeddingModel,
 	}
@@ -1244,6 +1255,9 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 		in.PointCount = count
 	}
 	points := in.PointCount
+	// A catalog source's points ARE its objects; a table-shaped one's are
+	// overwritten below with its cached table count.
+	objects := int(points) //nolint:gosec // a point count cannot exceed int here
 
 	if si.Catalog != nil {
 		refs, err := CatalogRefsFor(ctx, si.Cache, opts.ProjectID, si.WarehouseID, si.WarehouseHash)
@@ -1259,6 +1273,7 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 			return structurePass{Decision: Decision{Reason: ReasonCacheEmpty}, Read: read, Current: in.Current, Stored: stored, Duration: time.Since(start)}
 		}
 		in.CachedKeys = cached
+		objects = len(cached)
 	}
 
 	decision := Decide(in)
@@ -1266,7 +1281,7 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 	return structurePass{
 		Decision: decision, Read: read, Current: in.Current, Stored: stored,
 		PreviousColumns: si.previousColumns(ctx, opts, decision),
-		Duration:        time.Since(start), Points: points,
+		Duration:        time.Since(start), Points: points, Objects: objects,
 	}
 }
 
@@ -1352,7 +1367,7 @@ func (si *SchemaIndexer) logDecision(d Decision, in DecisionInputs, took time.Du
 //   - the stats say reused, with the kept point count as the objects indexed —
 //     they ARE indexed, this run simply did not put them there.
 func (si *SchemaIndexer) reuseIndex(ctx context.Context, opts IndexOptions, pass structurePass, start time.Time) *Stats {
-	d, points, fingerprintDur := pass.Decision, pass.Points, pass.Duration
+	d, points, fingerprintDur := pass.Decision, pass.Objects, pass.Duration
 	TouchCache(ctx, si.Cache, opts.ProjectID, si.WarehouseID, si.WarehouseHash)
 
 	if err := si.Fingerprints.Validate(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash, opts.RunID); err != nil {
@@ -1364,20 +1379,20 @@ func (si *SchemaIndexer) reuseIndex(ctx context.Context, opts IndexOptions, pass
 	}
 
 	if si.Progress != nil {
-		n := int(points) //nolint:gosec // a point count cannot exceed int on any platform this runs on
-		if err := si.Progress.SetCounters(ctx, opts.ProjectID, n, n); err != nil {
+		if err := si.Progress.SetCounters(ctx, opts.ProjectID, points, points); err != nil {
 			applog.WithError(err).Warn("schema_indexer: completing the progress counters for a reused index failed (non-fatal)")
 		}
 	}
 
 	applog.WithFields(applog.Fields{
 		"warehouse_id":  si.WarehouseID,
-		"points":        points,
+		"objects":       points,
+		"points":        pass.Points,
 		"total_elapsed": time.Since(start).String(),
 	}).Info("schema_indexer: BuildIndex complete (index reused — no structural change)")
 
 	return &Stats{
-		Tables:   int(points), //nolint:gosec // see above
+		Tables:   points,
 		Outcome:  models.SchemaIndexOutcomeReused,
 		Reason:   d.Reason,
 		Duration: time.Since(start),
@@ -1409,25 +1424,40 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 		return
 	}
 
-	// A run that rebuilt but cannot vouch for what it built must leave NO
-	// record, rather than leave the previous one standing. Two ways that
-	// happens, and they fail the same way: the old record describes an index
-	// that no longer exists, so a later run whose warehouse happens to match it
-	// skips over the wrong index entirely.
+	// A run that rebuilt but cannot vouch for what it built leaves NO record,
+	// rather than leaving the previous one standing — which would describe an
+	// index this run replaced, so a later run whose warehouse happened to match
+	// it would skip over the wrong index entirely.
 	//
-	//   - The structure could not be read (the source was unreachable), so
-	//     there is nothing to record.
-	//   - A description failed, so the index is missing tables the cache has.
-	//     The completeness check cannot see those — they ARE cached — and a
-	//     record over them would let every later run skip while they stayed
-	//     unsearchable. Clearing means the next re-index rebuilds and retries
-	//     them, which is what happened before this mechanism existed. A
-	//     datasource with a permanently undescribable table therefore never
-	//     skips, which is correct: its index is permanently incomplete, and the
-	//     re-index is how it gets another attempt.
-	if pass.Current.Empty() || !complete {
+	// Three ways a run cannot vouch for its index, and they all fail the same
+	// way, so they get the same answer:
+	//
+	//   - The structure could not be read, so there is nothing to record.
+	//   - Discovery could not read some of the tables the structure names (a
+	//     per-table timeout, a dataset that would not list), so they are not in
+	//     the cache.
+	//   - A description failed, so the index is missing tables that ARE in the
+	//     cache — invisible to the completeness check, which compares the cache.
+	//
+	// The second and third were handled with an allowance at first: the record
+	// listed the tables it had missed, and the check excused them. That is what
+	// review found the cost of — one run later, a table missed because a read
+	// timed out is indistinguishable from one that is permanently unreadable,
+	// so the allowance made a TRANSIENT failure permanent. Every later run
+	// reported "unchanged" while that table stayed unsearchable.
+	//
+	// No record is the honest answer to all three. Such a datasource never
+	// reuses its index, which is exactly what it did before any of this existed,
+	// and the re-index is how its missing tables get another attempt.
+	missing := missingFromIndex(read, indexed)
+	if pass.Current.Empty() || !complete || len(missing) > 0 {
 		why := "the structure could not be read"
-		if !pass.Current.Empty() {
+		switch {
+		case pass.Current.Empty():
+		case len(missing) > 0:
+			why = fmt.Sprintf("%d table(s) the source lists could not be read, so the index is missing them (%s)",
+				len(missing), strings.Join(cappedNames(missing), ", "))
+		default:
 			why = "some tables could not be described, so the index is missing them"
 		}
 		applog.WithFields(applog.Fields{
@@ -1440,36 +1470,18 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 		return
 	}
 
-	// Tables the structure names that this run could not describe. Discovery
-	// drops such a table with a warning and carries on, so it is in the
-	// warehouse and will never be in the cache.
-	var undescribed []string
-	for key := range read.Keys() {
-		if _, ok := indexed[key]; !ok {
-			undescribed = append(undescribed, key)
-		}
-	}
-	sort.Strings(undescribed)
-	if len(undescribed) > 0 {
-		applog.WithFields(applog.Fields{
-			"warehouse_id": si.WarehouseID,
-			"count":        len(undescribed),
-		}).Info("schema_indexer: tables the source lists that this run could not describe; recorded so the cache check does not read them as missing cache rows")
-	}
-
 	fp := pass.Current
 	entry := &models.SchemaFingerprintEntry{
-		ProjectID:         opts.ProjectID,
-		WarehouseID:       si.WarehouseID,
-		WarehouseHash:     si.WarehouseHash,
-		OverallHash:       fp.Overall,
-		TableHashes:       fp.Tables,
-		UndescribedTables: undescribed,
-		Source:            fp.Source,
-		BlurbModel:        opts.BlurbModelLabel,
-		EmbeddingModel:    si.Embedder.ModelName(),
-		ComputedAt:        time.Now().UTC(),
-		RunID:             opts.RunID,
+		ProjectID:      opts.ProjectID,
+		WarehouseID:    si.WarehouseID,
+		WarehouseHash:  si.WarehouseHash,
+		OverallHash:    fp.Overall,
+		TableHashes:    fp.Tables,
+		Source:         fp.Source,
+		BlurbModel:     opts.BlurbModelLabel,
+		EmbeddingModel: si.Embedder.ModelName(),
+		ComputedAt:     time.Now().UTC(),
+		RunID:          opts.RunID,
 	}
 	if err := si.Fingerprints.Save(ctx, entry); err != nil {
 		applog.WithError(err).Warn("schema_indexer: could not record this datasource's structure; the next index run will rebuild rather than compare")
@@ -1478,6 +1490,28 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 	if pass.Decision.Reason == ReasonStructureChanged && pass.Decision.Delta.Any() {
 		si.recordChange(ctx, opts, pass)
 	}
+}
+
+// missingFromIndex names the tables the structure lists that did not reach the
+// cache, sorted. Empty on a healthy run.
+func missingFromIndex(read StructureRead, indexed map[string]struct{}) []string {
+	var missing []string
+	for key := range read.Keys() {
+		if _, ok := indexed[key]; !ok {
+			missing = append(missing, key)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+// cappedNames trims a name list for a log line. The count is always reported
+// in full beside it.
+func cappedNames(names []string) []string {
+	if len(names) > maxReportedMissingKeys {
+		return names[:maxReportedMissingKeys]
+	}
+	return names
 }
 
 // recordChange appends the record of a structural change, with the

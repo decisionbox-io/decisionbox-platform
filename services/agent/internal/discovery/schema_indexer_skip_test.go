@@ -258,10 +258,14 @@ func TestBuildIndex_ReusesAnUnchangedIndex(t *testing.T) {
 	if stats.Blurbs != 0 || stats.BlurbTokensIn != 0 || stats.BlurbTokensOut != 0 {
 		t.Errorf("a reused index must have generated nothing: %+v", stats)
 	}
-	// The kept points are reported as the objects indexed: they ARE indexed,
-	// this run simply did not put them there.
+	// The kept objects are reported as indexed — they ARE indexed, this run
+	// simply did not put them there — and the count is the cached TABLE count,
+	// not every point. A rebuilt run counts its tables and its business
+	// definitions separately while the point count includes both, so reporting
+	// points here would make the same index read 100 tables after a rebuild and
+	// 120 after reusing it.
 	if stats.Tables != 2 {
-		t.Errorf("objects indexed = %d, want the 2 points it kept", stats.Tables)
+		t.Errorf("objects indexed = %d, want the 2 cached tables", stats.Tables)
 	}
 	// Nothing in the vector store was touched. This is the "keeps the existing
 	// points" assertion: not that they survived a delete, but that no delete
@@ -452,8 +456,11 @@ func TestBuildIndex_NoRecordedStructureRebuildsWithoutComplaining(t *testing.T) 
 	h.fingerprints.entry = nil
 	h.cache.cachedKeysSet = true
 	h.cache.cachedKeys = nil // and no cache either
+	// Discovery covers the whole structure: this test is about having no
+	// baseline to compare against, not about an incomplete index.
 	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
 		"sales.orders": {TableName: "sales.orders"},
+		"sales.items":  {TableName: "sales.items"},
 	}}
 	h.indexer.Blurber = workingBlurber(t)
 	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
@@ -687,6 +694,7 @@ func TestBuildIndex_ChangeRecordSaysWhenTheColumnsAreUnknown(t *testing.T) {
 	h.cache.columns = nil // nothing cached
 	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
 		"sales.orders": {TableName: "sales.orders"},
+		"sales.items":  {TableName: "sales.items"},
 	}}
 	h.indexer.Blurber = workingBlurber(t)
 	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
@@ -703,10 +711,15 @@ func TestBuildIndex_ChangeRecordSaysWhenTheColumnsAreUnknown(t *testing.T) {
 	}
 }
 
-// A table the source lists and the rebuild could not describe is recorded as
-// undescribed, so the NEXT run's cache check does not read it as a missing
-// cache row — which would make this datasource rebuild forever.
-func TestBuildIndex_RecordsTablesItCouldNotDescribe(t *testing.T) {
+// A table the source lists that discovery could not read leaves NO baseline.
+//
+// The first design recorded it as an allowance the cache check would excuse,
+// so the datasource could still reuse its index. Review found the cost: one run
+// later, a table missed because a read TIMED OUT is indistinguishable from one
+// that is permanently unreadable, so the allowance made a transient failure
+// permanent — every later run reported "unchanged" while that table stayed
+// unsearchable, even after the warehouse recovered.
+func TestBuildIndex_ATableDiscoveryCouldNotReadLeavesNoBaseline(t *testing.T) {
 	h := newSkipHarness(t)
 	h.fingerprints.entry = nil // first index
 	h.fingerprinter.read = StructureRead{Source: FingerprintSourceBulk, Tables: []TableStructure{
@@ -714,7 +727,7 @@ func TestBuildIndex_RecordsTablesItCouldNotDescribe(t *testing.T) {
 		tbl("sales.locked", col("id", "INT64")),
 	}}
 	// Discovery returns only one of them, as it does when a table's metadata
-	// read fails: it warns and carries on.
+	// read times out: it warns and carries on.
 	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
 		"sales.orders": {TableName: "sales.orders"},
 	}}
@@ -724,17 +737,11 @@ func TestBuildIndex_RecordsTablesItCouldNotDescribe(t *testing.T) {
 	if _, err := h.build(t); err != nil {
 		t.Fatalf("BuildIndex: %v", err)
 	}
-	if len(h.fingerprints.saved) != 1 {
-		t.Fatalf("expected one save, got %d", len(h.fingerprints.saved))
+	if len(h.fingerprints.saved) != 0 {
+		t.Fatalf("an index missing a table the source lists must not be recorded as reusable: %+v", h.fingerprints.saved)
 	}
-	saved := h.fingerprints.saved[0]
-	if len(saved.UndescribedTables) != 1 || saved.UndescribedTables[0] != "sales.locked" {
-		t.Fatalf("undescribed = %v, want [sales.locked]", saved.UndescribedTables)
-	}
-	// The structure itself still names BOTH: it is what the source has, and
-	// the next read will see both too.
-	if len(saved.TableHashes) != 2 {
-		t.Fatalf("the recorded structure must name every table the source lists: %+v", saved.TableHashes)
+	if h.fingerprints.cleared != 1 {
+		t.Fatalf("the previous record must be cleared rather than left standing: %d clears", h.fingerprints.cleared)
 	}
 }
 

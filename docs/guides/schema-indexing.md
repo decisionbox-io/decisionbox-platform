@@ -143,7 +143,13 @@ An unchanged structure is not the same as nothing to do, so the run also checks:
 
 A datasource indexed before any of this existed has no recorded structure, so its first re-index rebuilds and records one. It is not reported as a problem — there is nothing to compare against, which is a different thing from a comparison that failed.
 
-Two kinds of run deliberately leave **no** record, so the next re-index rebuilds rather than compares. One whose structural read failed cannot say what it built from. And one that could not **describe** every table it discovered has an index missing those tables — the description generator has a failure budget, so the build succeeds with them cached but absent from the index, and a record over them would let every later run keep an index that is permanently short. A datasource with a table that can never be described therefore never reuses its index, which is correct: the re-index is how that table gets another attempt.
+A run that cannot vouch for the index it built leaves **no** record, so the next re-index rebuilds rather than compares. Three ways that happens, all with the same answer:
+
+- its **structural read failed**, so it cannot say what it built from;
+- **discovery could not read** some of the tables the structure names — a per-table timeout, a dataset that would not list — so they are not in the cache;
+- a **description failed**, so the index is missing tables that *are* in the cache (the description generator has a failure budget, so the build succeeds without them) and the completeness check, which compares the cache, cannot see them.
+
+A datasource in any of those states never reuses its index until a run covers it completely — which is what it did before any of this existed, and the re-index is how its missing tables get another attempt. The alternative was tried and is worse: recording the tables a run had missed, so the check could excuse them, made a **transient** failure permanent. One run later, a table missed because a read timed out is indistinguishable from one that is permanently unreadable, and every later run then reported "unchanged" while that table stayed unsearchable.
 
 ### What the check does NOT cover
 
