@@ -556,6 +556,11 @@ export interface SchemaIndexRun {
   status: string; // "ready" | "failed"
   error?: string;
   phase_durations?: Record<string, number>; // phase name → milliseconds
+  // outcome is whether the run rebuilt the index or reused what was already
+  // there, and reason is the word for why. Absent on records written before the
+  // two existed, which means rebuilt — that was the only thing a run could do.
+  outcome?: 'rebuilt' | 'reused';
+  reason?: string;
   tokens_in?: number;
   tokens_out?: number;
   started_at?: string;
@@ -2518,8 +2523,19 @@ export const api = {
   // poll picks it up.
   cancelSchemaIndex: (projectId: string) =>
     request<{ status: string }>(`/api/v1/projects/${projectId}/schema-index/cancel`, { method: 'POST' }),
-  reindexSchema: (projectId: string) =>
-    request<{ status: string }>(`/api/v1/projects/${projectId}/reindex`, { method: 'POST' }),
+  // reindexSchema asks the agent to bring the index up to date with the
+  // warehouse as it is now. The agent decides what that costs: when the
+  // structure has not changed and the index is intact it keeps what is there
+  // instead of buying every description and embedding again.
+  //
+  // force=true is the override for what a structure comparison cannot see — a
+  // manual schema edit, a newly added business definition, a description worth
+  // regenerating — and it wipes the index first, which discards manual edits.
+  reindexSchema: (projectId: string, force = false) =>
+    request<{ status: string }>(
+      `/api/v1/projects/${projectId}/reindex${force ? '?force=true' : ''}`,
+      { method: 'POST' },
+    ),
   // invalidateSchemaCache drops the project_schema_cache rows so the next
   // indexing run skips the cache and rediscovers from the warehouse.
   // Used by Settings → Advanced "Clear schema cache". 409 when an

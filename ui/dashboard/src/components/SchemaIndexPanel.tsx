@@ -55,6 +55,7 @@ const POLL_MS = 2000;
 const LOG_LIMIT = 300; // recent lines on first open; then since-cursor
 
 const PHASE_LABELS: Record<string, string> = {
+  structure_fingerprint: 'Checking for schema changes',
   listing_tables: 'Listing tables',
   schema_discovery: 'Discovering table schemas',
   describing_tables: 'Generating blurbs',
@@ -151,6 +152,21 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     }
     return Array.from(seen.values());
   }, [runs]);
+
+  // reindexAnyway turns the button into the override, and only when the last
+  // run reused the index of EVERY datasource it touched.
+  //
+  // Decided from every datasource rather than from the primary, because a
+  // project where one datasource rebuilt did not skip — offering to force it
+  // would be offering to redo work that was just done. And it is conditional
+  // rather than a rename: a first index, and any run whose structure moved,
+  // really do rebuild, so "anyway" would be wrong most of the time.
+  const reindexAnyway = useMemo(
+    () =>
+      latestByDatasource.length > 0 &&
+      latestByDatasource.every((r) => r.status === 'ready' && r.outcome === 'reused'),
+    [latestByDatasource],
+  );
 
   // Sync showLogs when the settings page flips the localStorage key.
   // Uses a storage event + a focus refetch so both same-tab and
@@ -251,24 +267,40 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
   };
 
   const handleReindex = async () => {
-    // Warn if there are manual schema edits: a re-index re-discovers the schema
-    // from the warehouse, so every manual edit (blurb, keywords, removed
-    // columns, deleted tables) is discarded. Best-effort — a failed count must
-    // not block the re-index.
-    let warn = '';
-    try {
-      const { since_last_index: n } = await api.listSchemaEdits(projectId);
-      if (n > 0) {
-        warn = `\n\nHeads up: you have ${n} manual schema edit${n === 1 ? '' : 's'} since the last index. Re-indexing re-discovers the schema from the warehouse, so all of them will be discarded. Review them in the schema editor first — they're saved in the edit history so you can re-apply.`;
+    // Two different actions behind one button, and the dialog has to describe
+    // the one that will actually happen.
+    //
+    // An ordinary re-index asks the agent to bring the index up to date: it
+    // reads the structure cheaply and, when nothing has moved, keeps what is
+    // there. So it does NOT drop the index, does not necessarily spend tokens,
+    // and does not necessarily discard manual edits — promising all three would
+    // be wrong in exactly the case that is now the common one.
+    //
+    // "Re-index anyway" forces a rebuild, and there the old wording is the
+    // accurate one: the index is dropped, the tokens are spent, and every
+    // manual edit goes.
+    if (reindexAnyway) {
+      // Warn about manual schema edits: a forced re-index re-discovers the
+      // schema from the warehouse, so every manual edit (blurb, keywords,
+      // removed columns, deleted tables) is discarded. Best-effort — a failed
+      // count must not block the re-index.
+      let warn = '';
+      try {
+        const { since_last_index: n } = await api.listSchemaEdits(projectId);
+        if (n > 0) {
+          warn = `\n\nHeads up: you have ${n} manual schema edit${n === 1 ? '' : 's'} since the last index. Re-indexing re-discovers the schema from the warehouse, so all of them will be discarded. Review them in the schema editor first — they're saved in the edit history so you can re-apply.`;
+        }
+      } catch { /* proceed without the warning if the count can't be fetched */ }
+      if (!confirm(`Rebuild the schema index anyway? The last run found no change and kept the existing index. This drops it and rebuilds from scratch, which costs time + LLM tokens.${warn}`)) {
+        return;
       }
-    } catch { /* proceed without the warning if the count can't be fetched */ }
-    if (!confirm(`Re-index schema? Drops the current index and rebuilds from scratch. Costs time + LLM tokens.${warn}`)) {
+    } else if (!confirm('Re-index schema? The warehouse is checked for structural changes first — if nothing has changed, the existing index is kept and nothing is spent.')) {
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      await api.reindexSchema(projectId);
+      await api.reindexSchema(projectId, reindexAnyway);
       reenterPending();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -361,7 +393,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     if (status.status === 'ready') {
       return (
         <Button size="xs" variant="subtle" leftSection={<IconRefresh size={14} />} onClick={handleReindex} loading={busy}>
-          Re-index
+          {reindexAnyway ? 'Re-index anyway' : 'Re-index'}
         </Button>
       );
     }
@@ -387,7 +419,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
       return (
         <Group gap="xs">
           <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={handleReindex} loading={busy}>
-            Re-index
+            {reindexAnyway ? 'Re-index anyway' : 'Re-index'}
           </Button>
         </Group>
       );
@@ -452,6 +484,12 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
                     : <IconAlertCircle size={12} color="var(--mantine-color-red-6)" />}
                   <Text size="xs" c="dimmed">
                     {run.status === 'ready' ? `${run.objects_indexed} ${objectNoun(run.kind)}` : 'failed'}
+                    {/* A reused index and a rebuilt one are otherwise identical
+                        here — same green check, same object count, same
+                        timestamp — so without this the operator cannot tell
+                        that pressing Re-index did nothing, and would not know
+                        to reach for "Re-index anyway". */}
+                    {run.status === 'ready' && run.outcome === 'reused' ? ' · no change' : ''}
                     {run.finished_at ? ` · ${new Date(run.finished_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
                   </Text>
                   {run.datasource_id === (primaryDatasourceId ?? run.datasource_id) && (

@@ -15,6 +15,7 @@ jest.mock('@/lib/api', () => ({
     cancelSchemaIndex: jest.fn(),
     listSchemaIndexLogs: jest.fn(),
     listSchemaIndexRuns: jest.fn(),
+    listSchemaEdits: jest.fn(),
   },
   objectNoun: (k: string | undefined) => (k && k.trim() ? k : 'objects'),
 }));
@@ -350,7 +351,7 @@ describe('SchemaIndexPanel', () => {
     mount();
     const btn = await screen.findByRole('button', { name: /Re-index/i });
     btn.click();
-    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1'));
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
     // Polling restarts → the next status fetch returns indexing → the in-flight
     // banner appears without a manual reload.
     await waitFor(() => expect(screen.getByText(/Discovering table schemas/)).toBeInTheDocument());
@@ -371,7 +372,7 @@ describe('SchemaIndexPanel', () => {
     mount();
     await waitFor(() => expect(screen.getByText(/42 tables/)).toBeInTheDocument());
     (await screen.findByRole('button', { name: /Re-index/i })).click();
-    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1'));
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
     await waitFor(() => expect(screen.getByText(/50 tables/)).toBeInTheDocument());
   });
 
@@ -425,5 +426,119 @@ describe('SchemaIndexPanel', () => {
     const links = screen.getAllByRole('link', { name: /history/i });
     expect(links).toHaveLength(1);
     expect(links[0]).toHaveAttribute('href', '/projects/p1/settings#warehouse');
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// A run that kept the existing index must SAY so, and the button must become
+// the way round it
+// ---------------------------------------------------------------------------
+//
+// Without this the two outcomes are indistinguishable: a reused index and a
+// rebuilt one both render a green check, the same object count and a
+// timestamp, so pressing Re-index and having nothing happen looks exactly like
+// pressing it and having everything happen.
+describe('SchemaIndexPanel — a reused index', () => {
+  const readyRun = (outcome: 'rebuilt' | 'reused' | undefined, datasourceID = 'wh_a') => ({
+    project_id: 'p1',
+    datasource_id: datasourceID,
+    datasource_name: datasourceID,
+    run_id: 'run-1',
+    kind: 'tables',
+    objects_indexed: 1416,
+    blurbs_generated: outcome === 'reused' ? 0 : 1416,
+    status: 'ready',
+    outcome,
+    started_at: '2026-12-24T10:00:00Z',
+    finished_at: '2026-12-24T10:00:03Z',
+  });
+
+  function mountWithRuns(runs: unknown[]) {
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({
+      status: 'ready', updated_at: '2026-12-24T10:00:03Z',
+    });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs });
+    (mockedApi.reindexSchema as jest.Mock).mockResolvedValue({ status: 'pending_indexing' });
+    (mockedApi.listSchemaEdits as jest.Mock).mockResolvedValue({ since_last_index: 0 });
+    return mount();
+  }
+
+  it('says "no change" in the roll-up', async () => {
+    mountWithRuns([readyRun('reused')]);
+    await waitFor(() => expect(screen.getByText(/no change/i)).toBeInTheDocument());
+  });
+
+  it('says nothing of the sort when the run rebuilt', async () => {
+    mountWithRuns([readyRun('rebuilt')]);
+    await waitFor(() => expect(screen.getByText(/1416 tables/)).toBeInTheDocument());
+    expect(screen.queryByText(/no change/i)).not.toBeInTheDocument();
+  });
+
+  // A record written before outcomes existed means rebuilt: that was the only
+  // thing a run could do.
+  it('treats a record with no outcome as a rebuild', async () => {
+    mountWithRuns([readyRun(undefined)]);
+    await waitFor(() => expect(screen.getByText(/1416 tables/)).toBeInTheDocument());
+    expect(screen.queryByText(/no change/i)).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /^Re-index$/i })).toBeInTheDocument();
+  });
+
+  it('turns the button into "Re-index anyway" and sends force=true', async () => {
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    mountWithRuns([readyRun('reused')]);
+
+    const btn = await screen.findByRole('button', { name: /Re-index anyway/i });
+    btn.click();
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', true));
+  });
+
+  it('keeps the plain button, and sends no force, after a rebuild', async () => {
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    mountWithRuns([readyRun('rebuilt')]);
+
+    const btn = await screen.findByRole('button', { name: /^Re-index$/i });
+    btn.click();
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
+  });
+
+  // Decided from EVERY datasource of the last run, not the primary: a project
+  // where one datasource rebuilt did not skip, and offering to force it would
+  // be offering to redo work that was just done.
+  it('stays the plain button when only some datasources were reused', async () => {
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    mountWithRuns([readyRun('reused', 'wh_a'), readyRun('rebuilt', 'wh_b')]);
+
+    const btn = await screen.findByRole('button', { name: /^Re-index$/i });
+    btn.click();
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
+  });
+
+  // The dialog has to describe the action that will actually happen. An
+  // ordinary re-index does not drop the index, does not necessarily spend
+  // tokens and does not necessarily discard manual edits — promising all three
+  // would be wrong in exactly the case that is now the common one.
+  it('asks a question that matches the branch it will take', async () => {
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+
+    mountWithRuns([readyRun('rebuilt')]);
+    (await screen.findByRole('button', { name: /^Re-index$/i })).click();
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
+    expect(confirmSpy.mock.calls[0][0]).toMatch(/checked for structural changes/i);
+    expect(confirmSpy.mock.calls[0][0]).not.toMatch(/drops the current index/i);
+  });
+
+  it('warns about discarded manual edits only on the forced path', async () => {
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    (mockedApi.listSchemaEdits as jest.Mock).mockResolvedValue({ since_last_index: 7 });
+    mountWithRuns([readyRun('reused')]);
+    (mockedApi.listSchemaEdits as jest.Mock).mockResolvedValue({ since_last_index: 7 });
+
+    (await screen.findByRole('button', { name: /Re-index anyway/i })).click();
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
+    const asked = confirmSpy.mock.calls[0][0] as string;
+    expect(asked).toMatch(/rebuild the schema index anyway/i);
+    expect(asked).toMatch(/7 manual schema edits/);
+    expect(asked).toMatch(/discarded/i);
   });
 });
