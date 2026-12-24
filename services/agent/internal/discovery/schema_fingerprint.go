@@ -1,0 +1,488 @@
+package discovery
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+
+	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
+	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
+)
+
+// How a structure fingerprint was read. Recorded for diagnosis and NEVER
+// compared: a deployment that gains or loses the bulk capability — a
+// middleware registered, a provider that grew one — must not read as a
+// changed structure. That the three agree is the ColumnLister contract, and
+// where they would not is the one failure this whole mechanism cannot survive.
+const (
+	// FingerprintSourceBulk is one ColumnLister round trip per dataset.
+	FingerprintSourceBulk = "bulk"
+	// FingerprintSourceFallback is the table-by-table walk.
+	FingerprintSourceFallback = "fallback"
+	// FingerprintSourceDiscovery is derived from a completed schema discovery
+	// rather than read for its own sake.
+	FingerprintSourceDiscovery = "discovery"
+	// FingerprintSourceCatalog is a catalog-shaped source's item list.
+	FingerprintSourceCatalog = "catalog"
+)
+
+// TableStructure is one table's structure: the key it is indexed under, and
+// its columns. Only the name and the type of each column — see Fingerprint for
+// what is deliberately left out.
+type TableStructure struct {
+	// Key is the qualified name the schema cache, the catalog line and the
+	// vector points all use, so a fingerprint's keys compare directly against
+	// the cache's schema_keys.
+	Key string
+	// Columns are the table's columns. Order is irrelevant: the hash sorts.
+	Columns []ColumnStructure
+}
+
+// ColumnStructure is a column reduced to what a downstream artifact names.
+type ColumnStructure struct {
+	Name string
+	Type string
+}
+
+// TableHash pairs a table's key with its own hash, so a comparison can say
+// WHICH tables moved rather than only that something did.
+//
+// Stored as a list rather than a map because a BSON field name cannot carry a
+// dot cleanly and every key here is `dataset.table`.
+type TableHash struct {
+	Key  string `bson:"key" json:"key"`
+	Hash string `bson:"hash" json:"hash"`
+}
+
+// Fingerprint is a source's structure reduced to hashes.
+//
+// What it covers: the set of tables, and for each one its column names and
+// types. What it deliberately does NOT cover, and why:
+//
+//   - Row counts and sample data. A warehouse that loads daily changes both
+//     every day, and a fingerprint that moves every day detects nothing.
+//   - Nullability. A column flipping between NULL and NOT NULL changes
+//     nothing any downstream artifact names: not the description written for
+//     the table, not the retrieval payload, not a query the model writes.
+//   - Column order. The hash sorts, so a reordered ordinal_position — which a
+//     table rebuild can produce with no change to the data — hashes equal.
+//
+// The hash format is an implementation detail rather than a wire format: it is
+// only ever compared against a value this same code wrote. Changing it costs
+// one full rebuild per datasource and then self-heals, so it is cheap to
+// change and must not be treated as frozen — but it is not free, so don't.
+type Fingerprint struct {
+	// Overall is the single value a comparison reads.
+	Overall string
+	// Tables are the per-table hashes, sorted by key.
+	Tables []TableHash
+	// Source says how this was read. Diagnostic only.
+	Source string
+}
+
+// Empty reports whether the fingerprint describes nothing. A source with no
+// tables is not a structure anybody can compare, and a run over one fails for
+// its own reasons before any of this matters.
+func (f Fingerprint) Empty() bool { return len(f.Tables) == 0 }
+
+// Keys returns the table keys, sorted, which is the set the cache is checked
+// against.
+func (f Fingerprint) Keys() []string {
+	keys := make([]string, 0, len(f.Tables))
+	for _, t := range f.Tables {
+		keys = append(keys, t.Key)
+	}
+	return keys
+}
+
+// hashOf returns the hex sha256 of s.
+func hashOf(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// hashTable reduces one table to a hash of its key and its columns.
+//
+// The encoding is LENGTH-PREFIXED rather than delimiter-joined. A plain
+// "name:type" join is ambiguous for any identifier containing the delimiter or
+// a newline — which PostgreSQL permits in a quoted identifier — so two
+// different column sets could hash alike, and a structural change would read
+// as no change at all. Prefixing each part with its length removes the
+// ambiguity for the same cost.
+func hashTable(key string, columns []ColumnStructure) string {
+	encoded := make([]string, 0, len(columns))
+	for _, c := range columns {
+		encoded = append(encoded, fmt.Sprintf("%d:%s=%d:%s", len(c.Name), c.Name, len(c.Type), c.Type))
+	}
+	sort.Strings(encoded)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d:%s\n", len(key), key)
+	for _, e := range encoded {
+		b.WriteString(e)
+		b.WriteByte('\n')
+	}
+	return hashOf(b.String())
+}
+
+// FingerprintTables reduces a set of table structures to a fingerprint.
+//
+// Duplicate keys are folded to the LAST one seen rather than hashed twice: a
+// provider that lists a table twice would otherwise produce a fingerprint that
+// no cache can ever match, since the cache holds one row per key.
+func FingerprintTables(tables []TableStructure, source string) Fingerprint {
+	byKey := make(map[string]string, len(tables))
+	for _, t := range tables {
+		if t.Key == "" {
+			continue
+		}
+		byKey[t.Key] = hashTable(t.Key, t.Columns)
+	}
+	return fingerprintFromHashes(byKey, source)
+}
+
+// fingerprintFromHashes folds per-table hashes into the overall hash.
+//
+// The overall hash is taken over the SORTED per-table hashes, each of which
+// already carries its own key, so it is independent of the order tables were
+// read in and still changes when any single table does.
+func fingerprintFromHashes(byKey map[string]string, source string) Fingerprint {
+	tables := make([]TableHash, 0, len(byKey))
+	for k, h := range byKey {
+		tables = append(tables, TableHash{Key: k, Hash: h})
+	}
+	sort.Slice(tables, func(i, j int) bool { return tables[i].Key < tables[j].Key })
+
+	hashes := make([]string, 0, len(tables))
+	for _, t := range tables {
+		hashes = append(hashes, t.Hash)
+	}
+	sort.Strings(hashes)
+
+	return Fingerprint{
+		Overall: hashOf(strings.Join(hashes, "\n")),
+		Tables:  tables,
+		Source:  source,
+	}
+}
+
+// FingerprintFromSchemas derives a fingerprint from a completed schema
+// discovery.
+//
+// Used on the rebuild path, where the discovered schemas are already in hand
+// and a second read of the same warehouse would be both a cost and a second
+// chance to disagree. The result is byte-identical to what FingerprintTables
+// produces over the same tables, which is what lets the next run compare a
+// bulk read against it.
+func FingerprintFromSchemas(schemas map[string]models.TableSchema, source string) Fingerprint {
+	byKey := make(map[string]string, len(schemas))
+	for key, s := range schemas {
+		cols := make([]ColumnStructure, 0, len(s.Columns))
+		for _, c := range s.Columns {
+			cols = append(cols, ColumnStructure{Name: c.Name, Type: c.Type})
+		}
+		byKey[key] = hashTable(key, cols)
+	}
+	return fingerprintFromHashes(byKey, source)
+}
+
+// FingerprintCatalog reduces a catalog-shaped source's item list to a
+// fingerprint. Such a source has no tables, so its structure IS its catalog.
+//
+// Each item contributes its ref, its kind and whether the credential can query
+// it. The kind is in because a ref whose kind flipped changes what the index
+// records and what may bind two datasources (see dimensionRefs); whether it is
+// queryable is in because an item the credential can no longer read is dropped
+// from the index, which is a change to what the index holds. The TEXT of
+// Unavailable is out: it is a reason, not a structure, and its wording is the
+// source's to vary.
+//
+// The descriptions themselves are out too, deliberately. They are what gets
+// embedded, so a source that rewrites its own prose does change the index —
+// but a catalog's prose is editorial and tends to churn, and a re-index is
+// reachable from the override for exactly that. Structure here means the same
+// thing it means for tables: what exists and what kind it is.
+func FingerprintCatalog(items []gowarehouse.CatalogItem) Fingerprint {
+	byKey := make(map[string]string, len(items))
+	for _, it := range items {
+		if it.Ref == "" {
+			continue
+		}
+		byKey[it.Ref] = hashTable(it.Ref, []ColumnStructure{
+			{Name: "kind", Type: it.Kind},
+			{Name: "queryable", Type: fmt.Sprintf("%t", it.Queryable())},
+		})
+	}
+	return fingerprintFromHashes(byKey, FingerprintSourceCatalog)
+}
+
+// StructureDelta is what moved between two fingerprints, by table.
+//
+// Column-level detail is NOT here: a fingerprint holds hashes, so it can say
+// which tables changed but not how. The previous columns live in the schema
+// cache under the same configuration, which is where the caller reads them
+// from — one bounded, projected query over just the changed keys, rather than
+// a second copy of every column list in a document that would reach megabytes
+// on an ERP-scale warehouse.
+type StructureDelta struct {
+	Added   []string
+	Removed []string
+	Changed []string
+}
+
+// Any reports whether anything moved.
+func (d StructureDelta) Any() bool {
+	return len(d.Added) > 0 || len(d.Removed) > 0 || len(d.Changed) > 0
+}
+
+// DiffFingerprints reports which tables were added, removed, or changed
+// between two fingerprints. All three lists are sorted.
+func DiffFingerprints(prev, cur Fingerprint) StructureDelta {
+	prevByKey := make(map[string]string, len(prev.Tables))
+	for _, t := range prev.Tables {
+		prevByKey[t.Key] = t.Hash
+	}
+	curByKey := make(map[string]string, len(cur.Tables))
+	for _, t := range cur.Tables {
+		curByKey[t.Key] = t.Hash
+	}
+
+	var d StructureDelta
+	for key, hash := range curByKey {
+		prevHash, existed := prevByKey[key]
+		switch {
+		case !existed:
+			d.Added = append(d.Added, key)
+		case prevHash != hash:
+			d.Changed = append(d.Changed, key)
+		}
+	}
+	for key := range prevByKey {
+		if _, still := curByKey[key]; !still {
+			d.Removed = append(d.Removed, key)
+		}
+	}
+	sort.Strings(d.Added)
+	sort.Strings(d.Removed)
+	sort.Strings(d.Changed)
+	return d
+}
+
+// Why an index run rebuilt, or did not. Stamped on the run and logged, so the
+// answer to "why did pressing Re-index do nothing?" — or "why did it rebuild
+// when nothing changed?" — is a word rather than an investigation.
+const (
+	// ReasonForced: the operator asked for a rebuild regardless.
+	ReasonForced = "forced"
+	// ReasonNoBaseline: nothing is recorded about this datasource's structure,
+	// so there is nothing to compare and nothing may be assumed.
+	ReasonNoBaseline = "no_baseline"
+	// ReasonNoStructure: the source reports no tables at all. Treated as
+	// unreadable rather than as "every table was dropped" — see Decide.
+	ReasonNoStructure = "no_structure"
+	// ReasonStructureChanged: tables or columns moved.
+	ReasonStructureChanged = "structure_changed"
+	// ReasonBlurbModelChanged: the descriptions would be written by a
+	// different model than the ones in the index.
+	ReasonBlurbModelChanged = "blurb_model_changed"
+	// ReasonEmbeddingModelChanged: the vectors would be produced by a
+	// different model than the ones in the index.
+	ReasonEmbeddingModelChanged = "embedding_model_changed"
+	// ReasonNoPoints: this datasource has nothing in the vector store, so
+	// there is no index to keep.
+	ReasonNoPoints = "no_points"
+	// ReasonCacheEmpty: nothing is cached for this configuration. The
+	// deliberate case — a cleared cache, a re-scope, an idle reap.
+	ReasonCacheEmpty = "cache_empty"
+	// ReasonCacheIncomplete: SOME of the cache is there and some is not, which
+	// is the failure a row-level reaper can leave behind and which reads as a
+	// complete cache to every other consumer.
+	ReasonCacheIncomplete = "cache_incomplete"
+	// ReasonUnchanged: nothing to rebuild.
+	ReasonUnchanged = "unchanged"
+)
+
+// maxReportedMissingKeys bounds how many keys a cache-incomplete log line
+// names. Enough to recognise the shape of what went missing — one dataset, one
+// alphabetical run, a scatter — without printing a thousand table names into a
+// log a human is reading. The count is always reported in full.
+const maxReportedMissingKeys = 20
+
+// Baseline is what was recorded about a datasource the last time its index was
+// built: the structure it was built from, and the models that built it.
+type Baseline struct {
+	Fingerprint Fingerprint
+	// Undescribed are tables the structure named that the run could not
+	// describe. They are in the structure and NOT in the cache, so the cache
+	// check has to know about them or a warehouse with one unreadable table
+	// reports a partial cache on every run, forever.
+	Undescribed []string
+	// BlurbModel and EmbeddingModel are what wrote the descriptions and the
+	// vectors. An unchanged structure is not the same as nothing to do: a
+	// re-index is also how a new model reaches the index.
+	BlurbModel     string
+	EmbeddingModel string
+}
+
+// DecisionInputs is everything the skip decision reads. Deliberately plain
+// data: the decision is the part that must be exhaustively testable, and it
+// should not need a warehouse, a Mongo or a vector store to exercise.
+type DecisionInputs struct {
+	// Forced is the operator's override.
+	Forced bool
+	// Stored is the recorded baseline, or nil when there is none.
+	Stored *Baseline
+	// Current is the structure as it is now.
+	Current Fingerprint
+	// BlurbModel and EmbeddingModel are what this run would use.
+	BlurbModel     string
+	EmbeddingModel string
+	// PointCount is how many vector points this datasource has.
+	PointCount uint64
+	// CatalogShaped says the datasource has one catalog row rather than a row
+	// per table, so the cache check is presence rather than a set comparison.
+	CatalogShaped     bool
+	CatalogRowPresent bool
+	// CachedKeys is the schema_key set cached for this configuration.
+	CachedKeys map[string]struct{}
+}
+
+// Decision is what an index run does, and why.
+type Decision struct {
+	// Skip says the index is already correct and nothing needs rebuilding.
+	Skip bool
+	// Reason is one of the Reason* constants.
+	Reason string
+	// Delta is what moved, when the structure moved and there was a baseline
+	// to compare against.
+	Delta StructureDelta
+	// MissingKeys names what the cache is missing, capped; MissingCount is the
+	// true total.
+	MissingKeys  []string
+	MissingCount int
+}
+
+// Decide answers whether an index run can keep what is already indexed.
+//
+// The skip fires only when EVERY condition holds, and the checks are ordered so
+// the reason an operator reads is the most informative one that applies. The
+// conditions are not independent nice-to-haves; each one is a way the index can
+// be wrong while the structure is right:
+//
+//   - the structure matches, and
+//   - the models that would write the index are the ones that wrote it, and
+//   - the datasource actually has points, and
+//   - the cache holds exactly what the recorded structure says it should.
+//
+// That last one is why this exists in this shape. MongoDB's TTL deletes
+// documents one at a time, so a reap — or an interrupted touch that left some
+// rows dated earlier than their siblings — can leave half a datasource behind,
+// and a half cache reads as a complete one to every consumer. A fingerprint
+// match over half a cache would finish `ready` having rebuilt nothing. The
+// check is possible in exactly the place the skip is, because both need the
+// same recorded structure.
+func Decide(in DecisionInputs) Decision {
+	if in.Forced {
+		return Decision{Reason: ReasonForced}
+	}
+	if in.Stored == nil || in.Stored.Fingerprint.Empty() {
+		return Decision{Reason: ReasonNoBaseline}
+	}
+	// A source that now reports nothing is far more likely to be unreachable,
+	// or to have had its grants changed, than to have had every table dropped.
+	// Rebuilding is right either way — and discovery then fails with its own
+	// "no tables discovered — check datasets and warehouse permissions", which
+	// is the message an operator can act on. Recording it as a structural
+	// change is what must not happen: a delta saying every table was removed
+	// is a false statement that a human would later be asked to review.
+	if in.Current.Empty() {
+		return Decision{Reason: ReasonNoStructure}
+	}
+	if in.Current.Overall != in.Stored.Fingerprint.Overall {
+		return Decision{
+			Reason: ReasonStructureChanged,
+			Delta:  DiffFingerprints(in.Stored.Fingerprint, in.Current),
+		}
+	}
+	if in.Stored.BlurbModel != in.BlurbModel {
+		return Decision{Reason: ReasonBlurbModelChanged}
+	}
+	if in.Stored.EmbeddingModel != in.EmbeddingModel {
+		return Decision{Reason: ReasonEmbeddingModelChanged}
+	}
+	if in.PointCount == 0 {
+		return Decision{Reason: ReasonNoPoints}
+	}
+	if d, ok := decideCache(in); !ok {
+		return d
+	}
+	return Decision{Skip: true, Reason: ReasonUnchanged}
+}
+
+// decideCache runs the partial-cache check, returning (decision, false) when
+// the cache is not what the recorded structure describes.
+//
+// An EMPTY cache and a PARTIAL one are reported differently on purpose. Three
+// ordinary things empty a datasource's cache — the Clear schema cache action, a
+// table-scope change, and the idle retention reclaiming an unused project — and
+// all three are followed by exactly the rebuild this returns. A partial cache
+// is the one that should never happen, and conflating them would bury it under
+// the three routine cases, in a log line whose whole purpose is to leave a
+// trace of a reap that split a datasource.
+func decideCache(in DecisionInputs) (Decision, bool) {
+	if in.CatalogShaped {
+		// One document holds the whole catalog, so it is either there or it is
+		// not; there is no partial state to detect.
+		if !in.CatalogRowPresent {
+			return Decision{Reason: ReasonCacheEmpty}, false
+		}
+		return Decision{}, true
+	}
+
+	// What the cache SHOULD hold: the structure, less the tables this
+	// datasource's last index could not describe. Those are in the warehouse
+	// and were never cached, so counting them as missing would report a
+	// partial cache for good.
+	undescribed := make(map[string]struct{}, len(in.Stored.Undescribed))
+	for _, k := range in.Stored.Undescribed {
+		undescribed[k] = struct{}{}
+	}
+	var expected []string
+	for _, t := range in.Stored.Fingerprint.Tables {
+		if _, skip := undescribed[t.Key]; !skip {
+			expected = append(expected, t.Key)
+		}
+	}
+
+	if len(in.CachedKeys) == 0 {
+		return Decision{Reason: ReasonCacheEmpty}, false
+	}
+
+	var missing []string
+	for _, key := range expected {
+		if _, ok := in.CachedKeys[key]; !ok {
+			missing = append(missing, key)
+		}
+	}
+	// Extra rows are a divergence too: the cache would be describing tables the
+	// recorded structure does not name. It should not be reachable — a save
+	// replaces a datasource's rows wholesale — but "the cache is not what the
+	// fingerprint describes" is the condition, and answering it in one
+	// direction only would let the unreachable case through silently.
+	extra := len(in.CachedKeys) - (len(expected) - len(missing))
+
+	if len(missing) > 0 || extra != 0 {
+		sort.Strings(missing)
+		capped := missing
+		if len(capped) > maxReportedMissingKeys {
+			capped = capped[:maxReportedMissingKeys]
+		}
+		return Decision{
+			Reason:       ReasonCacheIncomplete,
+			MissingKeys:  capped,
+			MissingCount: len(missing),
+		}, false
+	}
+	return Decision{}, true
+}

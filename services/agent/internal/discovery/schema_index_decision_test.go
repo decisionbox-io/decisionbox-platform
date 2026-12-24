@@ -1,0 +1,310 @@
+package discovery
+
+import (
+	"reflect"
+	"testing"
+)
+
+// keys builds a cached-key set.
+func keys(ks ...string) map[string]struct{} {
+	m := make(map[string]struct{}, len(ks))
+	for _, k := range ks {
+		m[k] = struct{}{}
+	}
+	return m
+}
+
+// A datasource whose structure, models, points and cache are all as recorded.
+// Each test below takes this and breaks exactly one thing.
+func healthy() DecisionInputs {
+	fp := FingerprintTables([]TableStructure{
+		tbl("s.orders", col("id", "INT64")),
+		tbl("s.items", col("sku", "STRING")),
+	}, FingerprintSourceBulk)
+	return DecisionInputs{
+		Stored: &Baseline{
+			Fingerprint:    fp,
+			BlurbModel:     "anthropic/claude-haiku-5-5",
+			EmbeddingModel: "openai/text-embedding-3-large",
+		},
+		Current:        fp,
+		BlurbModel:     "anthropic/claude-haiku-5-5",
+		EmbeddingModel: "openai/text-embedding-3-large",
+		PointCount:     2,
+		CachedKeys:     keys("s.orders", "s.items"),
+	}
+}
+
+func TestDecide_SkipsWhenNothingChanged(t *testing.T) {
+	got := Decide(healthy())
+	if !got.Skip || got.Reason != ReasonUnchanged {
+		t.Fatalf("an unchanged datasource must skip: %+v", got)
+	}
+}
+
+// Each of these must rebuild EVEN THOUGH the fingerprint matches. They are the
+// four ways the index can be wrong while the structure is right.
+func TestDecide_RebuildsDespiteAMatchingFingerprint(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*DecisionInputs)
+		want   string
+	}{
+		{"a new description model", func(in *DecisionInputs) {
+			in.BlurbModel = "anthropic/claude-opus-5"
+		}, ReasonBlurbModelChanged},
+		{"a new embedding model", func(in *DecisionInputs) {
+			in.EmbeddingModel = "voyage/voyage-3"
+		}, ReasonEmbeddingModelChanged},
+		{"no points", func(in *DecisionInputs) {
+			in.PointCount = 0
+		}, ReasonNoPoints},
+		{"a cache missing a row", func(in *DecisionInputs) {
+			in.CachedKeys = keys("s.orders")
+		}, ReasonCacheIncomplete},
+		{"an empty cache", func(in *DecisionInputs) {
+			in.CachedKeys = nil
+		}, ReasonCacheEmpty},
+		{"the operator forced it", func(in *DecisionInputs) {
+			in.Forced = true
+		}, ReasonForced},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := healthy()
+			c.mutate(&in)
+			got := Decide(in)
+			if got.Skip {
+				t.Fatalf("%s must rebuild, not skip", c.name)
+			}
+			if got.Reason != c.want {
+				t.Fatalf("reason = %q, want %q", got.Reason, c.want)
+			}
+		})
+	}
+}
+
+// force beats everything, including a healthy datasource — and it must not
+// report a partial cache on the way past, because the forced path is about to
+// delete the cache rather than find them missing.
+func TestDecide_ForcedShortCircuits(t *testing.T) {
+	in := healthy()
+	in.Forced = true
+	in.CachedKeys = keys("s.orders") // would otherwise be cache_incomplete
+	got := Decide(in)
+	if got.Reason != ReasonForced || got.Skip {
+		t.Fatalf("forced must rebuild with reason forced: %+v", got)
+	}
+	if len(got.MissingKeys) != 0 {
+		t.Fatal("a forced rebuild must not report missing cache keys; nothing went missing")
+	}
+}
+
+// No baseline: neither skip, nor fail the cache check. The two need the same
+// recorded structure, so a datasource indexed before any of this existed
+// cannot fall into a rebuild loop over a comparison that was never possible.
+func TestDecide_NoBaselineNeitherSkipsNorFailsTheCacheCheck(t *testing.T) {
+	in := healthy()
+	in.Stored = nil
+	in.CachedKeys = nil // no cache either
+	got := Decide(in)
+	if got.Skip {
+		t.Fatal("a datasource with no recorded structure must not skip")
+	}
+	if got.Reason != ReasonNoBaseline {
+		t.Fatalf("reason = %q, want %q — not a cache complaint", got.Reason, ReasonNoBaseline)
+	}
+	if got.Delta.Any() {
+		t.Fatal("there is nothing to compare against, so there is no delta to record")
+	}
+}
+
+// A stored baseline that is itself empty is no baseline.
+func TestDecide_EmptyBaselineIsNoBaseline(t *testing.T) {
+	in := healthy()
+	in.Stored = &Baseline{Fingerprint: FingerprintTables(nil, "x")}
+	if got := Decide(in); got.Reason != ReasonNoBaseline || got.Skip {
+		t.Fatalf("an empty recorded structure must read as no baseline: %+v", got)
+	}
+}
+
+func TestDecide_StructureChangedCarriesTheDelta(t *testing.T) {
+	in := healthy()
+	in.Current = FingerprintTables([]TableStructure{
+		tbl("s.orders", col("id", "INT64"), col("discount", "FLOAT64")),
+		tbl("s.shipments", col("id", "INT64")),
+	}, FingerprintSourceBulk)
+
+	got := Decide(in)
+	if got.Skip || got.Reason != ReasonStructureChanged {
+		t.Fatalf("a changed structure must rebuild: %+v", got)
+	}
+	want := StructureDelta{
+		Added:   []string{"s.shipments"},
+		Removed: []string{"s.items"},
+		Changed: []string{"s.orders"},
+	}
+	if !reflect.DeepEqual(got.Delta, want) {
+		t.Fatalf("delta = %+v, want %+v", got.Delta, want)
+	}
+}
+
+// A source that now reports NOTHING is treated as unreadable, not as a
+// warehouse whose every table was dropped. Rebuilding is right either way —
+// discovery then fails with the message an operator can act on — but recording
+// "every table was removed" would put a false statement in front of the human
+// who later reviews it.
+func TestDecide_AnEmptyReadIsNotAMassDeletion(t *testing.T) {
+	in := healthy()
+	in.Current = FingerprintTables(nil, FingerprintSourceBulk)
+	got := Decide(in)
+	if got.Skip {
+		t.Fatal("a source reporting no tables must not skip")
+	}
+	if got.Reason != ReasonNoStructure {
+		t.Fatalf("reason = %q, want %q", got.Reason, ReasonNoStructure)
+	}
+	if got.Delta.Any() {
+		t.Fatalf("an unreadable source must record no delta, got %+v", got.Delta)
+	}
+}
+
+// The structure reason wins over a model change, because it is the more
+// informative answer when both are true.
+func TestDecide_StructureReasonWinsOverAModelChange(t *testing.T) {
+	in := healthy()
+	in.Current = FingerprintTables([]TableStructure{tbl("s.orders", col("id", "STRING"))}, "x")
+	in.BlurbModel = "something/else"
+	if got := Decide(in); got.Reason != ReasonStructureChanged {
+		t.Fatalf("reason = %q, want %q", got.Reason, ReasonStructureChanged)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The partial-cache check
+// ---------------------------------------------------------------------------
+
+// A table the warehouse HAS and the last index could not describe is in the
+// structure and not in the cache. Counting it as missing would report a partial
+// cache on every single run, forever, on exactly the warehouses this exists
+// for — one unreadable table out of 1,400 is an ordinary state of affairs.
+func TestDecide_UndescribedTablesAreNotMissingCacheRows(t *testing.T) {
+	fp := FingerprintTables([]TableStructure{
+		tbl("s.orders", col("id", "INT64")),
+		tbl("s.locked", col("id", "INT64")),
+	}, FingerprintSourceBulk)
+	in := DecisionInputs{
+		Stored: &Baseline{
+			Fingerprint:    fp,
+			Undescribed:    []string{"s.locked"},
+			BlurbModel:     "m",
+			EmbeddingModel: "e",
+		},
+		Current:        fp,
+		BlurbModel:     "m",
+		EmbeddingModel: "e",
+		PointCount:     1,
+		CachedKeys:     keys("s.orders"),
+	}
+	got := Decide(in)
+	if !got.Skip || got.Reason != ReasonUnchanged {
+		t.Fatalf("a table recorded as undescribed must not count as a missing cache row: %+v", got)
+	}
+}
+
+// ... but a table that is NOT recorded as undescribed and is missing is the
+// failure this check exists for.
+func TestDecide_MissingKeysAreNamedAndCounted(t *testing.T) {
+	var tables []TableStructure
+	for _, k := range []string{"a", "b", "c", "d", "e", "f"} {
+		tables = append(tables, tbl("s."+k, col("id", "INT64")))
+	}
+	fp := FingerprintTables(tables, FingerprintSourceBulk)
+	in := DecisionInputs{
+		Stored:         &Baseline{Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e"},
+		Current:        fp,
+		BlurbModel:     "m",
+		EmbeddingModel: "e",
+		PointCount:     6,
+		CachedKeys:     keys("s.a", "s.b"),
+	}
+	got := Decide(in)
+	if got.Skip || got.Reason != ReasonCacheIncomplete {
+		t.Fatalf("a half cache must never be skipped: %+v", got)
+	}
+	if got.MissingCount != 4 {
+		t.Fatalf("MissingCount = %d, want 4", got.MissingCount)
+	}
+	if !reflect.DeepEqual(got.MissingKeys, []string{"s.c", "s.d", "s.e", "s.f"}) {
+		t.Fatalf("MissingKeys = %v, want the four missing keys, sorted", got.MissingKeys)
+	}
+}
+
+// The named list is capped so a log line a human reads stays readable; the
+// count is not.
+func TestDecide_MissingKeysAreCapped(t *testing.T) {
+	var tables []TableStructure
+	for i := range 100 {
+		tables = append(tables, tbl(string(rune('a'+i%26))+string(rune('a'+i/26))+".t", col("id", "INT64")))
+	}
+	fp := FingerprintTables(tables, FingerprintSourceBulk)
+	in := DecisionInputs{
+		Stored:         &Baseline{Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e"},
+		Current:        fp,
+		BlurbModel:     "m",
+		EmbeddingModel: "e",
+		PointCount:     100,
+		CachedKeys:     keys("aa.t"),
+	}
+	got := Decide(in)
+	if got.Reason != ReasonCacheIncomplete {
+		t.Fatalf("reason = %q", got.Reason)
+	}
+	if len(got.MissingKeys) != maxReportedMissingKeys {
+		t.Fatalf("named keys = %d, want the cap of %d", len(got.MissingKeys), maxReportedMissingKeys)
+	}
+	if got.MissingCount != 99 {
+		t.Fatalf("MissingCount = %d, want the true total of 99", got.MissingCount)
+	}
+}
+
+// A cache holding a row the recorded structure does not name is a divergence
+// too. It should be unreachable — a save replaces a datasource's rows
+// wholesale — but the condition is "the cache is not what the fingerprint
+// describes", and answering it in one direction only would let the
+// unreachable case through in silence.
+func TestDecide_ExtraCachedRowsAreADivergence(t *testing.T) {
+	in := healthy()
+	in.CachedKeys = keys("s.orders", "s.items", "s.ghost")
+	if got := Decide(in); got.Skip || got.Reason != ReasonCacheIncomplete {
+		t.Fatalf("an extra cached row must stop the skip: %+v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Catalog-shaped sources: one row, so presence is the only check
+// ---------------------------------------------------------------------------
+
+func TestDecide_CatalogShaped(t *testing.T) {
+	fp := FingerprintTables([]TableStructure{tbl("activeUsers", col("kind", "metric"))}, FingerprintSourceCatalog)
+	base := DecisionInputs{
+		Stored:            &Baseline{Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e"},
+		Current:           fp,
+		BlurbModel:        "m",
+		EmbeddingModel:    "e",
+		PointCount:        1,
+		CatalogShaped:     true,
+		CatalogRowPresent: true,
+		// Deliberately no CachedKeys: a catalog source has none, and the
+		// table-shaped set comparison must not be applied to it.
+	}
+	if got := Decide(base); !got.Skip || got.Reason != ReasonUnchanged {
+		t.Fatalf("an unchanged catalog source must skip even with no cached table keys: %+v", got)
+	}
+
+	gone := base
+	gone.CatalogRowPresent = false
+	if got := Decide(gone); got.Skip || got.Reason != ReasonCacheEmpty {
+		t.Fatalf("a missing catalog row must rebuild: %+v", got)
+	}
+}
