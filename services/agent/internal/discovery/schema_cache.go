@@ -68,6 +68,11 @@ type FingerprintStore interface {
 	Find(ctx context.Context, projectID, warehouseID, warehouseHash string) (*models.SchemaFingerprintEntry, error)
 	Save(ctx context.Context, entry *models.SchemaFingerprintEntry) error
 	Validate(ctx context.Context, projectID, warehouseID, warehouseHash, runID string) error
+	// Clear removes the record, for a run that rebuilt but cannot say what
+	// from. Required rather than optional: without it such a run leaves a
+	// record describing an index that no longer exists, and a later run whose
+	// warehouse happens to match it skips over the wrong index.
+	Clear(ctx context.Context, projectID, warehouseID, warehouseHash string) error
 }
 
 // ChangeRecorder appends the record of a detected structural change.

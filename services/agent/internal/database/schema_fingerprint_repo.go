@@ -113,6 +113,32 @@ func (r *SchemaFingerprintRepository) Save(ctx context.Context, entry *models.Sc
 	return nil
 }
 
+// Clear removes the recorded structure for this datasource and configuration.
+//
+// For a run that rebuilt the index but cannot say what from: a forced rebuild
+// whose structural read failed, or one that left discovered tables out of the
+// index. Leaving the previous record standing would be worse than having none,
+// because it would describe an index that no longer exists — and a later run
+// whose warehouse happened to match it would skip over the wrong index
+// entirely. No record means the next run rebuilds once and records properly,
+// which is the honest answer and self-correcting.
+func (r *SchemaFingerprintRepository) Clear(ctx context.Context, projectID, warehouseID, warehouseHash string) error {
+	if projectID == "" {
+		return errors.New("projectID is required")
+	}
+	if warehouseHash == "" {
+		return errors.New("warehouseHash is required")
+	}
+	if _, err := r.col().DeleteOne(ctx, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseIDCond(warehouseID),
+		"warehouse_hash": warehouseHash,
+	}); err != nil {
+		return fmt.Errorf("schema fingerprint clear: %w", err)
+	}
+	return nil
+}
+
 // Validate records that the recorded structure was checked and still matches,
 // without rewriting it.
 //

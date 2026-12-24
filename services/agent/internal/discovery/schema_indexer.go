@@ -513,7 +513,14 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 	for key := range schemas {
 		cached[key] = struct{}{}
 	}
-	si.recordStructure(ctx, opts, pass, cached)
+	// Whether this index holds every table discovery described. It does not
+	// when a description failed: the generator has a failure budget, so the
+	// build succeeds with those tables cached but absent from the vector store
+	// — unsearchable. They are in the cache, so the completeness check cannot
+	// see them, and a baseline recorded over them would let every later run
+	// skip while they stayed missing. Before this mechanism existed, an
+	// ordinary re-index retried them.
+	si.recordStructure(ctx, opts, pass, cached, len(items) == len(schemas))
 
 	embeddingDur := time.Since(embedStart)
 	applog.WithFields(applog.Fields{
@@ -912,7 +919,7 @@ func (si *SchemaIndexer) buildCatalogIndex(ctx context.Context, opts IndexOption
 	// than one per table, so nothing here can be undescribed: the items either
 	// reached the index or were dropped as unusable, and a dropped item is
 	// recorded in the structure exactly as the source reported it.
-	si.recordStructure(ctx, opts, pass, pass.Read.Keys())
+	si.recordStructure(ctx, opts, pass, pass.Read.Keys(), len(points) == len(indexable))
 
 	// Close out progress. The catalog path has no per-item leg to report
 	// against — one metadata read, one embedding batch, one upsert — so the
@@ -1161,16 +1168,6 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 	if !si.fingerprintingActive() {
 		return structurePass{Decision: Decision{Reason: ReasonNoBaseline}}
 	}
-	if si.Force {
-		// Deliberately before the read. The operator has said to rebuild
-		// regardless, so reading the structure could only produce a comparison
-		// nobody asked for — and on a source without the bulk capability that
-		// read is a walk over every table.
-		applog.WithField("warehouse_id", si.WarehouseID).
-			Info("schema_indexer: rebuild forced; skipping the structure comparison")
-		return structurePass{Decision: Decision{Reason: ReasonForced}}
-	}
-
 	start := time.Now()
 	if si.Progress != nil {
 		if err := si.Progress.SetPhase(ctx, opts.ProjectID, models.SchemaIndexPhaseStructureFingerprint); err != nil {
@@ -1183,6 +1180,27 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 		applog.WithError(err).WithField("warehouse_id", si.WarehouseID).
 			Warn("schema_indexer: could not read the source's structure; rebuilding (the rebuild will report why the source is unreachable)")
 		return structurePass{Decision: Decision{Reason: ReasonNoStructure}, Duration: time.Since(start)}
+	}
+
+	// A forced rebuild reads the structure but does NOT compare it. The
+	// operator has said to rebuild regardless, so the comparison is not wanted
+	// — but the READ is, because the rebuild has to record what it built from.
+	//
+	// It used to skip the read too, to save a table-by-table walk on a source
+	// with no bulk capability. That was the wrong trade twice over: the run is
+	// about to pay for a full discovery with samples and an LLM pass, against
+	// which one metadata read is a rounding error — and without it the forced
+	// rebuild left the PREVIOUS record standing, describing an index that no
+	// longer exists. A warehouse that moved, was force-rebuilt, and later
+	// returned to its earlier shape would then match that stale record and skip
+	// over an index built from something else.
+	if si.Force {
+		applog.WithField("warehouse_id", si.WarehouseID).
+			Info("schema_indexer: rebuild forced; the structure is read to record it, not to compare it")
+		return structurePass{
+			Decision: Decision{Reason: ReasonForced}, Read: read,
+			Current: read.Fingerprint(), Duration: time.Since(start),
+		}
 	}
 
 	in := DecisionInputs{
@@ -1385,9 +1403,40 @@ func (si *SchemaIndexer) reuseIndex(ctx context.Context, opts IndexOptions, pass
 //
 // Best-effort throughout: a failure here costs the NEXT run its comparison,
 // which makes it rebuild. That is the direction to fail in.
-func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions, pass structurePass, indexed map[string]struct{}) {
+func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions, pass structurePass, indexed map[string]struct{}, complete bool) {
 	read := pass.Read
-	if si.Fingerprints == nil || si.WarehouseHash == "" || pass.Current.Empty() {
+	if si.Fingerprints == nil || si.WarehouseHash == "" {
+		return
+	}
+
+	// A run that rebuilt but cannot vouch for what it built must leave NO
+	// record, rather than leave the previous one standing. Two ways that
+	// happens, and they fail the same way: the old record describes an index
+	// that no longer exists, so a later run whose warehouse happens to match it
+	// skips over the wrong index entirely.
+	//
+	//   - The structure could not be read (the source was unreachable), so
+	//     there is nothing to record.
+	//   - A description failed, so the index is missing tables the cache has.
+	//     The completeness check cannot see those — they ARE cached — and a
+	//     record over them would let every later run skip while they stayed
+	//     unsearchable. Clearing means the next re-index rebuilds and retries
+	//     them, which is what happened before this mechanism existed. A
+	//     datasource with a permanently undescribable table therefore never
+	//     skips, which is correct: its index is permanently incomplete, and the
+	//     re-index is how it gets another attempt.
+	if pass.Current.Empty() || !complete {
+		why := "the structure could not be read"
+		if !pass.Current.Empty() {
+			why = "some tables could not be described, so the index is missing them"
+		}
+		applog.WithFields(applog.Fields{
+			"warehouse_id": si.WarehouseID,
+			"why":          why,
+		}).Info("schema_indexer: not recording a structure for this index; the next re-index will rebuild rather than compare")
+		if err := si.Fingerprints.Clear(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash); err != nil {
+			applog.WithError(err).Warn("schema_indexer: could not clear the previous structure record; a later run could reuse an index this one replaced")
+		}
 		return
 	}
 
@@ -1453,10 +1502,24 @@ func (si *SchemaIndexer) recordChange(ctx context.Context, opts IndexOptions, pa
 
 	previous := pass.PreviousColumns
 	current := read.ColumnsByKey()
+	// The per-table hashes the record was compared against. A cached column
+	// list is only the PREVIOUS structure if it hashes to the one recorded for
+	// that table — and it does not always, because a rebuild saves the newly
+	// discovered columns BEFORE the descriptions and embeddings that can fail
+	// after them. A later successful run would then compare the new cached
+	// columns against themselves and record a changed table with no column
+	// changes, which is a false statement rather than an incomplete one.
+	storedHashes := map[string]string{}
+	if pass.Stored != nil {
+		for _, th := range pass.Stored.TableHashes {
+			storedHashes[th.Key] = th.Hash
+		}
+	}
+
 	retyped := make([]models.TableColumnChange, 0, len(changed))
 	for _, key := range changed {
 		prev, known := previous[key]
-		if !known {
+		if !known || hashTable(key, columnStructuresFrom(prev)) != storedHashes[key] {
 			retyped = append(retyped, models.TableColumnChange{Table: key, ColumnsUnknown: true})
 			continue
 		}
@@ -1487,6 +1550,16 @@ func (si *SchemaIndexer) recordChange(ctx context.Context, opts IndexOptions, pa
 // compared. Matches the cap the change record applies to its own lists, so the
 // work done and the work kept are the same.
 const maxRecordedChangeTables = 200
+
+// columnStructuresFrom reduces cached columns to what the hash covers, so a
+// cached list can be checked against the hash recorded for that table.
+func columnStructuresFrom(cols []models.ColumnInfo) []ColumnStructure {
+	out := make([]ColumnStructure, 0, len(cols))
+	for _, c := range cols {
+		out = append(out, ColumnStructure{Name: c.Name, Type: c.Type})
+	}
+	return out
+}
 
 // columnChange diffs one table's previous columns against its current ones.
 //

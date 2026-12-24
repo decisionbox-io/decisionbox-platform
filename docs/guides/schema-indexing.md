@@ -143,11 +143,13 @@ An unchanged structure is not the same as nothing to do, so the run also checks:
 
 A datasource indexed before any of this existed has no recorded structure, so its first re-index rebuilds and records one. It is not reported as a problem — there is nothing to compare against, which is a different thing from a comparison that failed.
 
+Two kinds of run deliberately leave **no** record, so the next re-index rebuilds rather than compares. One whose structural read failed cannot say what it built from. And one that could not **describe** every table it discovered has an index missing those tables — the description generator has a failure budget, so the build succeeds with them cached but absent from the index, and a record over them would let every later run keep an index that is permanently short. A datasource with a table that can never be described therefore never reuses its index, which is correct: the re-index is how that table gets another attempt.
+
 ### What the check does NOT cover
 
 The structure is the warehouse's, so anything that changes the index without changing the warehouse is invisible to it:
 
-- **A manual schema edit.** Edits live in the cache rows, so a run that keeps the index keeps them too. (A rebuild still discards them, as it always has.)
+- **A manual schema edit.** Edits live in the cache rows, so a run that keeps the index keeps them too — but any rebuild still discards them, as it always has, and a run that finds a reason to rebuild will. Deleting a table in the schema editor removes its cache row, which is by itself enough to make the next re-index rebuild and restore that table.
 - **A newly added business definition** at the source. It is indexed beside the tables, so a kept index does not pick it up.
 - **A description you want regenerated** because the model wrote a poor one.
 

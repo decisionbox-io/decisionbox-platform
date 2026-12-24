@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	pb "github.com/qdrant/go-client/qdrant"
@@ -129,6 +130,7 @@ type stubFingerprints struct {
 	findErr   error
 	saved     []*models.SchemaFingerprintEntry
 	validated int
+	cleared   int
 }
 
 func (s *stubFingerprints) Find(context.Context, string, string, string) (*models.SchemaFingerprintEntry, error) {
@@ -143,6 +145,12 @@ func (s *stubFingerprints) Save(_ context.Context, e *models.SchemaFingerprintEn
 }
 func (s *stubFingerprints) Validate(context.Context, string, string, string, string) error {
 	s.validated++
+	return nil
+}
+
+func (s *stubFingerprints) Clear(context.Context, string, string, string) error {
+	s.cleared++
+	s.entry = nil
 	return nil
 }
 
@@ -344,13 +352,80 @@ func TestBuildIndex_RebuildsDespiteAMatchingFingerprint(t *testing.T) {
 	}
 }
 
-// force must not even read the structure: the operator has said to rebuild
-// regardless, so the read could only produce a comparison nobody asked for —
-// and on a source without the bulk capability that read is a walk over every
-// table.
-func TestBuildIndex_ForceSkipsTheStructuralRead(t *testing.T) {
+// force READS the structure and does not compare it.
+//
+// It used to skip the read as well, which left the previous record standing
+// over an index the forced run had just replaced — so a warehouse that moved,
+// was force-rebuilt and later returned to its earlier shape would match that
+// stale record and skip over an index built from something else. The read is a
+// rounding error against the full discovery a forced run is about to pay for.
+func TestBuildIndex_ForceReadsTheStructureToRecordIt(t *testing.T) {
 	h := newSkipHarness(t)
 	h.indexer.Force = true
+	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
+		"sales.orders": {TableName: "sales.orders"},
+		"sales.items":  {TableName: "sales.items"},
+	}}
+	h.indexer.Blurber = workingBlurber(t)
+	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+	before := h.fingerprints.entry.OverallHash
+
+	stats, err := h.build(t)
+	if err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	if stats.Reason != ReasonForced {
+		t.Fatalf("reason = %q, want %q", stats.Reason, ReasonForced)
+	}
+	if h.fingerprinter.calls != 1 {
+		t.Fatalf("force read the structure %d times, want 1 — it has to record what it built from", h.fingerprinter.calls)
+	}
+	if len(h.fingerprints.saved) != 1 {
+		t.Fatalf("a forced rebuild must record a structure: %d saves", len(h.fingerprints.saved))
+	}
+	if h.fingerprints.saved[0].OverallHash == "" || h.fingerprints.saved[0].OverallHash != h.fingerprinter.read.Fingerprint().Overall {
+		t.Error("the recorded structure must be the one just read")
+	}
+	_ = before
+}
+
+// A run that could not describe every table it discovered leaves NO record.
+//
+// The generator has a failure budget, so such a build succeeds with those
+// tables cached but absent from the vector store — unsearchable. The
+// completeness check cannot see them, because they ARE cached, so a record over
+// them would let every later run skip while they stayed missing. Clearing means
+// the next re-index retries them, which is what happened before any of this
+// existed.
+func TestBuildIndex_AnIncompleteIndexRecordsNoBaseline(t *testing.T) {
+	h := newSkipHarness(t)
+	h.fingerprints.entry = nil
+	// Discovery finds two tables; the description of one fails, so only one
+	// reaches the index.
+	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
+		"sales.orders": {TableName: "sales.orders"},
+		"sales.items":  {TableName: "sales.items"},
+	}}
+	h.indexer.Blurber = partiallyFailingBlurber(t, "sales.items")
+	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+
+	if _, err := h.build(t); err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	if len(h.fingerprints.saved) != 0 {
+		t.Fatalf("an index missing a described table must not be recorded as reusable: %+v", h.fingerprints.saved)
+	}
+	if h.fingerprints.cleared != 1 {
+		t.Fatalf("the previous record must be cleared, not left standing: %d clears", h.fingerprints.cleared)
+	}
+}
+
+// Likewise a rebuild whose structural read failed: it cannot say what it built
+// from, so the previous record — which describes an index this run replaced —
+// must go rather than stay.
+func TestBuildIndex_AFailedReadClearsTheStaleRecord(t *testing.T) {
+	h := newSkipHarness(t)
+	h.fingerprinter.err = errors.New("pq: SSL is not enabled on the server")
 	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
 		"sales.orders": {TableName: "sales.orders"},
 	}}
@@ -360,8 +435,11 @@ func TestBuildIndex_ForceSkipsTheStructuralRead(t *testing.T) {
 	if _, err := h.build(t); err != nil {
 		t.Fatalf("BuildIndex: %v", err)
 	}
-	if h.fingerprinter.calls != 0 {
-		t.Fatalf("force read the structure %d times, want 0", h.fingerprinter.calls)
+	if h.fingerprints.cleared != 1 {
+		t.Fatalf("a rebuild that cannot say what it built from must clear the stale record: %d clears", h.fingerprints.cleared)
+	}
+	if len(h.fingerprints.saved) != 0 {
+		t.Error("nothing was read, so nothing can be recorded")
 	}
 }
 
@@ -747,4 +825,75 @@ func TestBuildIndex_WithoutAStoreTheOldBehaviourIsRestored(t *testing.T) {
 			t.Error("with the mechanism off, a cache hit answers for discovery as it did before — this is the behaviour the comparison replaces, not one it removes outright")
 		}
 	})
+}
+
+// partiallyFailingBlurber is a real generator whose model answers for every
+// table except the named one, where it returns an empty description — which is
+// how a description failure reaches the build: the table is cached but gets no
+// point.
+func partiallyFailingBlurber(t *testing.T, failFor string) *blurb.Generator {
+	t.Helper()
+	gen, err := blurb.New(blurb.Config{LLM: &selectiveLLM{failFor: failFor}, Model: "test/partial"})
+	if err != nil {
+		t.Fatalf("blurb.New: %v", err)
+	}
+	return gen
+}
+
+type selectiveLLM struct{ failFor string }
+
+func (l *selectiveLLM) Chat(_ context.Context, req gollm.ChatRequest) (*gollm.ChatResponse, error) {
+	for _, m := range req.Messages {
+		if strings.Contains(m.Content, l.failFor) {
+			return &gollm.ChatResponse{Content: ""}, nil
+		}
+	}
+	return &gollm.ChatResponse{Content: "A table.", Usage: gollm.Usage{InputTokens: 1, OutputTokens: 1}}, nil
+}
+func (l *selectiveLLM) Validate(context.Context) error { return nil }
+
+// A cached column list is only the PREVIOUS structure if it hashes to the one
+// recorded for that table.
+//
+// A rebuild saves the newly discovered columns before the descriptions and
+// embeddings that can fail after them, so a run that died in embedding leaves
+// the cache holding the NEW columns while the record still describes the old
+// structure. A later successful run would otherwise compare those columns
+// against themselves and record a changed table with no column changes — a
+// false statement rather than an incomplete one.
+func TestBuildIndex_ChangeRecordRefusesColumnsThatAreNotThePreviousStructure(t *testing.T) {
+	h := newSkipHarness(t)
+	moved := StructureRead{Source: FingerprintSourceBulk, Tables: []TableStructure{
+		tbl("sales.orders", col("id", "INT64"), col("total", "STRING")),
+		tbl("sales.items", col("sku", "STRING")),
+	}}
+	h.fingerprinter.read = moved
+	// The cache already holds the NEW columns — what a run that died in
+	// embedding leaves behind.
+	h.cache.columns = map[string][]models.ColumnInfo{
+		"sales.orders": {{Name: "id", Type: "INT64"}, {Name: "total", Type: "STRING"}},
+	}
+	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
+		"sales.orders": {TableName: "sales.orders"},
+		"sales.items":  {TableName: "sales.items"},
+	}}
+	h.indexer.Blurber = workingBlurber(t)
+	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+
+	if _, err := h.build(t); err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	if len(h.changes.records) != 1 {
+		t.Fatalf("expected one change record, got %d", len(h.changes.records))
+	}
+	retyped := h.changes.records[0].RetypedTables
+	if len(retyped) != 1 {
+		t.Fatalf("retyped = %+v", retyped)
+	}
+	if !retyped[0].ColumnsUnknown {
+		t.Fatalf("columns that do not hash to the recorded structure must be reported as unknown, not diffed against themselves: %+v", retyped[0])
+	}
+	if len(retyped[0].RetypedColumns) != 0 {
+		t.Errorf("no column diff may be claimed: %+v", retyped[0].RetypedColumns)
+	}
 }

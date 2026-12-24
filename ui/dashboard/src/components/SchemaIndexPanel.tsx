@@ -279,22 +279,28 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     // "Re-index anyway" forces a rebuild, and there the old wording is the
     // accurate one: the index is dropped, the tokens are spent, and every
     // manual edit goes.
+    // Manual schema edits are discarded by any REBUILD, so the warning belongs
+    // on both branches — an ordinary re-index is not a promise that nothing
+    // will change. Deleting a table in the schema editor removes its cache row,
+    // which is itself enough to make the next ordinary run rebuild (and restore
+    // that table), so the case where the ordinary dialog would be wrong is not
+    // hypothetical. Best-effort: a failed count must not block the re-index.
+    let warn = '';
+    try {
+      const { since_last_index: n } = await api.listSchemaEdits(projectId);
+      if (n > 0) {
+        const edits = `${n} manual schema edit${n === 1 ? '' : 's'}`;
+        warn = reindexAnyway
+          ? `\n\nHeads up: you have ${edits} since the last index. This re-discovers the schema from the warehouse, so all of them will be discarded. Review them in the schema editor first — they're saved in the edit history so you can re-apply.`
+          : `\n\nHeads up: you have ${edits} since the last index. They are kept if the index is reused, but discarded if a rebuild turns out to be needed — and deleting a table in the schema editor is itself enough to require one. They're saved in the edit history so you can re-apply.`;
+      }
+    } catch { /* proceed without the warning if the count can't be fetched */ }
+
     if (reindexAnyway) {
-      // Warn about manual schema edits: a forced re-index re-discovers the
-      // schema from the warehouse, so every manual edit (blurb, keywords,
-      // removed columns, deleted tables) is discarded. Best-effort — a failed
-      // count must not block the re-index.
-      let warn = '';
-      try {
-        const { since_last_index: n } = await api.listSchemaEdits(projectId);
-        if (n > 0) {
-          warn = `\n\nHeads up: you have ${n} manual schema edit${n === 1 ? '' : 's'} since the last index. Re-indexing re-discovers the schema from the warehouse, so all of them will be discarded. Review them in the schema editor first — they're saved in the edit history so you can re-apply.`;
-        }
-      } catch { /* proceed without the warning if the count can't be fetched */ }
       if (!confirm(`Rebuild the schema index anyway? The last run found no change and kept the existing index. This drops it and rebuilds from scratch, which costs time + LLM tokens.${warn}`)) {
         return;
       }
-    } else if (!confirm('Re-index schema? The warehouse is checked for structural changes first — if nothing has changed, the existing index is kept and nothing is spent.')) {
+    } else if (!confirm(`Re-index schema? The warehouse is checked for structural changes first — if nothing has changed, the existing index is kept and nothing is spent.${warn}`)) {
       return;
     }
     setBusy(true);

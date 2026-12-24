@@ -528,6 +528,33 @@ describe('SchemaIndexPanel — a reused index', () => {
     expect(confirmSpy.mock.calls[0][0]).not.toMatch(/drops the current index/i);
   });
 
+  // Manual edits are discarded by any REBUILD, so an ordinary re-index must
+  // mention them too — it is not a promise that nothing will change. Deleting
+  // a table in the schema editor removes its cache row, which by itself makes
+  // the next ordinary run rebuild and restore that table.
+  it('warns about manual edits on an ordinary re-index too, without promising a rebuild', async () => {
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    mountWithRuns([readyRun('rebuilt')]);
+    (mockedApi.listSchemaEdits as jest.Mock).mockResolvedValue({ since_last_index: 3 });
+
+    (await screen.findByRole('button', { name: /^Re-index$/i })).click();
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
+    const asked = confirmSpy.mock.calls[0][0] as string;
+    expect(asked).toMatch(/3 manual schema edits/);
+    expect(asked).toMatch(/kept if the index is reused, but discarded if a rebuild/i);
+    // and it still does not claim the index will be dropped
+    expect(asked).not.toMatch(/drops it and rebuilds/i);
+  });
+
+  it('says nothing about edits when there are none', async () => {
+    const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+    mountWithRuns([readyRun('rebuilt')]);
+
+    (await screen.findByRole('button', { name: /^Re-index$/i })).click();
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
+    expect(confirmSpy.mock.calls[0][0]).not.toMatch(/manual schema edit/i);
+  });
+
   it('warns about discarded manual edits only on the forced path', async () => {
     const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
     (mockedApi.listSchemaEdits as jest.Mock).mockResolvedValue({ since_last_index: 7 });
