@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
+	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/discovery"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
@@ -284,5 +286,139 @@ func TestWarehouseIDOrDefault(t *testing.T) {
 	}
 	if got := warehouseIDOrDefault(models.WarehouseConfig{ID: "wh_b"}); got != "wh_b" {
 		t.Errorf("explicit id = %q, want wh_b", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The two identities a reuse decision compares, which a display name cannot be
+// ---------------------------------------------------------------------------
+
+type stubEmbedProvider struct {
+	goembedding.Provider
+	model string
+	dims  int
+}
+
+func (s *stubEmbedProvider) ModelName() string { return s.model }
+func (s *stubEmbedProvider) Dimensions() int   { return s.dims }
+
+// A model NAME does not identify a deployment. Azure OpenAI returns the model
+// while its requests target a configured endpoint and deployment, and a gateway
+// alias can serve a different model under the same label — so an identity built
+// from the name alone keeps vectors the previous deployment produced.
+//
+// The width matters most: a reused run does not call EnsureCollection, so a
+// deployment of a different width leaves the collection at its old dimension
+// and search fails at query time with nothing pointing at the cause.
+func TestEmbeddingDeploymentIdentity_SeparatesDeployments(t *testing.T) {
+	provider := &stubEmbedProvider{model: "text-embedding-3-large", dims: 3072}
+
+	base := embeddingDeploymentIdentity(goembedding.ProjectConfig{
+		Provider: "azure-openai", Model: "text-embedding-3-large",
+		Config: map[string]string{"endpoint": "https://a.example", "deployment": "emb-a"},
+	}, provider)
+
+	same := embeddingDeploymentIdentity(goembedding.ProjectConfig{
+		Provider: "azure-openai", Model: "text-embedding-3-large",
+		// Written in the other order: a map's iteration order is not a change.
+		Config: map[string]string{"deployment": "emb-a", "endpoint": "https://a.example"},
+	}, provider)
+	if base != same {
+		t.Errorf("the same deployment must give the same identity:\n %s\n %s", base, same)
+	}
+
+	for name, cfg := range map[string]goembedding.ProjectConfig{
+		"another deployment on the same endpoint": {
+			Provider: "azure-openai", Model: "text-embedding-3-large",
+			Config: map[string]string{"endpoint": "https://a.example", "deployment": "emb-b"},
+		},
+		"another endpoint": {
+			Provider: "azure-openai", Model: "text-embedding-3-large",
+			Config: map[string]string{"endpoint": "https://b.example", "deployment": "emb-a"},
+		},
+		"another provider": {
+			Provider: "openai", Model: "text-embedding-3-large",
+			Config: map[string]string{"endpoint": "https://a.example", "deployment": "emb-a"},
+		},
+	} {
+		if got := embeddingDeploymentIdentity(cfg, provider); got == base {
+			t.Errorf("%s must give a different identity, got the same: %s", name, got)
+		}
+	}
+
+	// And a deployment of a different WIDTH, with every label unchanged.
+	narrower := embeddingDeploymentIdentity(goembedding.ProjectConfig{
+		Provider: "azure-openai", Model: "text-embedding-3-large",
+		Config: map[string]string{"endpoint": "https://a.example", "deployment": "emb-a"},
+	}, &stubEmbedProvider{model: "text-embedding-3-large", dims: 1536})
+	if narrower == base {
+		t.Error("a deployment of a different vector width must give a different identity")
+	}
+
+	// The configuration is hashed, never recorded: it can hold a key beside an
+	// endpoint, and this value is stored and logged.
+	if strings.Contains(base, "https://a.example") || strings.Contains(base, "emb-a") {
+		t.Errorf("the identity must not carry the configuration verbatim: %s", base)
+	}
+}
+
+// The credential fingerprint identifies which identity collected an index's
+// sample rows, and must never be the credential.
+func TestCredentialFingerprint(t *testing.T) {
+	ctx := context.Background()
+	wh := models.WarehouseConfig{ID: "wh_a", Provider: "postgres"}
+	key := gowarehouse.CredentialsKey("wh_a")
+
+	secrets := &fakeSecretProvider{store: map[string]string{"p1/" + key: "super-secret-dsn"}}
+	got := credentialFingerprint(ctx, secrets, "p1", wh)
+	if got == "" {
+		t.Fatal("a readable credential must produce a fingerprint")
+	}
+	if strings.Contains(got, "super-secret-dsn") {
+		t.Fatalf("the fingerprint must never carry the credential: %s", got)
+	}
+
+	// Stable for the same credential, different for another.
+	if again := credentialFingerprint(ctx, secrets, "p1", wh); again != got {
+		t.Error("the fingerprint must be stable for an unchanged credential")
+	}
+	secrets.store["p1/"+key] = "a-more-restricted-dsn"
+	if swapped := credentialFingerprint(ctx, secrets, "p1", wh); swapped == got {
+		t.Fatal("a swapped credential must change the fingerprint; otherwise the index keeps serving rows the previous identity read")
+	}
+
+	// Unreadable or absent answers empty, which the comparison treats as "not
+	// known" rather than as a change — the run then builds the provider itself
+	// and fails on the same credential with its own message.
+	if f := credentialFingerprint(ctx, &fakeSecretProvider{store: map[string]string{}}, "p1", wh); f != "" {
+		t.Errorf("an absent credential must answer empty, got %q", f)
+	}
+	if f := credentialFingerprint(ctx, &fakeSecretProvider{getErr: errors.New("vault down")}, "p1", wh); f != "" {
+		t.Errorf("an unreadable credential must answer empty, got %q", f)
+	}
+}
+
+// A datasource that NAMES a shared credential is fingerprinted from that slot,
+// not from its own derived one — the same derivation the provider build uses,
+// which is why it is shared rather than copied.
+func TestCredentialFingerprint_FollowsASharedSlot(t *testing.T) {
+	ctx := context.Background()
+	shared, ok := gowarehouse.SharedCredentialKey("postgres", "team-warehouse")
+	if !ok {
+		t.Fatal("expected a legal shared key")
+	}
+	wh := models.WarehouseConfig{
+		ID: "wh_a", Provider: "postgres",
+		Config: map[string]string{gowarehouse.CredentialRefKey: "team-warehouse"},
+	}
+	secrets := &fakeSecretProvider{store: map[string]string{
+		"p1/" + shared: "the-shared-dsn",
+		"p1/" + gowarehouse.CredentialsKey("wh_a"): "the-derived-dsn",
+	}}
+
+	got := credentialFingerprint(ctx, secrets, "p1", wh)
+	plain := credentialFingerprint(ctx, secrets, "p1", models.WarehouseConfig{ID: "wh_a", Provider: "postgres"})
+	if got == plain {
+		t.Fatal("a datasource naming a shared credential must be fingerprinted from that slot, not its own")
 	}
 }

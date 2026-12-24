@@ -146,6 +146,35 @@ type IndexOptions struct {
 	BlurbModelLabel string   // human-readable "provider/model" for payload auditing
 	DomainBlurb     string   // optional: 1-2 sentence project-pack context for grounding
 	Keywords        []string // optional: domain-pack keywords stored on every table
+
+	// EmbeddingIdentity is what the run compares against the identity that
+	// produced the index's vectors, and records when it builds them.
+	//
+	// Supplied by the caller rather than read from Embedder.ModelName(),
+	// because a model NAME does not identify a deployment: Azure OpenAI returns
+	// the model while its requests target a configured endpoint and deployment,
+	// and a gateway alias can serve a different model under the same label.
+	// Switching deployments on an unchanged label would otherwise keep vectors
+	// the previous one produced — and because a reused run does not call
+	// EnsureCollection, a deployment of a different width would not even be
+	// caught: the collection keeps its old dimension and search fails at query
+	// time. Empty falls back to the model name, which is what a caller that has
+	// not been taught this gets.
+	EmbeddingIdentity string
+
+	// CredentialFingerprint identifies the warehouse credential this run would
+	// sample under — a hash, never the credential. Empty means the caller does
+	// not fingerprint credentials, and the comparison is then skipped rather
+	// than read as a change.
+	CredentialFingerprint string
+}
+
+// embeddingIdentity is what this run's vectors would be produced by.
+func (si *SchemaIndexer) embeddingIdentity(opts IndexOptions) string {
+	if opts.EmbeddingIdentity != "" {
+		return opts.EmbeddingIdentity
+	}
+	return si.Embedder.ModelName()
 }
 
 // Stats is what BuildIndex returns on success.
@@ -990,18 +1019,20 @@ func (si *SchemaIndexer) catalogDecision(ctx context.Context, opts IndexOptions,
 	}
 
 	in := DecisionInputs{
-		Current:        fp,
-		BlurbModel:     opts.BlurbModelLabel,
-		EmbeddingModel: si.Embedder.ModelName(),
-		CatalogShaped:  true,
+		Current:               fp,
+		BlurbModel:            opts.BlurbModelLabel,
+		EmbeddingModel:        si.embeddingIdentity(opts),
+		CredentialFingerprint: opts.CredentialFingerprint,
+		CatalogShaped:         true,
 		Stored: &Baseline{
 			Fingerprint: Fingerprint{
 				Overall: stored.OverallHash,
 				Tables:  stored.TableHashes,
 				Source:  stored.Source,
 			},
-			BlurbModel:     stored.BlurbModel,
-			EmbeddingModel: stored.EmbeddingModel,
+			BlurbModel:            stored.BlurbModel,
+			EmbeddingModel:        stored.EmbeddingModel,
+			CredentialFingerprint: stored.CredentialFingerprint,
 		},
 	}
 	count, err := si.Retriever.CountWarehousePoints(ctx, opts.ProjectID, si.WarehouseID)
@@ -1226,10 +1257,11 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 	}
 
 	in := DecisionInputs{
-		Current:        read.Fingerprint(),
-		BlurbModel:     opts.BlurbModelLabel,
-		EmbeddingModel: si.Embedder.ModelName(),
-		CatalogShaped:  si.Catalog != nil,
+		Current:               read.Fingerprint(),
+		BlurbModel:            opts.BlurbModelLabel,
+		EmbeddingModel:        si.embeddingIdentity(opts),
+		CredentialFingerprint: opts.CredentialFingerprint,
+		CatalogShaped:         si.Catalog != nil,
 	}
 
 	// The recorded structure. Its absence is the answer on its own: nothing is
@@ -1249,8 +1281,9 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 			Tables:  stored.TableHashes,
 			Source:  stored.Source,
 		},
-		BlurbModel:     stored.BlurbModel,
-		EmbeddingModel: stored.EmbeddingModel,
+		BlurbModel:            stored.BlurbModel,
+		EmbeddingModel:        stored.EmbeddingModel,
+		CredentialFingerprint: stored.CredentialFingerprint,
 	}
 
 	// The remaining two conditions are reads of their own, and both are cheap:
@@ -1495,16 +1528,17 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 
 	fp := pass.Current
 	entry := &models.SchemaFingerprintEntry{
-		ProjectID:      opts.ProjectID,
-		WarehouseID:    si.WarehouseID,
-		WarehouseHash:  si.WarehouseHash,
-		OverallHash:    fp.Overall,
-		TableHashes:    fp.Tables,
-		Source:         fp.Source,
-		BlurbModel:     opts.BlurbModelLabel,
-		EmbeddingModel: si.Embedder.ModelName(),
-		ComputedAt:     time.Now().UTC(),
-		RunID:          opts.RunID,
+		ProjectID:             opts.ProjectID,
+		WarehouseID:           si.WarehouseID,
+		WarehouseHash:         si.WarehouseHash,
+		OverallHash:           fp.Overall,
+		TableHashes:           fp.Tables,
+		Source:                fp.Source,
+		BlurbModel:            opts.BlurbModelLabel,
+		EmbeddingModel:        si.embeddingIdentity(opts),
+		CredentialFingerprint: opts.CredentialFingerprint,
+		ComputedAt:            time.Now().UTC(),
+		RunID:                 opts.RunID,
 	}
 	if err := si.Fingerprints.Save(ctx, entry); err != nil {
 		applog.WithError(err).Warn("schema_indexer: could not record this datasource's structure; the next index run will rebuild rather than compare")

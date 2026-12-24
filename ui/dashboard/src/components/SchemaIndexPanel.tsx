@@ -374,7 +374,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
       if (!confirm(`Rebuild the schema index anyway? The last run found no change and kept the existing index. This drops it and rebuilds from scratch, which costs time + LLM tokens.${warn}`)) {
         return;
       }
-    } else if (!confirm(`Re-index schema? The warehouse is checked for structural changes first — if nothing has changed, the existing index is kept and nothing is spent.${warn}`)) {
+    } else if (!confirm(`Re-index schema? The warehouse is checked for structural changes first, and the existing index is kept when it is still correct — but that is not guaranteed: a rebuild also happens when the index was never recorded (including the first re-index after an upgrade), when a model has changed, or when part of the index is missing. A rebuild costs time + LLM tokens.${warn}`)) {
       return;
     }
     setBusy(true);

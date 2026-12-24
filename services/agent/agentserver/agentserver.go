@@ -396,6 +396,33 @@ func applyOAuthAppRegistration(ctx context.Context, secretProvider gosecrets.Pro
 	return nil
 }
 
+// warehouseCredentialKey resolves which secret slot a datasource's credential
+// lives in, and reports whether the datasource NAMED one.
+//
+// Derived from the datasource id unless the datasource names a shared slot —
+// which is how a credential obtained once can be used by several datasources,
+// since a derived key belongs to exactly one. A named slot is composed with
+// THIS datasource's provider, so a reference can only ever address a credential
+// obtained for it; a datasource naming another provider's slot gets a key that
+// cannot exist, which is refused rather than handed a credential it was not
+// issued.
+//
+// Extracted so the index run can fingerprint the credential it is about to use
+// without a second, drifting copy of this derivation. Getting it wrong there
+// would be quiet: a fingerprint of the wrong slot would compare equal forever.
+func warehouseCredentialKey(wh models.WarehouseConfig) (key, sharedRef string, err error) {
+	key = gowarehouse.CredentialsKey(wh.ID)
+	sharedRef = strings.TrimSpace(wh.Config[gowarehouse.CredentialRefKey])
+	if sharedRef == "" {
+		return key, "", nil
+	}
+	shared, ok := gowarehouse.SharedCredentialKey(wh.Provider, sharedRef)
+	if !ok {
+		return "", sharedRef, fmt.Errorf("data source %q names a shared credential that cannot exist", wh.ID)
+	}
+	return shared, sharedRef, nil
+}
+
 func initWarehouseProvider(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, error) {
 	wh, ok := project.WarehouseByID(warehouseID)
 	if !ok || wh.Provider == "" {
@@ -429,18 +456,9 @@ func initWarehouseProvider(ctx context.Context, project *models.Project, warehou
 	//
 	// The ref is not passed on to the provider: it says where the credential was
 	// found, which is no more a provider's business than the key it replaces.
-	credentialKey := gowarehouse.CredentialsKey(wh.ID)
-	sharedRef := strings.TrimSpace(whCfg[gowarehouse.CredentialRefKey])
-	if sharedRef != "" {
-		// Composed with THIS datasource's provider, so a reference can only ever
-		// address a credential obtained for it. A datasource naming another
-		// provider's slot gets a key that does not exist, which is refused below
-		// rather than handed a credential it was not issued.
-		shared, ok := gowarehouse.SharedCredentialKey(wh.Provider, sharedRef)
-		if !ok {
-			return nil, fmt.Errorf("data source %q names a shared credential that cannot exist", wh.ID)
-		}
-		credentialKey = shared
+	credentialKey, sharedRef, err := warehouseCredentialKey(wh)
+	if err != nil {
+		return nil, err
 	}
 	delete(whCfg, gowarehouse.CredentialRefKey)
 

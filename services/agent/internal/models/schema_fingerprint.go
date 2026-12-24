@@ -49,8 +49,26 @@ type SchemaFingerprintEntry struct {
 	// vectors in the index this describes. An unchanged structure is not the
 	// same as nothing to do: a re-index is also how a new model reaches the
 	// index.
+	// Both are IDENTITIES rather than display names, because a display name is
+	// not unique: a user-deployed endpoint serves its own model (so the model
+	// name can be empty), and a gateway alias can serve a different model under
+	// the same label. They therefore carry the provider and the deployment
+	// configuration that decides which model actually answers.
 	BlurbModel     string `bson:"blurb_model,omitempty" json:"blurb_model,omitempty"`
 	EmbeddingModel string `bson:"embedding_model,omitempty" json:"embedding_model,omitempty"`
+
+	// CredentialFingerprint identifies the warehouse credential the samples in
+	// this index were collected under — a hash, never the credential.
+	//
+	// It is here because the configuration hash cannot carry it: that hash keys
+	// every cached schema in every deployment, so its inputs are fixed, and the
+	// credential is resolved from the secret provider rather than being part of
+	// the configuration at all. Yet swapping a credential for a more restricted
+	// identity leaves the same tables and columns visible while changing which
+	// ROWS that identity may read — and a cached table carries sample rows,
+	// which reach the model. Reusing an index across that change would go on
+	// serving rows collected under the previous identity.
+	CredentialFingerprint string `bson:"credential_fingerprint,omitempty" json:"credential_fingerprint,omitempty"`
 
 	// ComputedAt is when this structure was read; ValidatedAt is when it was
 	// last confirmed still current, which a skipped run refreshes without

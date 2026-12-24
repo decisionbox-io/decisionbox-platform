@@ -276,6 +276,12 @@ const (
 	// ReasonEmbeddingModelChanged: the vectors would be produced by a
 	// different model than the ones in the index.
 	ReasonEmbeddingModelChanged = "embedding_model_changed"
+	// ReasonCredentialChanged: the datasource's credential is not the one the
+	// index's sample rows were collected under.
+	//
+	//nolint:gosec // G101 matches the NAME; the value is a reason word stamped
+	// on a run record, and no credential appears anywhere in this package.
+	ReasonCredentialChanged = "credential_changed"
 	// ReasonNoPoints: this datasource has nothing in the vector store, so
 	// there is no index to keep.
 	ReasonNoPoints = "no_points"
@@ -302,9 +308,13 @@ type Baseline struct {
 	Fingerprint Fingerprint
 	// BlurbModel and EmbeddingModel are what wrote the descriptions and the
 	// vectors. An unchanged structure is not the same as nothing to do: a
-	// re-index is also how a new model reaches the index.
+	// re-index is also how a new model reaches the index. Identities, not
+	// display names — see models.SchemaFingerprintEntry.
 	BlurbModel     string
 	EmbeddingModel string
+	// CredentialFingerprint identifies the warehouse credential the index's
+	// sample rows were collected under.
+	CredentialFingerprint string
 }
 
 // DecisionInputs is everything the skip decision reads. Deliberately plain
@@ -320,6 +330,8 @@ type DecisionInputs struct {
 	// BlurbModel and EmbeddingModel are what this run would use.
 	BlurbModel     string
 	EmbeddingModel string
+	// CredentialFingerprint is the credential this run would sample under.
+	CredentialFingerprint string
 	// PointCount is how many vector points this datasource has.
 	PointCount uint64
 	// CatalogShaped says the datasource has one catalog row rather than a row
@@ -392,6 +404,19 @@ func Decide(in DecisionInputs) Decision {
 	}
 	if in.Stored.EmbeddingModel != in.EmbeddingModel {
 		return Decision{Reason: ReasonEmbeddingModelChanged}
+	}
+	// A credential swap can leave every table and column visible while changing
+	// which ROWS the identity may read, and a cached table carries sample rows
+	// that reach the model. Reusing the index across one would go on serving
+	// rows collected under the previous identity.
+	//
+	// Compared only when both are known: a record written before this was
+	// fingerprinted carries none, and treating that as a change would rebuild
+	// every datasource once for a comparison that was never possible. The first
+	// run after an upgrade records one, and every run after that compares it.
+	if in.Stored.CredentialFingerprint != "" && in.CredentialFingerprint != "" &&
+		in.Stored.CredentialFingerprint != in.CredentialFingerprint {
+		return Decision{Reason: ReasonCredentialChanged}
 	}
 	if in.PointCount == 0 {
 		return Decision{Reason: ReasonNoPoints}

@@ -707,6 +707,12 @@ describe('SchemaIndexPanel — a reused index', () => {
     await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
     expect(confirmSpy.mock.calls[0][0]).toMatch(/checked for structural changes/i);
     expect(confirmSpy.mock.calls[0][0]).not.toMatch(/drops the current index/i);
+    // It must NOT promise a free check. Reuse is conditional on more than the
+    // warehouse: a missing record (which every project has on its first
+    // re-index after an upgrade), a changed model, or part of the index
+    // missing all rebuild against an unchanged warehouse.
+    expect(confirmSpy.mock.calls[0][0]).toMatch(/not guaranteed/i);
+    expect(confirmSpy.mock.calls[0][0]).toMatch(/costs time \+ LLM tokens/i);
   });
 
   // Manual edits are discarded by any REBUILD, so an ordinary re-index must

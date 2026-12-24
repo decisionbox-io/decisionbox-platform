@@ -161,14 +161,15 @@ The structure means **the set of tables, and each one's column names and types**
 - **Nullability.** A column flipping between `NULL` and `NOT NULL` changes nothing the description, the retrieval payload or a generated query names.
 - **Column order.** A table rebuilt with its columns in a new position has not changed.
 
-### Four things that rebuild even when the structure has not moved
+### Five things that rebuild even when the structure has not moved
 
 An unchanged structure is not the same as nothing to do, so the run also checks:
 
 1. **The description model changed.** A re-index is how a new blurb model reaches the index.
-2. **The embedding model changed.** Likewise for the vectors.
-3. **The datasource has no indexed points.** A dropped or lost collection has no index to keep, however unchanged the warehouse is.
-4. **The schema cache no longer holds all of what the index was built from.** MongoDB's retention deletes rows one at a time, so an interrupted sweep can leave part of a datasource behind — and a partial cache reads as a complete one to every consumer. The run compares the cached table keys against the recorded structure before keeping anything, and logs the missing ones if they diverge.
+2. **The embedding model changed.** Likewise for the vectors. Compared as a deployment identity rather than a model name, because a name does not identify one: a user-deployed endpoint serves its own model, and a gateway alias can serve a different model under the same label. The vector width is part of it — a reused index keeps the collection it has, so a deployment of a different width would otherwise leave search failing at query time.
+3. **The datasource's credential changed.** Swapping one for a more restricted identity leaves every table and column visible while changing which **rows** that identity may read, and a cached table carries sample rows that reach the model. The configuration hash cannot catch it, since the credential is resolved from the secret provider; the index records a fingerprint of it instead, never the credential.
+4. **The datasource has no indexed points.** A dropped or lost collection has no index to keep, however unchanged the warehouse is.
+5. **The schema cache no longer holds all of what the index was built from.** MongoDB's retention deletes rows one at a time, so an interrupted sweep can leave part of a datasource behind — and a partial cache reads as a complete one to every consumer. The run compares the cached table keys against the recorded structure before keeping anything, and logs the missing ones if they diverge.
 
 A datasource indexed before any of this existed has no recorded structure, so its first re-index rebuilds and records one. It is not reported as a problem — there is nothing to compare against, which is a different thing from a comparison that failed.
 
@@ -216,7 +217,8 @@ token totals, per-phase durations, the `ready` / `failed` status with the error
 on failure, the start / finish timestamps, and what the run DID: `outcome` is
 `rebuilt` or `reused`, with `reason` giving the word for why (`unchanged`,
 `structure_changed`, `blurb_model_changed`, `embedding_model_changed`,
-`no_points`, `cache_incomplete`, `cache_empty`, `no_baseline`, `forced`). A
+`credential_changed`, `no_points`, `cache_incomplete`, `cache_empty`,
+`no_structure`, `no_baseline`, `forced`). A
 record written before those two existed carries neither, which means rebuilt —
 that was the only thing a run could do.
 

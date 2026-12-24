@@ -2,8 +2,11 @@ package agentserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,6 +127,10 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 	// perfectly good index unable even to confirm that — and billed for the
 	// attempt — whenever the embedding service was down or out of quota.
 	preflight := embeddingPreflight(embeddingProvider)
+	// What this run's vectors would be produced by. The model NAME does not
+	// identify a deployment, so a run comparing only that would keep vectors a
+	// different deployment produced — see IndexOptions.EmbeddingIdentity.
+	embeddingIdentity := embeddingDeploymentIdentity(project.Embedding, embeddingProvider)
 
 	// Blurb LLM — independent of the analysis LLM. Falls back to
 	// project.LLM if blurb_llm is not set (e.g. a legacy project), on
@@ -284,10 +291,12 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 		}
 
 		stats, err = indexer.BuildIndex(ctx, discovery.IndexOptions{
-			ProjectID:       projectID,
-			RunID:           runID,
-			BlurbModelLabel: blurbLabel,
-			DomainBlurb:     firstNonEmpty(project.Description, ""),
+			ProjectID:             projectID,
+			RunID:                 runID,
+			BlurbModelLabel:       blurbLabel,
+			DomainBlurb:           firstNonEmpty(project.Description, ""),
+			EmbeddingIdentity:     embeddingIdentity,
+			CredentialFingerprint: credentialFingerprint(ctx, secretProvider, projectID, wh),
 		})
 		if err != nil {
 			return fmt.Errorf("build index: %w", err)
@@ -339,6 +348,64 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 	}
 
 	return nil
+}
+
+// embeddingDeploymentIdentity is a stable identity for the embedding
+// deployment a run's vectors are produced by.
+//
+// Not the model name, which does not identify one. Azure OpenAI returns the
+// model while its requests target a configured endpoint and deployment; a
+// gateway alias can serve a different model under the same label. So this
+// carries the provider, the model, a hash of the deployment configuration and
+// the live vector width — which is the part that cannot be survived silently,
+// since a reused index keeps the collection it already has and a deployment of
+// a different width makes search fail at query time.
+//
+// The configuration is HASHED rather than recorded: it is a map the deployment
+// fills in and can hold a key alongside an endpoint, and this value is stored
+// and logged.
+func embeddingDeploymentIdentity(cfg goembedding.ProjectConfig, provider goembedding.Provider) string {
+	keys := make([]string, 0, len(cfg.Config))
+	for k := range cfg.Config {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		fmt.Fprintf(h, "%d:%s=%d:%s\n", len(k), k, len(cfg.Config[k]), cfg.Config[k])
+	}
+	return fmt.Sprintf("%s/%s#%s/%d",
+		cfg.Provider, provider.ModelName(),
+		hex.EncodeToString(h.Sum(nil))[:12],
+		provider.Dimensions(),
+	)
+}
+
+// credentialFingerprint identifies the warehouse credential a datasource's
+// samples would be collected under — a hash, never the credential.
+//
+// A datasource's configuration hash cannot carry this: it keys every cached
+// schema in every deployment, so its inputs are fixed, and the credential is
+// resolved from the secret provider rather than being part of the
+// configuration. Yet swapping one for a more restricted identity leaves every
+// table and column visible while changing which ROWS it may read — and a
+// cached table carries sample rows that reach the model.
+//
+// Best-effort: an unreadable slot returns empty, which the comparison treats as
+// "not known" and skips rather than as a change. The run then builds the
+// provider itself and fails on the same credential with its own message, which
+// is the better one to surface.
+func credentialFingerprint(ctx context.Context, secrets gosecrets.Provider, projectID string, wh models.WarehouseConfig) string {
+	key, _, err := warehouseCredentialKey(wh)
+	if err != nil {
+		return ""
+	}
+	cred, err := secrets.Get(ctx, projectID, key)
+	if err != nil || cred == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(cred))
+	return hex.EncodeToString(sum[:])
 }
 
 // embeddingPreflight returns the hook that validates the embedding provider

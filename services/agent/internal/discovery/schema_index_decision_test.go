@@ -312,3 +312,57 @@ func TestDecide_CatalogShaped(t *testing.T) {
 		t.Fatalf("a missing catalog row must rebuild: %+v", got)
 	}
 }
+
+// A credential swap can leave every table and column visible while changing
+// which ROWS the identity may read — and a cached table carries sample rows
+// that reach the model. Reusing the index across one would go on serving rows
+// collected under the previous identity.
+//
+// The datasource's configuration hash cannot catch it: the credential is
+// resolved from the secret provider and is not part of the configuration.
+func TestDecide_ACredentialSwapRebuilds(t *testing.T) {
+	in := healthy()
+	in.Stored.CredentialFingerprint = "abc123"
+	in.CredentialFingerprint = "abc123"
+	if got := Decide(in); !got.Skip {
+		t.Fatalf("the same credential must still skip: %+v", got)
+	}
+
+	in.CredentialFingerprint = "def456"
+	got := Decide(in)
+	if got.Skip || got.Reason != ReasonCredentialChanged {
+		t.Fatalf("a changed credential must rebuild: %+v", got)
+	}
+}
+
+// Compared only when BOTH are known. A record written before credentials were
+// fingerprinted carries none, and reading that as a change would rebuild every
+// datasource once for a comparison that was never possible.
+func TestDecide_AnUnknownCredentialIsNotAChange(t *testing.T) {
+	for _, tc := range []struct{ stored, current string }{
+		{"", "def456"}, // the record predates the fingerprint
+		{"abc123", ""}, // this run cannot read the credential
+		{"", ""},       // neither
+	} {
+		in := healthy()
+		in.Stored.CredentialFingerprint = tc.stored
+		in.CredentialFingerprint = tc.current
+		if got := Decide(in); !got.Skip {
+			t.Errorf("stored=%q current=%q must not read as a change: %+v", tc.stored, tc.current, got)
+		}
+	}
+}
+
+// The embedding identity is compared, not the model name — so a deployment
+// swap that leaves the label alone still rebuilds. A reused run keeps the
+// collection it has, so a deployment of a different width would otherwise make
+// search fail at query time with nothing pointing at the cause.
+func TestDecide_AnEmbeddingDeploymentSwapRebuilds(t *testing.T) {
+	in := healthy()
+	in.Stored.EmbeddingModel = "azure-openai/text-embedding-3-large#aaaaaaaaaaaa/3072"
+	in.EmbeddingModel = "azure-openai/text-embedding-3-large#bbbbbbbbbbbb/3072"
+	got := Decide(in)
+	if got.Skip || got.Reason != ReasonEmbeddingModelChanged {
+		t.Fatalf("a changed deployment must rebuild even on an unchanged model name: %+v", got)
+	}
+}
