@@ -232,6 +232,28 @@ The `SQLFixPrompt()` is crucial. When the AI writes invalid SQL, the agent feeds
 - Type casting syntax
 - Date function differences
 
+## Reading every table's columns in one round trip (`ColumnLister`)
+
+Optional, and worth implementing for any source that can do it.
+
+An index run begins by asking whether the source's structure has changed since the last index — because when it has not, the run can keep the existing index instead of buying every table description and embedding again. Answering that question by reading each table's columns in turn costs the same ~1,400 round trips the answer exists to avoid, so a source that can return them all in one statement should say so:
+
+```go
+func (p *YourProvider) ListColumns(ctx context.Context, dataset string) ([]gowarehouse.TableColumns, error)
+```
+
+Every `information_schema`-backed source already runs exactly this query per table with a table predicate; dropping the predicate makes it one query per dataset.
+
+**The contract is that the bulk read returns EXACTLY what the per-table read returns**, and that is the whole correctness condition rather than a quality bar. A caller compares a bulk read against a structure recorded from the per-table path, so one extra or one missing table reads as a change that never stops being a change — nothing anybody does to the source reconciles them, and the symptom in production is a datasource that rebuilds its whole index on every run with no error anywhere. Three places that goes wrong:
+
+- **The table set.** `information_schema.columns` describes views, materialised views and other objects your `ListTablesInDataset` excludes, and it excludes none of them. Join to `information_schema.tables` and apply the SAME predicate your table listing uses — which differs per source: `table_type = 'BASE TABLE'` on PostgreSQL, SQL Server and Snowflake, `table_type IN ('MANAGED','EXTERNAL')` on Databricks (Unity Catalog never says `BASE TABLE`), `NOT IN ('VIEW','MATERIALIZED VIEW')` on BigQuery (its table iterator keeps external tables and snapshots), and a name-prefix filter on Redshift.
+- **The type names.** Run the same normaliser over the same raw value. Where a source has two metadata paths that spell types differently — BigQuery's `Table.Metadata` reports `INTEGER` where `INFORMATION_SCHEMA` reports `INT64` — translate, and reduce the parameterised forms one path spells out and the other does not (`ARRAY<T>`, `STRUCT<…>`, `NUMERIC(p,s)`).
+- **Identifier folding.** If your per-table read upper-cases the dataset, so must this.
+
+Do **not** return row counts: `TableColumns` has no field for one. The row count is the expensive half of a per-table metadata read on several sources (Redshift counts with a scan, Databricks needs its own statement) and it is not part of the structure — it changes on every load.
+
+A source that does not implement this is walked table by table and gives the same answer, more slowly. A middleware that wraps providers must implement the capability itself to preserve it: `warehouse.AsColumnLister` is deliberately a plain type assertion and not `FindCapability`, because the bulk read executes against the source and reaching past a wrapper for it would bypass whatever that wrapper enforces.
+
 ## Sources whose queries are not SQL
 
 A source can have real tables — listed, looked up, sampled and schema-indexed — and still be queried in its own language (a BI tool's app read through its engine, for example). Such a source is still a `Provider` registered with `RegisterWithMeta`; what differs:
@@ -272,6 +294,7 @@ Same pattern as LLM providers:
 - [ ] Unit tests: auth method registration, factory validation, unsupported method error
 - [ ] Integration tests (skip without credentials, opt-in via `INTEGRATION_TEST_*` env vars)
 - [ ] For a non-SQL source: `QueryLanguage` and `QueryGuide` declared, `QueryRunner`, `SampleQueryBuilder` and `RowCapInspector` implemented in that language (see above)
+- [ ] `ColumnLister` implemented if the source can return every table's columns in one statement — with the SAME table predicate and type normalisation as the per-table read, and a test that asserts the two agree table-for-table and column-for-column (see above)
 
 ## Next Steps
 

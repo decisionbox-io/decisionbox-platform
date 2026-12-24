@@ -86,7 +86,9 @@ The indexed schema is stored in `project_schema_cache` and is **not** on a fixed
 
 What is reclaimed is the cache of a project nobody uses. `SCHEMA_CACHE_IDLE_RETENTION` (default `720h`, i.e. 30 days) is how long one survives with nothing asking anything of it; after that MongoDB removes its rows and the project needs a re-index before it can run again. Set it on the **API**, which owns the index — a change takes effect at its next start.
 
-Note that nothing here notices a warehouse whose **physical** schema drifted while its config stayed the same: added columns and new tables reach the index at the next re-index and not before. That is what the [staleness nudge](#triggering-a-re-index) and the manual re-index are for.
+MongoDB removes those rows one at a time, so an interrupted sweep can leave part of a datasource behind. A re-index notices: it compares the cached table keys against the structure the index was built from and rebuilds rather than keeping a partial cache, naming the missing keys in the log.
+
+Note that nothing here notices a warehouse whose **physical** schema drifted while its config stayed the same: added columns and new tables reach the index at the next re-index and not before. That is what the [staleness nudge](#triggering-a-re-index) and the manual re-index are for — and a re-index now compares the structure rather than assuming it moved, so pressing it on an unchanged warehouse costs nothing (see [What a re-index costs](#what-a-re-index-costs-and-when-it-costs-nothing)).
 
 ## Triggering a re-index
 
@@ -102,8 +104,12 @@ tweaking config. The dashboard surfaces a "schema may be stale"
 nudge after edits that plausibly invalidate the index.
 
 ```bash
-# Re-index a specific project (drops and rebuilds).
+# Re-index a specific project. The agent checks for structural changes first
+# and keeps the existing index when there are none.
 curl -X POST http://localhost:8080/api/v1/projects/{id}/reindex
+
+# Rebuild regardless of whether anything changed (see "What a re-index costs").
+curl -X POST "http://localhost:8080/api/v1/projects/{id}/reindex?force=true"
 
 # Retry after a failure (only valid from `failed`).
 curl -X POST http://localhost:8080/api/v1/projects/{id}/schema-index/retry
@@ -111,6 +117,45 @@ curl -X POST http://localhost:8080/api/v1/projects/{id}/schema-index/retry
 # Poll current status (dashboard uses this every 2 s).
 curl http://localhost:8080/api/v1/projects/{id}/schema-index/status
 ```
+
+## What a re-index costs, and when it costs nothing
+
+Pressing **Re-index** used to buy the whole index again: one description per table from the blurb LLM, an embedding for each, and a full serial re-read of the warehouse. On a 1,400-table warehouse that is minutes and real money, whether or not anything had changed — because nothing could answer "has the structure actually changed since the last index?" except paying for the rebuild and comparing it with your memory of the last one.
+
+A run now reads the structure first. That read is cheap: one query per dataset on PostgreSQL, SQL Server, Snowflake, Databricks, BigQuery and Redshift, which all expose every table's columns in a single statement. A source that cannot do that is walked table by table, which costs what the metadata half of a re-index has always cost.
+
+If the structure has not moved, the run keeps the existing index and finishes in seconds having spent nothing. The run record says `reused`, and the dashboard says "no change" beside that datasource. Otherwise it rebuilds exactly as before.
+
+The structure means **the set of tables, and each one's column names and types**. Three things are deliberately outside it:
+
+- **Row counts and sample rows.** A warehouse that loads daily changes both every day, and a check that trips every day detects nothing.
+- **Nullability.** A column flipping between `NULL` and `NOT NULL` changes nothing the description, the retrieval payload or a generated query names.
+- **Column order.** A table rebuilt with its columns in a new position has not changed.
+
+### Four things that rebuild even when the structure has not moved
+
+An unchanged structure is not the same as nothing to do, so the run also checks:
+
+1. **The description model changed.** A re-index is how a new blurb model reaches the index.
+2. **The embedding model changed.** Likewise for the vectors.
+3. **The datasource has no indexed points.** A dropped or lost collection has no index to keep, however unchanged the warehouse is.
+4. **The schema cache no longer holds all of what the index was built from.** MongoDB's retention deletes rows one at a time, so an interrupted sweep can leave part of a datasource behind — and a partial cache reads as a complete one to every consumer. The run compares the cached table keys against the recorded structure before keeping anything, and logs the missing ones if they diverge.
+
+A datasource indexed before any of this existed has no recorded structure, so its first re-index rebuilds and records one. It is not reported as a problem — there is nothing to compare against, which is a different thing from a comparison that failed.
+
+### What the check does NOT cover
+
+The structure is the warehouse's, so anything that changes the index without changing the warehouse is invisible to it:
+
+- **A manual schema edit.** Edits live in the cache rows, so a run that keeps the index keeps them too. (A rebuild still discards them, as it always has.)
+- **A newly added business definition** at the source. It is indexed beside the tables, so a kept index does not pick it up.
+- **A description you want regenerated** because the model wrote a poor one.
+
+For all three, rebuild explicitly: **Re-index anyway** in the dashboard — the button says that once the last run kept the index — or `?force=true` on the API. A forced run drops the index first and rebuilds everything, which is what the button did unconditionally before.
+
+### Detected changes are recorded
+
+When the structure has moved, the run appends one immutable record to `project_schema_changes`: the tables added, the tables removed, and for each table whose columns changed, which columns were added, removed or retyped (with the types). The previous columns come from the schema cache, so when the cache is gone the tables are still named and their columns are reported as unknown rather than as unchanged.
 
 ## Per-datasource run history
 
@@ -131,7 +176,12 @@ Each record carries the datasource id + name, the run id, the object kind
 (`tables` today — kept generic so other object kinds slot in without a schema
 change), the number of objects indexed and blurbs generated, the blurb-LLM
 token totals, per-phase durations, the `ready` / `failed` status with the error
-on failure, and the start / finish timestamps.
+on failure, the start / finish timestamps, and what the run DID: `outcome` is
+`rebuilt` or `reused`, with `reason` giving the word for why (`unchanged`,
+`structure_changed`, `blurb_model_changed`, `embedding_model_changed`,
+`no_points`, `cache_incomplete`, `cache_empty`, `no_baseline`, `forced`). A
+record written before those two existed carries neither, which means rebuilt —
+that was the only thing a run could do.
 
 Read the history — newest finished first, optionally filtered to one
 datasource:
