@@ -70,6 +70,12 @@ type SchemaFingerprintEntry struct {
 	// serving rows collected under the previous identity.
 	CredentialFingerprint string `bson:"credential_fingerprint,omitempty" json:"credential_fingerprint,omitempty"`
 
+	// IndexedPoints is how many vector points this datasource's index held when
+	// it was built. Compared against the live count, because "not empty" is not
+	// "complete" — see discovery.Baseline.Points. Absent on a record written
+	// before it was recorded.
+	IndexedPoints uint64 `bson:"indexed_points,omitempty" json:"indexed_points,omitempty"`
+
 	// ComputedAt is when this structure was read; ValidatedAt is when it was
 	// last confirmed still current, which a skipped run refreshes without
 	// rewriting the structure.

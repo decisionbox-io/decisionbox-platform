@@ -771,7 +771,7 @@ A `failed` run carries the same shape with `"status": "failed"` and an `"error"`
 - `rebuilt` — the index was rebuilt from the source.
 - `reused` — the structure had not changed and the existing index was kept. `blurbs_generated` and the token totals are `0`, and `objects_indexed` is the number of points that were kept.
 
-`reason` is the word for why: `unchanged`, `structure_changed`, `blurb_model_changed`, `embedding_model_changed`, `credential_changed`, `no_points`, `cache_incomplete`, `cache_empty`, `no_structure`, `no_baseline` or `forced`. A record written before these two fields existed carries neither, which means `rebuilt` — that was the only thing a run could do.
+`reason` is the word for why: `unchanged`, `structure_changed`, `blurb_model_changed`, `embedding_model_changed`, `credential_changed`, `no_points`, `points_incomplete`, `cache_incomplete`, `cache_empty`, `no_structure`, `no_baseline` or `forced`. A record written before these two fields existed carries neither, which means `rebuilt` — that was the only thing a run could do.
 
 ### GET /api/v1/projects/{id}/schema-cache/tables
 

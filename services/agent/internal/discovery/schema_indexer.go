@@ -288,7 +288,7 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 		}
 	}
 
-	schemas, fromCache, err := si.resolveSchemas(ctx, opts, !si.fingerprintingActive())
+	schemas, fromCache, cacheSaved, err := si.resolveSchemas(ctx, opts, !si.fingerprintingActive())
 	if err != nil {
 		si.recordErr(ctx, opts.ProjectID, "discover schemas: "+err.Error())
 		return nil, fmt.Errorf("schema_indexer: discover schemas: %w", err)
@@ -556,7 +556,9 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 	// see them, and a baseline recorded over them would let every later run
 	// skip while they stayed missing. Before this mechanism existed, an
 	// ordinary re-index retried them.
-	si.recordStructure(ctx, opts, pass, cached, len(items) == len(schemas))
+	// Certified only when the index holds every table discovery described AND
+	// the cache now holds what it was built from.
+	si.recordStructure(ctx, opts, pass, cached, len(items) == len(schemas) && cacheSaved)
 
 	embeddingDur := time.Since(embedStart)
 	applog.WithFields(applog.Fields{
@@ -1033,6 +1035,7 @@ func (si *SchemaIndexer) catalogDecision(ctx context.Context, opts IndexOptions,
 			BlurbModel:            stored.BlurbModel,
 			EmbeddingModel:        stored.EmbeddingModel,
 			CredentialFingerprint: stored.CredentialFingerprint,
+			Points:                stored.IndexedPoints,
 		},
 	}
 	count, err := si.Retriever.CountWarehousePoints(ctx, opts.ProjectID, si.WarehouseID)
@@ -1077,7 +1080,7 @@ func (si *SchemaIndexer) catalogDecision(ctx context.Context, opts IndexOptions,
 //
 // Extracted as its own method so it can be unit-tested without a live
 // Qdrant — the rest of BuildIndex needs a real *schema_retrieve.Retriever.
-func (si *SchemaIndexer) resolveSchemas(ctx context.Context, opts IndexOptions, allowCache bool) (map[string]models.TableSchema, bool, error) {
+func (si *SchemaIndexer) resolveSchemas(ctx context.Context, opts IndexOptions, allowCache bool) (schemas map[string]models.TableSchema, fromCache, cacheSaved bool, err error) {
 	// Two different questions, and conflating them breaks the cache for good.
 	//
 	// cacheActive is whether this datasource HAS a cache to write — it is what
@@ -1104,20 +1107,34 @@ func (si *SchemaIndexer) resolveSchemas(ctx context.Context, opts IndexOptions, 
 			// leaving a project that reports ready and cannot run.
 			TouchCache(ctx, si.Cache, opts.ProjectID, si.WarehouseID, si.WarehouseHash)
 			applog.WithField("tables", len(hit)).Info("schema_indexer: schema cache hit — skipping catalog pass")
-			return hit, true, nil
+			return hit, true, true, nil
 		}
 	}
 
-	schemas, err := si.Discovery.DiscoverSchemas(ctx)
+	discovered, err := si.Discovery.DiscoverSchemas(ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	if cacheActive && len(schemas) > 0 {
-		if err := si.Cache.Save(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash, schemas); err != nil {
-			applog.WithError(err).Warn("schema_indexer: schema-cache save failed; next run will rediscover")
+	// Whether the cache now HOLDS what was discovered, which is a different
+	// question from whether the run can carry on.
+	//
+	// A failed save is still not fatal — the index is built from the schemas in
+	// hand and the next run rediscovers — but it must not be certified. The
+	// save clears the previous rows before writing the new ones, so a failure
+	// can leave the OLD rows in place; recording a structure against them would
+	// describe an index built from columns the cache does not hold, and because
+	// a column-only change leaves every table key intact, the next comparison
+	// would pass and go on serving the stale columns and sample rows
+	// indefinitely.
+	saved := !cacheActive || len(discovered) == 0
+	if cacheActive && len(discovered) > 0 {
+		if err := si.Cache.Save(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash, discovered); err != nil {
+			applog.WithError(err).Warn("schema_indexer: schema-cache save failed; this index will not be recorded as reusable and the next run will rediscover")
+		} else {
+			saved = true
 		}
 	}
-	return schemas, false, nil
+	return discovered, false, saved, nil
 }
 
 func (si *SchemaIndexer) recordErr(ctx context.Context, projectID, msg string) {
@@ -1284,6 +1301,7 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 		BlurbModel:            stored.BlurbModel,
 		EmbeddingModel:        stored.EmbeddingModel,
 		CredentialFingerprint: stored.CredentialFingerprint,
+		Points:                stored.IndexedPoints,
 	}
 
 	// The remaining two conditions are reads of their own, and both are cheap:
@@ -1537,6 +1555,7 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 		BlurbModel:            opts.BlurbModelLabel,
 		EmbeddingModel:        si.embeddingIdentity(opts),
 		CredentialFingerprint: opts.CredentialFingerprint,
+		IndexedPoints:         si.indexedPointCount(ctx, opts),
 		ComputedAt:            time.Now().UTC(),
 		RunID:                 opts.RunID,
 	}
@@ -1547,6 +1566,29 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 	if pass.Decision.Reason == ReasonStructureChanged && pass.Decision.Delta.Any() {
 		si.recordChange(ctx, opts, pass)
 	}
+}
+
+// indexedPointCount reads back how many points this datasource's index holds,
+// after it has been written.
+//
+// Recorded so a later run can tell a complete index from a partial one. "More
+// than none" is not "complete": the schema editor deletes a table's vector
+// before its cache row, so a failure between the two leaves every expected
+// cache key in place and that table unsearchable, and a non-zero check passes
+// for as long as any other point survives.
+//
+// Read back rather than counted from what was upserted, because the two can
+// differ — business definitions are upserted separately and best-effort, and
+// what matters is what the store actually holds. A failure answers 0, which a
+// later comparison reads as "not recorded" and falls back to the weaker check
+// rather than rebuilding forever.
+func (si *SchemaIndexer) indexedPointCount(ctx context.Context, opts IndexOptions) uint64 {
+	count, err := si.Retriever.CountWarehousePoints(ctx, opts.ProjectID, si.WarehouseID)
+	if err != nil {
+		applog.WithError(err).Warn("schema_indexer: could not count the points this index holds; a later run will fall back to checking only that it is not empty")
+		return 0
+	}
+	return count
 }
 
 // missingFromIndex names the tables the structure lists that did not reach the

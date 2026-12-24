@@ -335,21 +335,66 @@ func TestDecide_ACredentialSwapRebuilds(t *testing.T) {
 	}
 }
 
-// Compared only when BOTH are known. A record written before credentials were
-// fingerprinted carries none, and reading that as a change would rebuild every
-// datasource once for a comparison that was never possible.
-func TestDecide_AnUnknownCredentialIsNotAChange(t *testing.T) {
-	for _, tc := range []struct{ stored, current string }{
-		{"", "def456"}, // the record predates the fingerprint
-		{"abc123", ""}, // this run cannot read the credential
-		{"", ""},       // neither
+// An EMPTY fingerprint is a fact, not a gap, so a transition to or from it is a
+// change.
+//
+// The structure and the fingerprint are written by the same save, so a record
+// that has one has the other; an empty one means the credential was genuinely
+// unreadable when the index was built — a datasource on ambient credentials,
+// which is an ordinary BigQuery shape. Guarding the comparison on both sides
+// being populated let exactly that datasource be given an explicit, more
+// restricted service account and go on reusing sample rows collected under the
+// ambient identity.
+func TestDecide_ACredentialBecomingKnownOrUnknownIsAChange(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		stored, current string
+		wantSkip        bool
+	}{
+		{"ambient all along", "", "", true},
+		{"ambient, then an explicit credential", "", "def456", false},
+		{"explicit, then unreadable", "abc123", "", false},
+		{"the same explicit credential", "abc123", "abc123", true},
 	} {
 		in := healthy()
 		in.Stored.CredentialFingerprint = tc.stored
 		in.CredentialFingerprint = tc.current
-		if got := Decide(in); !got.Skip {
-			t.Errorf("stored=%q current=%q must not read as a change: %+v", tc.stored, tc.current, got)
+		got := Decide(in)
+		if got.Skip != tc.wantSkip {
+			t.Errorf("%s (stored=%q current=%q): skip = %v, want %v (%s)",
+				tc.name, tc.stored, tc.current, got.Skip, tc.wantSkip, got.Reason)
 		}
+	}
+}
+
+// "Not empty" is not "complete". The schema editor deletes a table's vector
+// before its cache row, so a failure between the two leaves every expected
+// cache key in place and that table unsearchable — and a non-zero check passes
+// for as long as any other point survives.
+func TestDecide_APartiallyMissingIndexIsNotReused(t *testing.T) {
+	in := healthy()
+	in.Stored.Points = 2
+	in.PointCount = 2
+	if got := Decide(in); !got.Skip {
+		t.Fatalf("an index holding what it held must skip: %+v", got)
+	}
+
+	in.PointCount = 1
+	if got := Decide(in); got.Skip || got.Reason != ReasonPointsIncomplete {
+		t.Fatalf("an index short of a point must rebuild: %+v", got)
+	}
+
+	// A record written before the count existed carries 0, and is held to the
+	// old bar of "not empty" rather than rebuilt for a comparison that was
+	// never possible.
+	in.Stored.Points = 0
+	in.PointCount = 1
+	if got := Decide(in); !got.Skip {
+		t.Fatalf("a record with no recorded count must fall back to the weaker check: %+v", got)
+	}
+	in.PointCount = 0
+	if got := Decide(in); got.Skip || got.Reason != ReasonNoPoints {
+		t.Fatalf("an empty index must still rebuild: %+v", got)
 	}
 }
 

@@ -684,15 +684,21 @@ describe('SchemaIndexPanel — a reused index', () => {
     await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
   });
 
-  // Decided from EVERY datasource of the last run, not the primary: a project
-  // where one datasource rebuilt did not skip, and offering to force it would
-  // be offering to redo work that was just done.
-  it('does not offer the override when only some datasources were reused', async () => {
+  // Offered when ANY datasource kept its index, not only when all did.
+  //
+  // Requiring all of them made the override permanently unreachable for a
+  // realistic project: a primary whose index is reused beside a secondary that
+  // consistently rebuilds (an undescribable table, say) still reaches `ready`,
+  // and ordinary re-indexing goes on keeping the primary — so its descriptions
+  // could never be regenerated from the dashboard at all.
+  it('offers the override when any datasource was reused', async () => {
     jest.spyOn(window, 'confirm').mockReturnValue(true);
     mountWithRuns([readyRun('reused', 'wh_a'), readyRun('rebuilt', 'wh_b')]);
 
-    await screen.findByRole('button', { name: /^Re-index$/i });
-    expect(screen.queryByRole('button', { name: /Re-index anyway/i })).not.toBeInTheDocument();
+    const force = await screen.findByRole('button', { name: /Re-index anyway/i });
+    expect(screen.getByRole('button', { name: /^Re-index$/i })).toBeInTheDocument();
+    force.click();
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', true));
   });
 
   // The dialog has to describe the action that will actually happen. An

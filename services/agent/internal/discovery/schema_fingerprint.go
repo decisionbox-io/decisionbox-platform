@@ -285,6 +285,9 @@ const (
 	// ReasonNoPoints: this datasource has nothing in the vector store, so
 	// there is no index to keep.
 	ReasonNoPoints = "no_points"
+	// ReasonPointsIncomplete: the vector store holds some of this datasource's
+	// index but not all of what it was built with.
+	ReasonPointsIncomplete = "points_incomplete"
 	// ReasonCacheEmpty: nothing is cached for this configuration. The
 	// deliberate case — a cleared cache, a re-scope, an idle reap.
 	ReasonCacheEmpty = "cache_empty"
@@ -315,6 +318,17 @@ type Baseline struct {
 	// CredentialFingerprint identifies the warehouse credential the index's
 	// sample rows were collected under.
 	CredentialFingerprint string
+	// Points is how many vector points the index HELD when it was built, or 0
+	// on a record written before that was recorded.
+	//
+	// Compared against the live count, because "more than none" is not
+	// "complete": the schema editor deletes a table's vector before its cache
+	// row, so a failure between the two leaves every expected cache key in place
+	// and the table unsearchable — and a check for a non-zero count passes for
+	// as long as any other point survives. One number is enough and is exact,
+	// where counting by kind would need a filter on the payload that, if wrong,
+	// would read as zero and rebuild forever.
+	Points uint64
 }
 
 // DecisionInputs is everything the skip decision reads. Deliberately plain
@@ -332,7 +346,7 @@ type DecisionInputs struct {
 	EmbeddingModel string
 	// CredentialFingerprint is the credential this run would sample under.
 	CredentialFingerprint string
-	// PointCount is how many vector points this datasource has.
+	// PointCount is how many vector points this datasource has now.
 	PointCount uint64
 	// CatalogShaped says the datasource has one catalog row rather than a row
 	// per table, so the cache check is presence rather than a set comparison.
@@ -410,16 +424,29 @@ func Decide(in DecisionInputs) Decision {
 	// that reach the model. Reusing the index across one would go on serving
 	// rows collected under the previous identity.
 	//
-	// Compared only when both are known: a record written before this was
-	// fingerprinted carries none, and treating that as a change would rebuild
-	// every datasource once for a comparison that was never possible. The first
-	// run after an upgrade records one, and every run after that compares it.
-	if in.Stored.CredentialFingerprint != "" && in.CredentialFingerprint != "" &&
-		in.Stored.CredentialFingerprint != in.CredentialFingerprint {
+	// Compared whenever they DIFFER, including when one side is empty.
+	//
+	// An empty fingerprint is a fact, not a gap: the structure and the
+	// fingerprint are written by the same save, so a record that has one has
+	// the other, and an empty one means the credential was genuinely unreadable
+	// when the index was built — a datasource running on ambient credentials,
+	// which is an ordinary BigQuery shape. Giving such a datasource an explicit,
+	// more restricted service account therefore moves it from "" to a hash, and
+	// guarding the comparison on both being populated let exactly that case
+	// reuse sample rows collected under the ambient identity.
+	if in.Stored.CredentialFingerprint != in.CredentialFingerprint {
 		return Decision{Reason: ReasonCredentialChanged}
 	}
-	if in.PointCount == 0 {
+	// The index must hold what it held when it was built — not merely
+	// something. A record written before the count existed carries 0, and is
+	// held to the old bar of "not empty" rather than being rebuilt for a
+	// comparison that was never possible; the next successful run records a
+	// count and every run after that compares it.
+	switch {
+	case in.PointCount == 0:
 		return Decision{Reason: ReasonNoPoints}
+	case in.Stored.Points != 0 && in.PointCount != in.Stored.Points:
+		return Decision{Reason: ReasonPointsIncomplete}
 	}
 	if d, ok := decideCache(in); !ok {
 		return d

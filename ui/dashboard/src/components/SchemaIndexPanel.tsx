@@ -208,32 +208,33 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     return Array.from(seen.values());
   }, [runs]);
 
-  // canForce says the override is worth OFFERING, which is only when the last
-  // run reused the index of EVERY datasource it touched.
+  // canForce says the override is worth OFFERING, which is when ANY datasource
+  // of the last run kept its index and still has a cache.
   //
-  // Decided from every datasource rather than from the primary, because a
-  // project where one datasource rebuilt did not skip — offering to force it
-  // would be offering to redo work that was just done. And it is conditional
-  // rather than permanent: a first index, and any run whose structure moved,
-  // really do rebuild, so there would be nothing to force past.
+  // `some`, not `every`. Requiring all of them made the override permanently
+  // unreachable for a realistic project: a primary whose index is reused beside
+  // a secondary that consistently rebuilds — because it has a table nothing can
+  // describe, say — still reaches `ready`, and ordinary re-indexing goes on
+  // keeping the primary. An operator could then never regenerate the primary's
+  // descriptions or pick up a new business definition from the dashboard at
+  // all. Forcing rebuilds the whole project, which the dialog says.
   //
   // It gates a SECOND button beside the ordinary one, not a change of what the
   // ordinary one does. Flipping a single button to the override would leave an
   // operator checking for drift a week later with no cheap way to ask.
-  // A datasource whose cached schema has gone SINCE that run is excluded: it
-  // will rebuild on the next ordinary re-index whatever its last run did, so
-  // offering to force one would be offering to force what is already going to
-  // happen — and the panel is simultaneously telling the operator to re-index.
   //
-  // Both signals for that, because they do not overlap: `projectCached` is the
-  // PRIMARY's, and the per-datasource map is deliberately emptied while it is
-  // false (the banner speaks for the project then), so reading the map alone
-  // would miss exactly the case the banner is about.
+  // A datasource whose cached schema has gone SINCE its run does not count
+  // towards it: that one rebuilds on the next ordinary re-index whatever its
+  // last run did, so it is not something to force past — and the panel is
+  // simultaneously telling the operator to re-index. Both cache signals are
+  // read, because they do not overlap: `projectCached` is the PRIMARY's, and
+  // the per-datasource map is deliberately emptied while it is false (the
+  // banner speaks for the project then), so reading the map alone would miss
+  // exactly the case the banner is about.
   const canForce = useMemo(
     () =>
       projectCached !== false &&
-      latestByDatasource.length > 0 &&
-      latestByDatasource.every(
+      latestByDatasource.some(
         (r) =>
           r.status === 'ready' &&
           r.outcome === 'reused' &&
