@@ -91,6 +91,18 @@ func (c *stubCache) Save(_ context.Context, projectID, warehouseID, hash string,
 	c.savedKey.warehouseID = warehouseID
 	c.savedKey.hash = hash
 	c.savedKey.schemas = schemas
+	// A save REPLACES what the cache holds, columns included. Mirrored here
+	// because a stub whose ColumnsFor read a map Save never touched hid a real
+	// ordering bug: the change record read the previous columns after the
+	// rebuild had already overwritten them, so every column change was
+	// recorded as no column change. A real store caught it; this stub had said
+	// it was fine.
+	if c.columns == nil {
+		c.columns = map[string][]models.ColumnInfo{}
+	}
+	for key, sch := range schemas {
+		c.columns[key] = sch.Columns
+	}
 	return c.saveErr
 }
 

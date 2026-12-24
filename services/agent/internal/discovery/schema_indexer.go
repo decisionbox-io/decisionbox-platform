@@ -1028,9 +1028,19 @@ func (si *SchemaIndexer) catalogDecision(ctx context.Context, opts IndexOptions,
 // Extracted as its own method so it can be unit-tested without a live
 // Qdrant — the rest of BuildIndex needs a real *schema_retrieve.Retriever.
 func (si *SchemaIndexer) resolveSchemas(ctx context.Context, opts IndexOptions, allowCache bool) (map[string]models.TableSchema, bool, error) {
-	cacheActive := allowCache && si.Cache != nil && si.WarehouseHash != ""
+	// Two different questions, and conflating them breaks the cache for good.
+	//
+	// cacheActive is whether this datasource HAS a cache to write — it is what
+	// decides whether a fresh discovery is stored. allowCache is whether the
+	// cache may ANSWER for a fresh read, which a structural comparison takes
+	// away on the rebuild path. Gating the save on allowCache too would mean a
+	// rebuild never repopulated the cache: every later run would then find it
+	// empty, rebuild again, and the completeness check would have nothing to
+	// heal towards. (It did, until an integration test over a real store caught
+	// it — a rebuild left the cache exactly as short as it found it.)
+	cacheActive := si.Cache != nil && si.WarehouseHash != ""
 
-	if cacheActive {
+	if cacheActive && allowCache {
 		hit, cacheErr := si.Cache.Find(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash)
 		if cacheErr != nil {
 			applog.WithError(cacheErr).Warn("schema_indexer: schema-cache lookup failed; falling through to fresh discovery")
@@ -1116,6 +1126,16 @@ type structurePass struct {
 	// was taken. Carried because a reused index reports them as its objects
 	// indexed: they ARE indexed, this run simply did not put them there.
 	Points uint64
+	// PreviousColumns are the cached columns of the tables that changed, read
+	// at the moment the decision was taken.
+	//
+	// Read HERE and not where the change record is written, because by then the
+	// rebuild has already replaced those rows with the new columns — a save
+	// clears a datasource's cache before writing it — so the diff would come
+	// out empty and every column change would be recorded as no column change.
+	// Bounded to the tables that actually changed, and to the number the record
+	// can carry.
+	PreviousColumns map[string][]models.ColumnInfo
 	// Current is the fingerprint the decision compared, and the one a
 	// successful run records.
 	//
@@ -1227,8 +1247,36 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 	si.logDecision(decision, in, time.Since(start))
 	return structurePass{
 		Decision: decision, Read: read, Current: in.Current, Stored: stored,
-		Duration: time.Since(start), Points: points,
+		PreviousColumns: si.previousColumns(ctx, opts, decision),
+		Duration:        time.Since(start), Points: points,
 	}
+}
+
+// previousColumns reads the cached columns of the tables that changed, while
+// the cache still holds them.
+//
+// Best-effort and bounded twice: to the tables the comparison says moved, and
+// to the number the change record can carry. A failure costs the record its
+// column-level detail and nothing else — the table names are still exact, and
+// the record says the columns are unknown rather than claiming none changed.
+func (si *SchemaIndexer) previousColumns(ctx context.Context, opts IndexOptions, d Decision) map[string][]models.ColumnInfo {
+	if d.Reason != ReasonStructureChanged || len(d.Delta.Changed) == 0 {
+		return nil
+	}
+	reader, ok := si.Cache.(SchemaColumnReader)
+	if !ok {
+		return nil
+	}
+	changed := d.Delta.Changed
+	if len(changed) > maxRecordedChangeTables {
+		changed = changed[:maxRecordedChangeTables]
+	}
+	previous, err := reader.ColumnsFor(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash, changed)
+	if err != nil {
+		applog.WithError(err).Warn("schema_indexer: could not read the previous columns of the changed tables; the change will be recorded without its column detail")
+		return nil
+	}
+	return previous
 }
 
 // logDecision says what the run decided and why, at the level the reason
@@ -1403,18 +1451,7 @@ func (si *SchemaIndexer) recordChange(ctx context.Context, opts IndexOptions, pa
 		changed = changed[:maxRecordedChangeTables]
 	}
 
-	var previous map[string][]models.ColumnInfo
-	if reader, ok := si.Cache.(SchemaColumnReader); ok && len(changed) > 0 {
-		var err error
-		previous, err = reader.ColumnsFor(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash, changed)
-		if err != nil {
-			// The table names are still exact; only the column detail is lost,
-			// and the record says so rather than reporting no column changes.
-			applog.WithError(err).Warn("schema_indexer: could not read the previous columns of the changed tables; recording the change without its column detail")
-			previous = nil
-		}
-	}
-
+	previous := pass.PreviousColumns
 	current := read.ColumnsByKey()
 	retyped := make([]models.TableColumnChange, 0, len(changed))
 	for _, key := range changed {
