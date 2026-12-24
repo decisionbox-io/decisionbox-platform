@@ -21,9 +21,6 @@ const (
 	FingerprintSourceBulk = "bulk"
 	// FingerprintSourceFallback is the table-by-table walk.
 	FingerprintSourceFallback = "fallback"
-	// FingerprintSourceDiscovery is derived from a completed schema discovery
-	// rather than read for its own sake.
-	FingerprintSourceDiscovery = "discovery"
 	// FingerprintSourceCatalog is a catalog-shaped source's item list.
 	FingerprintSourceCatalog = "catalog"
 )
@@ -157,26 +154,6 @@ func fingerprintFromHashes(byKey map[string]string, source string) Fingerprint {
 		Tables:  tables,
 		Source:  source,
 	}
-}
-
-// FingerprintFromSchemas derives a fingerprint from a completed schema
-// discovery.
-//
-// Used on the rebuild path, where the discovered schemas are already in hand
-// and a second read of the same warehouse would be both a cost and a second
-// chance to disagree. The result is byte-identical to what FingerprintTables
-// produces over the same tables, which is what lets the next run compare a
-// bulk read against it.
-func FingerprintFromSchemas(schemas map[string]models.TableSchema, source string) Fingerprint {
-	byKey := make(map[string]string, len(schemas))
-	for key, s := range schemas {
-		cols := make([]ColumnStructure, 0, len(s.Columns))
-		for _, c := range s.Columns {
-			cols = append(cols, ColumnStructure{Name: c.Name, Type: c.Type})
-		}
-		byKey[key] = hashTable(key, cols)
-	}
-	return fingerprintFromHashes(byKey, source)
 }
 
 // FingerprintCatalog reduces a catalog-shaped source's item list to a
@@ -477,4 +454,38 @@ func decideCache(in DecisionInputs) (Decision, bool) {
 		}, false
 	}
 	return Decision{}, true
+}
+
+// StructureRead is a source's structure as read: the tables with their
+// columns, and how they were read.
+//
+// The columns are kept, not just their hashes, because a comparison that finds
+// a difference has to be able to say WHAT differs — and the stored record holds
+// hashes only, by design. They live no longer than the run.
+type StructureRead struct {
+	Tables []TableStructure
+	Source string
+}
+
+// Fingerprint reduces the read to the value that gets compared and stored.
+func (s StructureRead) Fingerprint() Fingerprint {
+	return FingerprintTables(s.Tables, s.Source)
+}
+
+// ColumnsByKey indexes the read by table key, for the column-level comparison.
+func (s StructureRead) ColumnsByKey() map[string][]ColumnStructure {
+	out := make(map[string][]ColumnStructure, len(s.Tables))
+	for _, t := range s.Tables {
+		out[t.Key] = t.Columns
+	}
+	return out
+}
+
+// Keys returns the keys the read covers.
+func (s StructureRead) Keys() map[string]struct{} {
+	out := make(map[string]struct{}, len(s.Tables))
+	for _, t := range s.Tables {
+		out[t.Key] = struct{}{}
+	}
+	return out
 }

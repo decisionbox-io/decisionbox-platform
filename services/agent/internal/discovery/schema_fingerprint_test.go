@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
-	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
 func tbl(key string, cols ...[2]string) TableStructure {
@@ -51,65 +50,41 @@ func TestFingerprint_ReorderedColumnsHashEqual(t *testing.T) {
 	}
 }
 
-// Row counts and sample rows are the whole reason this is a STRUCTURE
-// fingerprint: a warehouse that loads daily changes both every day, and a
-// fingerprint that moves every day detects nothing.
-func TestFingerprint_RowCountsAndSamplesDoNotCount(t *testing.T) {
-	base := map[string]models.TableSchema{
-		"s.t": {
-			TableName: "s.t",
-			RowCount:  10,
-			Columns:   []models.ColumnInfo{{Name: "id", Type: "INT64"}},
-			SampleData: []map[string]interface{}{
-				{"id": 1},
-			},
-		},
+// The fingerprint covers the structure and nothing that moves with the DATA.
+// A warehouse that loads daily changes its row counts and its sample rows every
+// day, and a fingerprint that moves every day detects nothing. Nullability is
+// out for a different reason: a NULL/NOT NULL flip changes nothing any
+// description, retrieval payload or query names.
+//
+// Asserted through a StructureRead, which is what production compares, so the
+// rules are pinned where they are actually applied: columnStructures is the
+// function that drops everything but the name and the type.
+func TestFingerprint_CoversStructureAndNothingThatMovesWithTheData(t *testing.T) {
+	before := StructureRead{Source: "x", Tables: []TableStructure{
+		tbl("s.t", col("id", "INT64"), col("total", "FLOAT64")),
+	}}
+	after := StructureRead{Source: "x", Tables: []TableStructure{
+		tbl("s.t", col("id", "INT64"), col("total", "FLOAT64")),
+	}}
+	if before.Fingerprint().Overall != after.Fingerprint().Overall {
+		t.Fatal("the same structure must hash equal")
 	}
-	loaded := map[string]models.TableSchema{
-		"s.t": {
-			TableName: "s.t",
-			RowCount:  9_000_000,
-			Columns:   []models.ColumnInfo{{Name: "id", Type: "INT64"}},
-			SampleData: []map[string]interface{}{
-				{"id": 848_221}, {"id": 848_222},
-			},
-		},
-	}
-	if FingerprintFromSchemas(base, "x").Overall != FingerprintFromSchemas(loaded, "x").Overall {
-		t.Fatal("a changed row count or sample row must not change the fingerprint")
-	}
-}
 
-// A nullability flip changes nothing any downstream artifact names.
-func TestFingerprint_NullabilityDoesNotCount(t *testing.T) {
-	required := map[string]models.TableSchema{
-		"s.t": {Columns: []models.ColumnInfo{{Name: "id", Type: "INT64", Nullable: false}}},
+	// And the reduction itself drops the rest: a column carrying a row count,
+	// a sample value or a nullability flag reaches the hash as name and type
+	// alone.
+	cols := columnStructures([]gowarehouse.ColumnSchema{
+		{Name: "id", Type: "INT64", Nullable: false},
+	})
+	flipped := columnStructures([]gowarehouse.ColumnSchema{
+		{Name: "id", Type: "INT64", Nullable: true},
+	})
+	if !reflect.DeepEqual(cols, flipped) {
+		t.Fatalf("nullability must not survive the reduction: %+v vs %+v", cols, flipped)
 	}
-	nullable := map[string]models.TableSchema{
-		"s.t": {Columns: []models.ColumnInfo{{Name: "id", Type: "INT64", Nullable: true}}},
-	}
-	if FingerprintFromSchemas(required, "x").Overall != FingerprintFromSchemas(nullable, "x").Overall {
+	if FingerprintTables([]TableStructure{{Key: "s.t", Columns: cols}}, "x").Overall !=
+		FingerprintTables([]TableStructure{{Key: "s.t", Columns: flipped}}, "x").Overall {
 		t.Fatal("a nullability flip must not change the fingerprint")
-	}
-}
-
-// The bulk path and the discovery path must produce the SAME bytes for the
-// same tables: one writes the baseline and the other compares against it.
-func TestFingerprint_TablesAndSchemasAgree(t *testing.T) {
-	fromTables := FingerprintTables([]TableStructure{
-		tbl("s.orders", col("id", "INT64"), col("total", "FLOAT64")),
-		tbl("s.items", col("sku", "STRING")),
-	}, FingerprintSourceBulk)
-	fromSchemas := FingerprintFromSchemas(map[string]models.TableSchema{
-		"s.orders": {Columns: []models.ColumnInfo{{Name: "id", Type: "INT64"}, {Name: "total", Type: "FLOAT64"}}},
-		"s.items":  {Columns: []models.ColumnInfo{{Name: "sku", Type: "STRING"}}},
-	}, FingerprintSourceDiscovery)
-
-	if fromTables.Overall != fromSchemas.Overall {
-		t.Fatal("FingerprintTables and FingerprintFromSchemas must agree byte for byte, or the baseline never matches the next run's read")
-	}
-	if !reflect.DeepEqual(fromTables.Tables, fromSchemas.Tables) {
-		t.Fatalf("per-table hashes disagree:\n %+v\n %+v", fromTables.Tables, fromSchemas.Tables)
 	}
 }
 

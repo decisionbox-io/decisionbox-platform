@@ -176,6 +176,65 @@ func (r *SchemaCacheRepository) CachedKeys(ctx context.Context, projectID, wareh
 	return keys, nil
 }
 
+// ColumnsFor returns the cached columns of the named tables, keyed by
+// schema_key, for the tables that are cached.
+//
+// It answers "what did these tables look like last time?", which is what turns
+// "this table changed" into "this column was retyped from INT64 to FLOAT64".
+// The stored structure holds hashes only — deliberately, since a second copy
+// of every column list would reach megabytes on a 200-column ERP warehouse —
+// so the previous columns come from here, where they already are.
+//
+// Projected to the columns, and bounded by the caller to the tables that
+// actually changed: the alternative, reading these rows whole, would pull their
+// sample data for nothing.
+//
+// A key that is not cached is simply absent from the result. The caller must
+// treat absence as "not known" rather than as "no columns" — the two are
+// opposite answers, and a reaped cache produces the first.
+func (r *SchemaCacheRepository) ColumnsFor(ctx context.Context, projectID, warehouseID, warehouseHash string, keys []string) (map[string][]models.ColumnInfo, error) {
+	if projectID == "" {
+		return nil, errors.New("projectID is required")
+	}
+	if warehouseHash == "" {
+		return nil, errors.New("warehouseHash is required")
+	}
+	if len(keys) == 0 {
+		return map[string][]models.ColumnInfo{}, nil
+	}
+	cur, err := r.col().Find(ctx, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseIDCond(warehouseID),
+		"warehouse_hash": warehouseHash,
+		"entry_kind":     notCatalogCond(),
+		"schema_key":     bson.M{"$in": keys},
+	}, options.Find().SetProjection(bson.M{"schema_key": 1, "schema.columns": 1, "_id": 0}))
+	if err != nil {
+		return nil, fmt.Errorf("schema cache columns: %w", err)
+	}
+	defer cur.Close(ctx)
+
+	out := make(map[string][]models.ColumnInfo, len(keys))
+	for cur.Next(ctx) {
+		var row struct {
+			SchemaKey string `bson:"schema_key"`
+			Schema    struct {
+				Columns []models.ColumnInfo `bson:"columns"`
+			} `bson:"schema"`
+		}
+		if err := cur.Decode(&row); err != nil {
+			return nil, fmt.Errorf("schema cache columns decode: %w", err)
+		}
+		if row.SchemaKey != "" {
+			out[row.SchemaKey] = row.Schema.Columns
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, fmt.Errorf("schema cache columns cursor: %w", err)
+	}
+	return out, nil
+}
+
 // Save replaces the cached schemas for (projectID, warehouseID). Every
 // prior row for THIS warehouse — including those tagged with a different
 // hash — is dropped so stale schemas don't accumulate, but rows belonging

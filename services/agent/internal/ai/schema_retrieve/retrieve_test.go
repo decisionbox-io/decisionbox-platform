@@ -29,6 +29,9 @@ type fakeClient struct {
 	deletePtsErr error
 	upsertErr    error
 	queryErr     error
+	countErr     error
+	countResult  uint64
+	countRequests []*pb.CountPoints
 	queryHits    []*pb.ScoredPoint
 	healthErr    error
 	closeErr     error
@@ -65,6 +68,13 @@ func (f *fakeClient) GetCollectionInfo(ctx context.Context, name string) (*pb.Co
 			},
 		},
 	}, nil
+}
+func (f *fakeClient) Count(ctx context.Context, req *pb.CountPoints) (uint64, error) {
+	if f.countErr != nil {
+		return 0, f.countErr
+	}
+	f.countRequests = append(f.countRequests, req)
+	return f.countResult, nil
 }
 func (f *fakeClient) DeleteCollection(ctx context.Context, name string) error {
 	if f.deleteErr != nil {
@@ -766,4 +776,72 @@ func TestDeleteWarehousePoints_FiltersByWarehouse(t *testing.T) {
 	if len(c2.deleteRequests) != 0 {
 		t.Error("no delete should be issued when the collection is absent")
 	}
+}
+
+func TestCountWarehousePoints(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a missing collection is zero, not an error", func(t *testing.T) {
+		c := newFakeClient()
+		r := NewWithClient(c)
+		got, err := r.CountWarehousePoints(ctx, "p1", "wh_a")
+		if err != nil || got != 0 {
+			t.Fatalf("got (%d, %v), want (0, nil) — a dropped collection is the state this reports", got, err)
+		}
+		if len(c.countRequests) != 0 {
+			t.Fatal("must not count against a collection that does not exist")
+		}
+	})
+
+	t.Run("counts with the same filter the delete uses", func(t *testing.T) {
+		c := newFakeClient()
+		c.existing[CollectionName("p1")] = true
+		c.countResult = 1416
+		r := NewWithClient(c)
+
+		got, err := r.CountWarehousePoints(ctx, "p1", "wh_a")
+		if err != nil {
+			t.Fatalf("CountWarehousePoints: %v", err)
+		}
+		if got != 1416 {
+			t.Fatalf("count = %d, want 1416", got)
+		}
+		if len(c.countRequests) != 1 {
+			t.Fatalf("expected one count request, got %d", len(c.countRequests))
+		}
+		req := c.countRequests[0]
+		if req.CollectionName != CollectionName("p1") {
+			t.Errorf("collection = %q", req.CollectionName)
+		}
+		if !req.GetExact() {
+			t.Error("the count must be exact: this decides whether a datasource has an index at all, and an estimate near zero is the one place it could answer wrongly")
+		}
+		if req.GetFilter() == nil || len(req.GetFilter().GetMust()) == 0 {
+			t.Error("the count must be scoped to this datasource, or one warehouse's points would vouch for another's")
+		}
+	})
+
+	// The primary's points include those written before warehouse ids existed.
+	// A count that missed them would report an indexed datasource as empty and
+	// rebuild it on every run.
+	t.Run("the primary matches legacy points", func(t *testing.T) {
+		c := newFakeClient()
+		c.existing[CollectionName("p1")] = true
+		c.countResult = 7
+		r := NewWithClient(c)
+
+		if _, err := r.CountWarehousePoints(ctx, "p1", ""); err != nil {
+			t.Fatalf("CountWarehousePoints: %v", err)
+		}
+		if len(c.countRequests[0].GetFilter().GetShould()) == 0 {
+			t.Error("the default datasource must also match points with no warehouse id, as DeleteWarehousePoints does")
+		}
+	})
+
+	t.Run("requires a project", func(t *testing.T) {
+		r := NewWithClient(newFakeClient())
+		if _, err := r.CountWarehousePoints(ctx, "", "wh"); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
 }

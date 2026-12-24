@@ -29,7 +29,7 @@ import (
 //
 // Exit contract: 0 on success, non-zero on any error. The worker reads
 // the exit code; stdout and stderr carry structured logs only.
-func runIndexSchema(cfg *config.Config, projectID, runID string) (retErr error) {
+func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (retErr error) {
 	// Scope warehouse middleware (per-warehouse governance) to this project; each
 	// indexWarehouse call stamps the warehouse id below, so a governed datasource
 	// masks its own sample data in the generated blurbs.
@@ -150,6 +150,16 @@ func runIndexSchema(cfg *config.Config, projectID, runID string) (retErr error) 
 
 	progressRepo := database.NewSchemaIndexProgressRepository(db)
 	schemaCache := database.NewSchemaCacheRepository(db)
+	// What each datasource's index was last built from, and where a detected
+	// change is recorded. Together with the per-datasource fingerprinter below
+	// they are what lets a run establish it has nothing to rebuild — and skip
+	// the descriptions and the embeddings rather than buying them again.
+	fingerprints := database.NewSchemaFingerprintRepository(db)
+	schemaChanges := database.NewSchemaChangeRepository(db)
+	if force {
+		applog.WithField("project_id", projectID).
+			Info("Schema-index run forced: rebuilding every datasource regardless of whether its structure has changed")
+	}
 
 	var (
 		gen        *blurb.Generator
@@ -237,12 +247,24 @@ func runIndexSchema(cfg *config.Config, projectID, runID string) (retErr error) 
 		})
 
 		indexer := &discovery.SchemaIndexer{
-			Discovery:     schemaDiscovery,
-			Blurber:       gen,
-			Embedder:      embeddingProvider,
-			Retriever:     retriever,
-			Progress:      progress,
-			Cache:         schemaCache,
+			Discovery: schemaDiscovery,
+			Blurber:   gen,
+			Embedder:  embeddingProvider,
+			Retriever: retriever,
+			Progress:  progress,
+			Cache:     schemaCache,
+			// The cheap structural read. Deliberately given the SAME datasets
+			// and project as the discovery above: the two have to agree on
+			// which tables are in scope, since one is compared against what the
+			// other indexed.
+			Fingerprinter: discovery.NewSchemaFingerprinter(discovery.SchemaFingerprinterOptions{
+				Warehouse: provider,
+				ProjectID: projectID,
+				Datasets:  wh.GetDatasets(),
+			}),
+			Fingerprints:  fingerprints,
+			Changes:       schemaChanges,
+			Force:         force,
 			WarehouseHash: discovery.WarehouseConfigHash(wh),
 			WarehouseID:   whID,
 		}
@@ -270,6 +292,8 @@ func runIndexSchema(cfg *config.Config, projectID, runID string) (retErr error) 
 		}
 		applog.WithFields(applog.Fields{
 			"warehouse_id":     whID,
+			"outcome":          stats.Outcome,
+			"reason":           stats.Reason,
 			"tables":           stats.Tables,
 			"definitions":      stats.Definitions,
 			"dropped":          stats.Dropped,
@@ -374,6 +398,8 @@ func stampSchemaIndexRun(ctx context.Context, repo schemaIndexRunRecorder, proje
 		run.Error = runErr.Error()
 	}
 	if stats != nil {
+		run.Outcome = stats.Outcome
+		run.Reason = stats.Reason
 		run.ObjectsIndexed = stats.Tables
 		run.BlurbsGenerated = stats.Blurbs
 		run.TokensIn = stats.BlurbTokensIn

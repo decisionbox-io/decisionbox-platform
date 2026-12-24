@@ -62,6 +62,7 @@ type Client interface {
 	DeleteCollection(ctx context.Context, name string) error
 	Upsert(ctx context.Context, req *pb.UpsertPoints) (*pb.UpdateResult, error)
 	Delete(ctx context.Context, req *pb.DeletePoints) (*pb.UpdateResult, error)
+	Count(ctx context.Context, req *pb.CountPoints) (uint64, error)
 	Query(ctx context.Context, req *pb.QueryPoints) ([]*pb.ScoredPoint, error)
 	HealthCheck(ctx context.Context) (*pb.HealthCheckReply, error)
 	Close() error
@@ -203,6 +204,51 @@ func (r *Retriever) DeleteWarehousePoints(ctx context.Context, projectID, wareho
 		return fmt.Errorf("schema_retrieve: delete warehouse %q points: %w", normWarehouseID(warehouseID), err)
 	}
 	return nil
+}
+
+// CountWarehousePoints reports how many points this datasource has in the
+// project's collection.
+//
+// It answers "is this datasource actually indexed?", which is not the same
+// question as "was it indexed once": the collection is shared by every
+// warehouse in the project and can be dropped whole, and a datasource whose
+// points are gone has no index to keep however unchanged its structure is.
+//
+// Deliberately the same filter DeleteWarehousePoints uses, including the
+// should-clause that matches points written before warehouse ids existed, so
+// "the points this would delete" and "the points this reports" are the same
+// set. A count that missed legacy points would report an indexed datasource as
+// empty and rebuild it on every run.
+//
+// A missing collection is zero rather than an error: it is the honest answer,
+// and it is the state a dropped collection leaves behind.
+func (r *Retriever) CountWarehousePoints(ctx context.Context, projectID, warehouseID string) (uint64, error) {
+	if projectID == "" {
+		return 0, fmt.Errorf("schema_retrieve: projectID is required")
+	}
+	name := CollectionName(projectID)
+	exists, err := r.client.CollectionExists(ctx, name)
+	if err != nil {
+		return 0, fmt.Errorf("schema_retrieve: check collection %q: %w", name, err)
+	}
+	if !exists {
+		return 0, nil
+	}
+	var must, should []*pb.Condition
+	must, should = appendWarehouseFilter(must, should, normWarehouseID(warehouseID))
+	exact := true
+	count, err := r.client.Count(ctx, &pb.CountPoints{
+		CollectionName: name,
+		Filter:         &pb.Filter{Must: must, Should: should},
+		// Exact, not the estimate: the decision this feeds is "has this
+		// datasource got an index at all", and an approximate count near zero
+		// is the one place an estimate could answer wrongly.
+		Exact: &exact,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("schema_retrieve: count warehouse %q points: %w", normWarehouseID(warehouseID), err)
+	}
+	return count, nil
 }
 
 // TableBlurb is one row of the schema index — a per-table natural-language

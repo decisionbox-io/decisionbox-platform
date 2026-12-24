@@ -78,6 +78,7 @@ func Run() {
 	var (
 		projectID       = flag.String("project-id", "", "Project ID to run discovery for (required)")
 		runID           = flag.String("run-id", "", "Discovery run ID for status updates (set by API)")
+		forceIndex      = flag.Bool("force", false, "With --mode index-schema: rebuild every datasource even when its structure has not changed since the last index. The operator's override for the things a structure comparison cannot see — a manual schema edit, a newly added business definition, a description worth regenerating.")
 		areasFlag       = flag.String("areas", "", "Comma-separated analysis areas to run (empty = all)")
 		maxSteps        = flag.Int("max-steps", 100, "Maximum exploration steps")
 		minSteps        = flag.Int("min-steps", 0, "Minimum exploration steps before accepting a done signal (0 = no floor). If the LLM says 'done' before this count, it is rejected and exploration continues. Guards against reasoning models that terminate too early.")
@@ -163,7 +164,7 @@ func Run() {
 	// that spawned this subprocess.
 	if *mode == "index-schema" {
 		applog.Init(cfg.Service.Name, cfg.Service.LogLevel)
-		err := runIndexSchema(cfg, *projectID, *runID)
+		err := runIndexSchema(cfg, *projectID, *runID, *forceIndex)
 		if err != nil {
 			applog.WithError(err).Error("Schema index failed")
 		}

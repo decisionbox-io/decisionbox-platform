@@ -40,13 +40,20 @@ func (s *stubSchemaSource) calls() int32 {
 }
 
 type stubCache struct {
-	hit      map[string]models.TableSchema
-	findErr  error
-	saveErr  error
-	touchErr error
-	finds    int32
-	saves    int32
-	savedKey struct {
+	hit map[string]models.TableSchema
+	// cachedKeys is what CachedKeys reports. nil means "derive it from hit",
+	// which is the consistent state and what most tests want; set it
+	// explicitly to describe a cache that diverges from the structure.
+	cachedKeys    map[string]struct{}
+	cachedKeysSet bool
+	keysErr       error
+	columns       map[string][]models.ColumnInfo
+	findErr       error
+	saveErr       error
+	touchErr      error
+	finds         int32
+	saves         int32
+	savedKey      struct {
 		projectID, warehouseID, hash string
 		schemas                      map[string]models.TableSchema
 	}
@@ -87,6 +94,30 @@ func (c *stubCache) Save(_ context.Context, projectID, warehouseID, hash string,
 	return c.saveErr
 }
 
+func (c *stubCache) CachedKeys(_ context.Context, projectID, warehouseID, hash string) (map[string]struct{}, error) {
+	if c.keysErr != nil {
+		return nil, c.keysErr
+	}
+	if c.cachedKeysSet {
+		return c.cachedKeys, nil
+	}
+	out := make(map[string]struct{}, len(c.hit))
+	for k := range c.hit {
+		out[k] = struct{}{}
+	}
+	return out, nil
+}
+
+func (c *stubCache) ColumnsFor(_ context.Context, projectID, warehouseID, hash string, requested []string) (map[string][]models.ColumnInfo, error) {
+	out := make(map[string][]models.ColumnInfo, len(requested))
+	for _, k := range requested {
+		if cols, ok := c.columns[k]; ok {
+			out[k] = cols
+		}
+	}
+	return out, nil
+}
+
 func (c *stubCache) Touch(_ context.Context, projectID, warehouseID, hash string) error {
 	c.touchMu.Lock()
 	c.touched = append(c.touched, touchedKey{projectID: projectID, warehouseID: warehouseID, hash: hash})
@@ -118,7 +149,7 @@ func TestResolveSchemas_NoCache_RunsDiscovery(t *testing.T) {
 	src := &stubSchemaSource{result: fakeSchemas()}
 	si := &SchemaIndexer{Discovery: src}
 
-	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
@@ -141,7 +172,7 @@ func TestResolveSchemas_EmptyHashDisablesCache(t *testing.T) {
 	cache := &stubCache{hit: fakeSchemas()} // would hit if consulted
 	si := &SchemaIndexer{Discovery: src, Cache: cache, WarehouseHash: ""}
 
-	_, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	_, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
@@ -164,7 +195,7 @@ func TestResolveSchemas_CacheHit_SkipsDiscovery(t *testing.T) {
 	cache := &stubCache{hit: fakeSchemas()}
 	si := &SchemaIndexer{Discovery: src, Cache: cache, WarehouseHash: "hash-a"}
 
-	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
@@ -187,7 +218,7 @@ func TestResolveSchemas_CacheMiss_RunsDiscoveryAndSaves(t *testing.T) {
 	cache := &stubCache{hit: nil} // cold
 	si := &SchemaIndexer{Discovery: src, Cache: cache, WarehouseHash: "hash-b"}
 
-	_, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	_, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
@@ -218,7 +249,7 @@ func TestResolveSchemas_FindError_FallsThroughToDiscovery(t *testing.T) {
 	cache := &stubCache{findErr: errors.New("mongo temporarily unavailable")}
 	si := &SchemaIndexer{Discovery: src, Cache: cache, WarehouseHash: "hash-c"}
 
-	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err != nil {
 		t.Fatalf("err = %v (Find error must not surface)", err)
 	}
@@ -243,7 +274,7 @@ func TestResolveSchemas_SaveError_RunContinues(t *testing.T) {
 	cache := &stubCache{saveErr: errors.New("disk full")}
 	si := &SchemaIndexer{Discovery: src, Cache: cache, WarehouseHash: "hash-d"}
 
-	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err != nil {
 		t.Fatalf("err = %v (Save error must not surface)", err)
 	}
@@ -263,7 +294,7 @@ func TestResolveSchemas_DiscoveryError_Surfaces(t *testing.T) {
 	cache := &stubCache{}
 	si := &SchemaIndexer{Discovery: src, Cache: cache, WarehouseHash: "hash-e"}
 
-	_, _, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	_, _, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err == nil {
 		t.Fatal("expected discovery error to surface")
 	}
@@ -285,7 +316,7 @@ func TestResolveSchemas_EmptyDiscovery_SkipsSave(t *testing.T) {
 	cache := &stubCache{}
 	si := &SchemaIndexer{Discovery: src, Cache: cache, WarehouseHash: "hash-f"}
 
-	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	got, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
@@ -310,7 +341,7 @@ func TestResolveSchemas_ContextCancelled_PropagatesThroughDiscovery(t *testing.T
 	src := &stubSchemaSource{err: context.Canceled}
 	si := &SchemaIndexer{Discovery: src}
 
-	_, _, err := si.resolveSchemas(ctx, IndexOptions{ProjectID: "p"})
+	_, _, err := si.resolveSchemas(ctx, IndexOptions{ProjectID: "p"}, true)
 	if err == nil {
 		t.Fatal("expected context cancellation to surface via discovery error")
 	}
@@ -328,7 +359,7 @@ func TestResolveSchemas_CacheHitTouchesTheCache(t *testing.T) {
 	cache := &stubCache{hit: fakeSchemas()}
 	si := &SchemaIndexer{Cache: cache, WarehouseID: "ds-a", WarehouseHash: "hash-abc"}
 
-	_, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"})
+	_, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
@@ -351,7 +382,7 @@ func TestResolveSchemas_CacheMissDoesNotTouch(t *testing.T) {
 	src := &stubSchemaSource{result: fakeSchemas()}
 	si := &SchemaIndexer{Cache: cache, Discovery: src, WarehouseID: "ds-a", WarehouseHash: "hash-abc"}
 
-	if _, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}); err != nil || fromCache {
+	if _, fromCache, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true); err != nil || fromCache {
 		t.Fatalf("resolveSchemas: fromCache=%v err=%v", fromCache, err)
 	}
 	if got := cache.touches(); len(got) != 0 {
