@@ -1534,3 +1534,158 @@ func TestRunRepository_AResumeNeverPinsAConfiguration(t *testing.T) {
 		t.Errorf("scoring_config is present on a run nothing pinned: %v", stored["scoring_config"])
 	}
 }
+
+// TestRunRepository_FailWithLifecycle_WritesBothHalvesAtOnce is why the method
+// exists rather than two calls.
+//
+// agentserver's failure seam owns both halves of the record: the status, which
+// is what the dashboard shows now, and the lifecycle event, which is what
+// survives a resume — BeginResume clears `error` and `completed_at` on the
+// stated grounds that the lifecycle log keeps the failure. Written separately,
+// a resume landing between them takes the status, advances the attempt, and
+// the attempt-fenced event that was meant to follow matches nothing, leaving
+// the run with no record of why it failed at all.
+func TestRunRepository_FailWithLifecycle_WritesBothHalvesAtOnce(t *testing.T) {
+	ctx := context.Background()
+	db, cleanup := setupMongoDB(t)
+	defer cleanup()
+
+	repo := NewRunRepository(db)
+	runID, err := repo.Create(ctx, &models.DiscoveryRun{ProjectID: "proj-1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	oid, _ := primitive.ObjectIDFromHex(runID)
+	if _, err := db.Collection("discovery_runs").UpdateByID(ctx, oid, bson.M{"$set": bson.M{
+		"status": models.RunStatusRunning, "attempt": 2,
+	}}); err != nil {
+		t.Fatalf("seed running: %v", err)
+	}
+
+	landed, err := repo.FailWithLifecycle(ctx, runID, "", "schema cache is empty", 2, models.RunLifecycleEvent{
+		Status:  models.RunStatusFailed,
+		Attempt: 2,
+		Reason:  "schema cache is empty",
+	})
+	if err != nil {
+		t.Fatalf("FailWithLifecycle: %v", err)
+	}
+	if !landed {
+		t.Fatal("write did not land on a running run owned by this attempt")
+	}
+
+	var got models.DiscoveryRun
+	if err := db.Collection("discovery_runs").FindOne(ctx, bson.M{"_id": oid}).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Status != models.RunStatusFailed {
+		t.Errorf("Status = %q, want failed", got.Status)
+	}
+	if got.Error != "schema cache is empty" {
+		t.Errorf("Error = %q, want the agent's own message", got.Error)
+	}
+	if len(got.Lifecycle) != 1 {
+		t.Fatalf("Lifecycle has %d events, want the one this write carried", len(got.Lifecycle))
+	}
+	ev := got.Lifecycle[0]
+	if ev.Status != models.RunStatusFailed || ev.Reason != "schema cache is empty" || ev.Attempt != 2 {
+		t.Errorf("lifecycle event = %+v, want failed/attempt 2 with the reason", ev)
+	}
+	if ev.At.IsZero() {
+		t.Error("lifecycle event landed without a timestamp")
+	}
+}
+
+// TestRunRepository_FailWithLifecycle_LeavesNoOrphanEvent: the status fence
+// has to govern the event too. A run the orchestrator already failed with its
+// own message, or that the user cancelled, must not grow a second "failed"
+// event claiming a different reason — the lifecycle log is the human-readable
+// record, and an entry that contradicts the status beside it is worse than no
+// entry.
+func TestRunRepository_FailWithLifecycle_LeavesNoOrphanEvent(t *testing.T) {
+	ctx := context.Background()
+	db, cleanup := setupMongoDB(t)
+	defer cleanup()
+
+	repo := NewRunRepository(db)
+	for _, status := range []string{models.RunStatusCompleted, models.RunStatusCancelled, models.RunStatusFailed} {
+		t.Run(status, func(t *testing.T) {
+			runID, err := repo.Create(ctx, &models.DiscoveryRun{ProjectID: "proj-1"})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			oid, _ := primitive.ObjectIDFromHex(runID)
+			if _, err := db.Collection("discovery_runs").UpdateByID(ctx, oid, bson.M{"$set": bson.M{
+				"status": status, "error": "the reason that was already recorded",
+			}}); err != nil {
+				t.Fatalf("seed %s: %v", status, err)
+			}
+
+			landed, err := repo.FailWithLifecycle(ctx, runID, "", "a later, wrong reason", 1, models.RunLifecycleEvent{
+				Status: models.RunStatusFailed, Attempt: 1, Reason: "a later, wrong reason",
+			})
+			if err != nil {
+				t.Fatalf("FailWithLifecycle: %v", err)
+			}
+			if landed {
+				t.Errorf("write reported landing on a %s run", status)
+			}
+
+			var got models.DiscoveryRun
+			if err := db.Collection("discovery_runs").FindOne(ctx, bson.M{"_id": oid}).Decode(&got); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if got.Status != status {
+				t.Errorf("Status = %q, want %q left alone", got.Status, status)
+			}
+			if got.Error != "the reason that was already recorded" {
+				t.Errorf("Error = %q, want the reason that was already there", got.Error)
+			}
+			if len(got.Lifecycle) != 0 {
+				t.Errorf("Lifecycle grew to %d events on a %s run", len(got.Lifecycle), status)
+			}
+		})
+	}
+}
+
+// TestRunRepository_FailWithLifecycle_IsAttemptFenced: a superseded attempt
+// writes neither half. Same fence as Fail, asserted here because the event is
+// a second payload travelling on it.
+func TestRunRepository_FailWithLifecycle_IsAttemptFenced(t *testing.T) {
+	ctx := context.Background()
+	db, cleanup := setupMongoDB(t)
+	defer cleanup()
+
+	repo := NewRunRepository(db)
+	runID, err := repo.Create(ctx, &models.DiscoveryRun{ProjectID: "proj-1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	oid, _ := primitive.ObjectIDFromHex(runID)
+	if _, err := db.Collection("discovery_runs").UpdateByID(ctx, oid, bson.M{"$set": bson.M{
+		"status": models.RunStatusRunning, "attempt": 3,
+	}}); err != nil {
+		t.Fatalf("seed running: %v", err)
+	}
+
+	landed, err := repo.FailWithLifecycle(ctx, runID, "", "the dead attempt's error", 2, models.RunLifecycleEvent{
+		Status: models.RunStatusFailed, Attempt: 2, Reason: "the dead attempt's error",
+	})
+	if err != nil {
+		t.Fatalf("FailWithLifecycle: %v", err)
+	}
+	if landed {
+		t.Error("attempt 2 reported landing a write on a run that has moved to attempt 3")
+	}
+
+	var got models.DiscoveryRun
+	if err := db.Collection("discovery_runs").FindOne(ctx, bson.M{"_id": oid}).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Status != models.RunStatusRunning {
+		t.Errorf("Status = %q, want the live attempt's running left alone", got.Status)
+	}
+	if len(got.Lifecycle) != 0 {
+		t.Errorf("Lifecycle grew to %d events from a superseded attempt", len(got.Lifecycle))
+	}
+}

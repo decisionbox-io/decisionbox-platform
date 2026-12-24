@@ -428,27 +428,10 @@ var nonErrorLevelPattern = regexp.MustCompile(`\b(?:DEBUG|INFO|WARN)\b`)
 // decide whether to press it, and it was reassuring nonsense. When nothing in
 // the tail is an error, the exit status is the honest answer.
 func extractErrorMessage(stderr string, exitErr error) string {
-	lines := strings.Split(strings.TrimSpace(ansiSGRPattern.ReplaceAllString(stderr, "")), "\n")
+	lines := stderrLines(stderr)
 
-	// Walk backwards to find the most relevant error
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := lines[i]
-		// Look for FATAL log lines (agent uses zap which outputs "FATAL" in the level field)
-		if strings.Contains(line, "FATAL") || strings.Contains(line, "\"level\":\"fatal\"") {
-			// Try to extract the message field
-			if msg := extractJSONField(line, "error"); msg != "" {
-				return msg
-			}
-			if msg := extractJSONField(line, "msg"); msg != "" {
-				return msg
-			}
-		}
-		// Also check ERROR lines
-		if strings.Contains(line, "ERROR") || strings.Contains(line, "\"level\":\"error\"") {
-			if msg := extractJSONField(line, "error"); msg != "" {
-				return msg
-			}
-		}
+	if msg := diagnosticLine(lines); msg != "" {
+		return msg
 	}
 
 	// Fallback: last non-empty line of stderr that is not routine progress.
@@ -469,16 +452,79 @@ func extractErrorMessage(stderr string, exitErr error) string {
 	return exitErr.Error()
 }
 
+// stderrLines splits captured output into lines with the console logger's SGR
+// colour escapes stripped.
+func stderrLines(stderr string) []string {
+	return strings.Split(strings.TrimSpace(ansiSGRPattern.ReplaceAllString(stderr, "")), "\n")
+}
+
+// runtimeCrashPrefixes are how the Go runtime announces a crash: a header at
+// column 0, followed by a goroutine stack. Neither carries a zap level, so
+// without this a crashed agent's reason is whatever the backwards walk below
+// settles on — which for a panic is the LAST line, i.e. a stack frame. The
+// fallback comment says the last line is "what makes a panic readable"; with a
+// multi-line stack it is not, and this is what makes that true.
+//
+// Matched as a prefix, not a substring: a log line that happens to mention a
+// panic ("recovered from panic: …") is not the crash.
+var runtimeCrashPrefixes = []string{"panic: ", "fatal error: "}
+
+// diagnosticLine returns the message from the last FATAL or ERROR line, or ""
+// when the output carries none. Walks backwards: the most relevant error is
+// the last one.
+func diagnosticLine(lines []string) string {
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		for _, prefix := range runtimeCrashPrefixes {
+			if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+				return strings.TrimSpace(line)
+			}
+		}
+		// Look for FATAL log lines (agent uses zap which outputs "FATAL" in the level field)
+		if strings.Contains(line, "FATAL") || strings.Contains(line, "\"level\":\"fatal\"") {
+			// Try to extract the message field
+			if msg := extractJSONField(line, "error"); msg != "" {
+				return msg
+			}
+			if msg := extractJSONField(line, "msg"); msg != "" {
+				return msg
+			}
+		}
+		// Also check ERROR lines
+		if strings.Contains(line, "ERROR") || strings.Contains(line, "\"level\":\"error\"") {
+			if msg := extractJSONField(line, "error"); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
+}
+
 // extractJSONField tries to extract a field value from a JSON-ish log line.
 func extractJSONField(line, field string) string {
 	// Look for "field":"value" or "field": "value"
 	key := `"` + field + `"`
-	idx := strings.Index(line, key)
-	if idx < 0 {
-		return ""
+
+	// Every occurrence, not the first: the quoted token can appear as a VALUE
+	// before it appears as a key, and zap writes exactly that shape —
+	// {"level":"error","error":"…"} has `"error"` as the level's value first.
+	// Taking the first match there found no colon after it and gave up, so the
+	// error message of every ERROR line was dropped and the run recorded the
+	// raw JSON line instead. A key is the occurrence followed by a colon.
+	rest := ""
+	for from := 0; ; {
+		idx := strings.Index(line[from:], key)
+		if idx < 0 {
+			return ""
+		}
+		after := strings.TrimLeft(line[from+idx+len(key):], " ")
+		if strings.HasPrefix(after, ":") {
+			rest = after
+			break
+		}
+		from += idx + len(key)
 	}
 
-	rest := line[idx+len(key):]
 	// Skip ": or ":"
 	rest = strings.TrimLeft(rest, ": ")
 	if len(rest) == 0 || rest[0] != '"' {

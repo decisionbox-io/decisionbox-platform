@@ -72,7 +72,7 @@ pending_indexing ──┬─> indexing ──┬─> ready          ── Run 
   warehouse configured), after a manual retry, or after a re-index.
 - **`indexing`** — worker is running. Progress observable via
   `GET /api/v1/projects/{id}/schema-index/status`.
-- **`ready`** — collection populated; discovery + `/ask` work.
+- **`ready`** — the last indexing run finished. It describes that run, **not** the cache behind it: the status is a stored word that never expires, while the cached rows are discarded on their own terms (see [How long a cached schema lives](#how-long-a-cached-schema-lives)), so a project can read `ready` over an empty cache. `GET .../schema-index/status` answers both — see [Is the index still there?](#is-the-index-still-there) below.
 - **`failed`** — last attempt failed. Error surfaced in the dashboard;
   user clicks Retry indexing → back to `pending_indexing`.
 - **`cancelled`** — the user stopped the in-flight indexer. Partial progress is discarded; user clicks Retry to start over.
@@ -118,13 +118,42 @@ curl -X POST http://localhost:8080/api/v1/projects/{id}/schema-index/retry
 curl http://localhost:8080/api/v1/projects/{id}/schema-index/status
 ```
 
+## Is the index still there?
+
+`schema_index_status` and the schema cache have independent lifetimes. The status word is written once per indexing run and never expires; the cached rows go when they stop describing the datasource or when nobody uses the project — see [How long a cached schema lives](#how-long-a-cached-schema-lives). So `ready` outlives them, and a project page that read the status alone showed a green **Ready** over a cache with nothing in it — on the same visit that the schema editor said "No indexed tables for this data source yet".
+
+`GET /api/v1/projects/{id}/schema-index/status` therefore answers both questions:
+
+```json
+{
+  "data": {
+    "status": "ready",
+    "updated_at": "2026-12-01T09:12:00Z",
+    "cached": false
+  }
+}
+```
+
+- `cached` — whether there are cached rows left for the project's **primary** data source, under the warehouse configuration it is on now. `last_cached_at` (RFC 3339) accompanies it when it is `true`. A catalog-shaped data source (one that caches a single catalog entry rather than a row per table) counts as cached like any other.
+- The primary, not "any data source". A cold **primary** is fatal to a run (both `discoverSchemas` and `buildDatasourceContext` refuse it), while a cold **secondary** is a data source a run skips with a warning and proceeds without — so "is anything cached" would answer `true`, and show green, for a project whose next run cannot start. Each secondary is reported on its own line instead, by a request that names it.
+- The configuration matters as much as the expiry. Changing a dataset list or a connection moves that data source's config hash and deletes nothing: the status stays `ready`, the old rows stay in the collection, and the agent's own read — which is keyed on the hash — sees none of them. Counting them would report a cache discovery cannot use. (`GET /schema-index/cache-info` is deliberately *not* scoped this way: it answers "when was anything last cached", which is what the "Last cached: …" display next to **Clear schema cache** means.)
+- `?warehouse_id=<id>` asks about **that** data source instead of the primary. A per-datasource surface must pass it, or a secondary whose own rows have expired reads as cached on the primary's strength. An id that is not on the project is answered as unanswerable (`cached: true`) rather than as an error — this endpoint is polled, and failing the whole status over one query parameter costs more than the parameter is worth.
+- `status` is deliberately **unchanged** by this. The dashboard gates its Run button on `status === "ready"`, so reporting a cold cache as not-ready would stop runs rather than explain them.
+- A deployment with no schema-cache repository wired answers `cached: true`: it cannot see a cache, and warning about one it cannot see would be the worse answer. A cache lookup that fails answers the same way, for the same reason — the status is still served.
+
+The dashboard renders `ready` + `cached: false` as an amber, actionable panel with a **Re-index** button, on the project page and on the Data Warehouse settings panel's per-datasource line (which asks with its own `warehouse_id`). The panel is shown even on the surfaces that normally hide a `ready` index, since this is the one `ready` there is something to do about.
+
+It says "no cached schema matches the current configuration", not "the cache was cleared": `cached: false` has several causes and nothing on the page can tell them apart. The rows were cleared, or reclaimed after the project went unused for `SCHEMA_CACHE_IDLE_RETENTION` — or they were built for a configuration the project has since left, in which case they still exist and the schema editor can still show them.
+
+On a multi-warehouse project the banner therefore tracks the **primary** — the one whose absence stops a run — and each secondary is reported on **its own line in the panel's per-datasource roll-up**, which asks per data source: that line says "no usable cached schema" instead of a table count. (The Data Warehouse settings panel shows the per-datasource indexing history for the primary only, so the roll-up is the surface that covers a secondary.)
+
 ## What a re-index costs, and when it costs nothing
 
 Pressing **Re-index** used to buy the whole index again: one description per table from the blurb LLM, an embedding for each, and a full serial re-read of the warehouse. On a 1,400-table warehouse that is minutes and real money, whether or not anything had changed — because nothing could answer "has the structure actually changed since the last index?" except paying for the rebuild and comparing it with your memory of the last one.
 
 A run now reads the structure first. That read is cheap: one query per dataset on PostgreSQL, SQL Server, Snowflake, Databricks, BigQuery and Redshift, which all expose every table's columns in a single statement. A source that cannot do that is walked table by table, which costs what the metadata half of a re-index has always cost.
 
-If the structure has not moved, the run keeps the existing index and finishes in seconds having spent nothing. The run record says `reused`, and the dashboard says "no change" beside that datasource. Otherwise it rebuilds exactly as before.
+If the structure has not moved, the run keeps the existing index and finishes in seconds having spent nothing. The run record says `reused`, and the dashboard says "no change" beside that datasource — except where that datasource's cached schema has since gone, which its own line already reports and which will make the next re-index rebuild regardless. Otherwise it rebuilds exactly as before.
 
 The structure means **the set of tables, and each one's column names and types**. Three things are deliberately outside it:
 

@@ -132,7 +132,7 @@ func (o *Orchestrator) checkpointAnalysisArea(ctx context.Context, step models.A
 	err := o.analysisCheckpointRepo.SaveArea(ctx, database.AnalysisAreaCheckpointInput{
 		ProjectID:          o.projectID,
 		RunID:              o.runID,
-		Attempt:            o.resume.attemptNumber(),
+		Attempt:            o.resume.AttemptNumber(),
 		ExplorationAttempt: o.explorationSummaryAttempt,
 		// A consolidation mark into an earlier area is stored by the id the
 		// run's checkpoints hold, not the one this attempt minted, so a third
@@ -860,7 +860,7 @@ func (o *Orchestrator) replayAnalysisFeedForResume(ctx context.Context, complete
 	}
 	applog.WithFields(applog.Fields{
 		"run_id":  o.runID,
-		"attempt": o.resume.attemptNumber(),
+		"attempt": o.resume.AttemptNumber(),
 		"areas":   len(steps),
 	}).Info("resume: re-emitted the restored analysis areas into this attempt's live feed")
 }

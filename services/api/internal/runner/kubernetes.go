@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	apilog "github.com/decisionbox-io/decisionbox/services/api/internal/log"
@@ -68,6 +70,14 @@ func NewKubernetesRunner(cfg Config) (*KubernetesRunner, error) {
 	}, nil
 }
 
+// agentContainerName is the one container buildJob creates. Named rather than
+// written twice because every pod-log read has to ask for it by name: in a
+// namespace with an injected sidecar the pod has more than one container and
+// the log API refuses a request that does not say which — so a mismatch would
+// break log recovery on exactly the clusters that have a service mesh, and
+// nowhere else.
+const agentContainerName = "agent"
+
 // jobSpec holds the variable parts for building a K8s Job.
 type jobSpec struct {
 	name      string
@@ -129,10 +139,30 @@ func (r *KubernetesRunner) buildJob(spec jobSpec) *batchv1.Job {
 					},
 					Containers: []corev1.Container{
 						{
-							Name:            "agent",
-							Image:           r.config.AgentImage,
-							Args:            spec.args,
-							Env:             envVars,
+							Name:  agentContainerName,
+							Image: r.config.AgentImage,
+							Args:  spec.args,
+							Env:   envVars,
+							// The termination-message policy is deliberately
+							// left at its default.
+							//
+							// FallbackToLogsOnError would have the kubelet copy
+							// the container's log tail into pod status on any
+							// non-zero exit, which is where getPodErrorMessage
+							// could read it with no API call. It is not worth
+							// what it costs: pod status is readable with `get`
+							// on `pods`, without the separate `pods/log`
+							// permission, and the agent's last lines are a
+							// warehouse driver's last lines — a driver asked to
+							// parse a malformed connection string prints it
+							// back, password included. The copy happens when
+							// the kubelet writes, before this runner sees
+							// anything, so nothing downstream can undo it.
+							//
+							// tailPodLogs reads the same evidence, with the
+							// same lifetime, under a permission the chart
+							// already grants. Decided on #586 after review;
+							// the only cost is one GetLogs call per failed Job.
 							SecurityContext: r.containerSecurityContext(),
 							VolumeMounts: []corev1.VolumeMount{
 								{Name: "tmp", MountPath: "/tmp"},
@@ -369,7 +399,7 @@ func (r *KubernetesRunner) RunSync(ctx context.Context, opts RunSyncOptions) (*R
 			}
 			if j.Status.Failed > 0 {
 				logs := r.readPodLogs(ctx, jobName)
-				errMsg := r.getPodErrorMessage(ctx, jobName)
+				errMsg := r.jobFailureMessage(ctx, j)
 				if errMsg == "" {
 					errMsg = "test connection job failed"
 				}
@@ -438,7 +468,7 @@ func (r *KubernetesRunner) RunIndexSchema(ctx context.Context, opts IndexSchemaO
 				return nil
 			}
 			if j.Status.Failed > 0 {
-				errMsg := r.getPodErrorMessage(ctx, jobName)
+				errMsg := r.jobFailureMessage(ctx, j)
 				if errMsg == "" {
 					errMsg = "index-schema job failed"
 				}
@@ -551,7 +581,7 @@ func (r *KubernetesRunner) RunValidateDoc(ctx context.Context, opts ValidateDocO
 				return nil
 			}
 			if j.Status.Failed > 0 {
-				errMsg := r.getPodErrorMessage(ctx, jobName)
+				errMsg := r.jobFailureMessage(ctx, j)
 				if errMsg == "" {
 					errMsg = "validate-doc job failed"
 				}
@@ -570,7 +600,12 @@ func (r *KubernetesRunner) readPodLogs(ctx context.Context, jobName string) []by
 		return nil
 	}
 
-	req := r.client.CoreV1().Pods(r.config.Namespace).GetLogs(pods.Items[0].Name, &corev1.PodLogOptions{})
+	// Container named for the same reason tailPodLogs names it: a pod with an
+	// injected sidecar has more than one, and the log API refuses a request
+	// that does not say which.
+	req := r.client.CoreV1().Pods(r.config.Namespace).GetLogs(pods.Items[0].Name, &corev1.PodLogOptions{
+		Container: agentContainerName,
+	})
 	stream, err := req.Stream(ctx)
 	if err != nil {
 		return nil
@@ -633,15 +668,11 @@ func (r *KubernetesRunner) watchJob(jobName, runID string, onFailure func(string
 		// Check for failure conditions
 		for _, cond := range job.Status.Conditions {
 			if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
-				errMsg := fmt.Sprintf("K8s Job failed: %s", cond.Message)
-				if cond.Reason != "" {
-					errMsg = fmt.Sprintf("K8s Job failed (%s): %s", cond.Reason, cond.Message)
-				}
-
-				// This attempt's Job, not the run — a resumed run's previous
-				// Job lingers for its TTL under the same run-id.
-				if podErr := r.getPodErrorMessage(ctx, jobName); podErr != "" {
-					errMsg = podErr
+				// Scoped to this attempt's Job, not the run — a resumed run's
+				// previous Job lingers for its TTL under the same run-id.
+				errMsg := r.jobFailureMessage(ctx, job)
+				if errMsg == "" {
+					errMsg = jobConditionMessage(cond)
 				}
 
 				apilog.WithFields(apilog.Fields{
@@ -657,9 +688,9 @@ func (r *KubernetesRunner) watchJob(jobName, runID string, onFailure func(string
 
 		// Also check if the Job has been running too long (safety net)
 		if job.Status.Failed > 0 {
-			errMsg := "K8s Job failed (container exited with error)"
-			if podErr := r.getPodErrorMessage(ctx, jobName); podErr != "" {
-				errMsg = podErr
+			errMsg := r.jobFailureMessage(ctx, job)
+			if errMsg == "" {
+				errMsg = "K8s Job failed (container exited with error)"
 			}
 			onFailure(runID, errMsg)
 			return
@@ -678,6 +709,69 @@ func (r *KubernetesRunner) watchJob(jobName, runID string, onFailure func(string
 	apilog.WithFields(apilog.Fields{
 		"job": jobName, "run_id": runID,
 	}).Warn("K8s Job watcher exhausted without observing a terminal condition; leaving terminal-status decision to the agent")
+}
+
+// jobFailureMessage says why a Job failed, for every path that asks.
+//
+// One function because the rule has two halves that must not be applied in
+// only some places: a Job whose own condition names a KILL is authoritative
+// and nothing in the pod improves on it — the container was stopped from
+// outside, so its last log line is what the agent happened to be doing — while
+// for any other failure the pod's own account is the point of looking. The
+// watcher had that rule and the three synchronous runners did not, so an
+// index or validation job that overran its deadline reported an unrelated
+// earlier application error instead of DeadlineExceeded.
+//
+// Returns "" when neither the Job nor the pod explains anything; callers
+// supply their own default, since "test connection job failed" and
+// "index-schema job failed" are not interchangeable.
+func (r *KubernetesRunner) jobFailureMessage(ctx context.Context, job *batchv1.Job) string {
+	if job == nil {
+		return ""
+	}
+
+	// A kill named on EITHER condition. The controller publishes
+	// JobFailureTarget first and the terminal JobFailed after it, and every
+	// caller here polls Status.Failed — which the pod's own termination moves
+	// before either — so there is a window in which the authoritative reason
+	// exists only on the interim condition. Looking at JobFailed alone let a
+	// poll land in that window, fall through to the pod, and record an
+	// unrelated earlier application error for a deadline kill.
+	for _, cond := range job.Status.Conditions {
+		if cond.Status != corev1.ConditionTrue {
+			continue
+		}
+		if cond.Type != batchv1.JobFailed && cond.Type != batchv1.JobFailureTarget {
+			continue
+		}
+		if namesAKill(cond.Reason) {
+			return jobConditionMessage(cond)
+		}
+	}
+
+	// Otherwise the pod's own account, which is the point of reading it.
+	if podErr := r.getPodErrorMessage(ctx, job.Name); podErr != "" {
+		return podErr
+	}
+
+	// Then the terminal condition's own wording, when there is one.
+	// Deliberately not JobFailureTarget's: an interim condition with no kill
+	// reason says only that a failure is coming, and the terminal condition
+	// that follows will say it better.
+	for _, cond := range job.Status.Conditions {
+		if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
+			return jobConditionMessage(cond)
+		}
+	}
+	return ""
+}
+
+// jobConditionMessage renders a Job's own failure condition.
+func jobConditionMessage(cond batchv1.JobCondition) string {
+	if cond.Reason != "" {
+		return fmt.Sprintf("K8s Job failed (%s): %s", cond.Reason, cond.Message)
+	}
+	return fmt.Sprintf("K8s Job failed: %s", cond.Message)
 }
 
 // getPodErrorMessage extracts the error message from the failed pod's
@@ -705,16 +799,262 @@ func (r *KubernetesRunner) getPodErrorMessage(ctx context.Context, jobName strin
 	}
 
 	pod := pods.Items[0]
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
-			if cs.State.Terminated.Message != "" {
-				return cs.State.Terminated.Message
-			}
-			return fmt.Sprintf("Container exited with code %d: %s",
-				cs.State.Terminated.ExitCode, cs.State.Terminated.Reason)
+
+	// 1. A kill named at POD level. Kubernetes does not put every kill in the
+	// container's terminated reason: an eviction sets pod.Status.Reason to
+	// `Evicted` (with the node pressure in pod.Status.Message), and a
+	// deadline kill sets `DeadlineExceeded` there, while the container's own
+	// reason stays the generic `Error`. Reading only the container status
+	// would diagnose an evicted or timed-out agent from an unrelated earlier
+	// line of its log.
+	if namesAKill(pod.Status.Reason) {
+		if msg := strings.TrimSpace(pod.Status.Message); msg != "" {
+			return fmt.Sprintf("Pod terminated (%s): %s", pod.Status.Reason, msg)
 		}
+		return "Pod terminated: " + pod.Status.Reason
+	}
+
+	// The AGENT's container, by name. A namespace with an injected sidecar has
+	// more than one, and the first with a non-zero exit is not necessarily the
+	// one that matters: taking it would pair a sidecar's exit status with the
+	// agent's log tail and report the result as the run's failure.
+	agent := containerStatus(pod, agentContainerName)
+	if agent != nil && agent.State.Terminated != nil && agent.State.Terminated.ExitCode != 0 {
+		term := agent.State.Terminated
+
+		// 2. A kill named at CONTAINER level — in practice OOMKilled, the one
+		// kill Kubernetes records here. The container was running and
+		// something outside it stopped it, so its own output describes what it
+		// was doing, not why it stopped, and the reason is the only record of
+		// the kill. It is also the case the termination-message policy makes
+		// worst: the agent is SIGKILLed mid-write, so it never logs the kill,
+		// but it has logged plenty before it and the kubelet attaches THAT as
+		// the message. Parsing it returns an unrelated earlier line or a bare
+		// SIGKILL, losing the one word that says to raise the memory limit.
+		if namesAKill(term.Reason) {
+			return containerExitSummary(term)
+		}
+
+		// 3. A container that never ran. Here the message is not agent output
+		// at all — it is the runtime's own diagnosis ("exec format error" on a
+		// wrong-architecture image, a permission error on the entrypoint) —
+		// and there is no log behind it. Returned verbatim, because
+		// extractErrorMessage is built for the agent's line-structured zap
+		// output: it keeps the last line and truncates at 200 bytes, which on
+		// a containerd or runc error means dropping the prefix that says which
+		// step failed, or the actionable half of a long one.
+		if neverRan(term.Reason) {
+			if msg := strings.TrimSpace(term.Message); msg != "" {
+				return msg
+			}
+		}
+
+		exitErr := exitStatusError(int64(term.ExitCode))
+
+		// 4. A termination message, when something wrote one. With the
+		// default policy (see buildJob) the kubelet never fills this from the
+		// log, so a message here was written deliberately — to
+		// /dev/termination-log, which nothing in this stack does today, or by
+		// the runtime for the startup failures handled above. Short and
+		// authoritative either way; extractErrorMessage returns a plain
+		// sentence unchanged and still reads a JSON field out of a structured
+		// one.
+		if msg := strings.TrimSpace(term.Message); msg != "" {
+			return extractErrorMessage(msg, exitErr)
+		}
+
+		// 5. The usual case: a bounded tail of the pod's log. This is the only
+		// source of the agent's own account, by design — the alternative was a
+		// kubelet policy that copies the log into pod status, where more people
+		// can read it than can read the log itself (see buildJob).
+		if logs := r.tailPodLogs(ctx, pod.Name); logs != "" {
+			// Deliberately WITHOUT the tail itself. The agent's output is a
+			// warehouse driver's output too, and a driver can quote the
+			// connection string it failed to parse, password included — which
+			// is why listingFailureClass in the schema-index handler logs a
+			// failure CLASS and never the driver's message. This path serves
+			// RunSync, i.e. the warehouse connection test, so it is the same
+			// text. The recovered message is returned to the caller and lands
+			// on the run, where it belongs; the log gets the fact that a
+			// recovery was needed, which is the part an operator acts on.
+			//
+			// The returned message is NOT redacted, here or in the Docker and
+			// subprocess runners that share extractErrorMessage — tracked as
+			// #677, because deciding what to redact changes what every failed
+			// run records in every mode.
+			apilog.WithFields(apilog.Fields{
+				"job": jobName, "pod": pod.Name, "exit_code": term.ExitCode,
+			}).Warn("Agent pod exited non-zero; recovered its reason from the pod log")
+			return extractErrorMessage(logs, exitErr)
+		}
+
+		// 6. Nothing usable: no kill, no message, no readable log.
+		return containerExitSummary(term)
+	}
+
+	// The agent is not what failed. Something else in the pod exited non-zero
+	// — a sidecar — and the agent's log cannot explain another container's
+	// exit, so it is reported as itself rather than recovered from.
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name == agentContainerName || cs.State.Terminated == nil || cs.State.Terminated.ExitCode == 0 {
+			continue
+		}
+		return fmt.Sprintf("Container %s exited with code %d: %s",
+			cs.Name, cs.State.Terminated.ExitCode, cs.State.Terminated.Reason)
 	}
 	return ""
+}
+
+// containerStatus returns one container's status by name, or nil.
+func containerStatus(pod corev1.Pod, name string) *corev1.ContainerStatus {
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == name {
+			return &pod.Status.ContainerStatuses[i]
+		}
+	}
+	return nil
+}
+
+// namesAKill reports whether a Kubernetes reason names a kill of a RUNNING
+// workload — the case where the workload's own output cannot explain its end,
+// because what ended it was outside the process.
+//
+// Matched against whichever field carries it, because Kubernetes does not use
+// one: `OOMKilled` is the container's terminated reason, `Evicted` is the
+// pod's status reason, and `DeadlineExceeded` appears as the pod's status
+// reason and as the Job condition's. Checking only one field is how two of
+// these became unreachable.
+//
+// Deliberately a short allow-list. A reason outside it is either generic
+// (`Error`, which every non-zero exit gets, and `BackoffLimitExceeded`, which
+// only says a pod failed) or a container that never started, whose message
+// carries the runtime's own diagnosis — all better served by the workload's
+// own output than by the word.
+func namesAKill(reason string) bool {
+	switch reason {
+	case "OOMKilled", "DeadlineExceeded", "Evicted":
+		return true
+	default:
+		return false
+	}
+}
+
+// neverRan reports whether a terminated reason means the container failed
+// before its entrypoint executed, so its termination message is the container
+// runtime's diagnosis rather than anything the agent wrote.
+func neverRan(reason string) bool {
+	switch reason {
+	case "ContainerCannotRun", "StartError":
+		return true
+	default:
+		return false
+	}
+}
+
+// containerExitSummary is what we say about a container exit when nothing the
+// container wrote explains it: the exit code and the kubelet's reason.
+func containerExitSummary(term *corev1.ContainerStateTerminated) string {
+	return fmt.Sprintf("Container exited with code %d: %s", term.ExitCode, term.Reason)
+}
+
+// podLogTail reads the last podLogTailLines lines of a pod's log. A package
+// var, not a method, because client-go's fake clientset answers GetLogs with a
+// canned non-empty body no matter what — so the one case this fallback exists
+// for, a pod whose log cannot be read, is not expressible against the fake.
+// Production callers never reassign it.
+var podLogTail = func(ctx context.Context, client kubernetes.Interface, namespace, podName string) (string, error) {
+	tailLines := int64(podLogTailLines)
+	// TailLines, not LimitBytes: LimitBytes truncates from the FRONT, which
+	// would cut off the FATAL line at the end — the only line that matters
+	// here. TailLines is also what bounds this read: the response is at most
+	// that many lines, so readTail terminates without needing a ceiling of
+	// its own, and it holds only the last errorTailBytes of them at a time.
+	req := client.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{
+		Container: agentContainerName,
+		TailLines: &tailLines,
+	})
+	stream, err := req.Stream(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer stream.Close()
+
+	return readTail(stream, errorTailBytes)
+}
+
+// readTail returns the last max bytes of r.
+//
+// A rolling window, not an io.LimitReader. A LimitReader stops after the first
+// max bytes, so a 200-line response longer than the budget would be cut off at
+// its START and the failure — which is at the end — never read at all. That is
+// the same mistake LimitBytes would have made, one layer further in.
+func readTail(r io.Reader, max int) (string, error) {
+	buf := make([]byte, 0, max)
+	chunk := make([]byte, 32*1024)
+	for {
+		n, readErr := r.Read(chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+			if len(buf) > max {
+				// copy, not re-slice: the window has to stay at the head of
+				// the backing array or it grows without bound.
+				copy(buf, buf[len(buf)-max:])
+				buf = buf[:max]
+			}
+		}
+		if readErr == io.EOF {
+			return string(buf), nil
+		}
+		if readErr != nil {
+			return "", readErr
+		}
+	}
+}
+
+// podLogTailLines is how many trailing log lines the fallback asks for. Enough
+// to hold the agent's zap stack around a fatal, small enough that the request
+// stays cheap on a pod that logged for hours.
+const podLogTailLines = 200
+
+// podLogTailTimeout bounds the diagnostic log read. Generous for a 200-line
+// fetch and short enough that a stalled read cannot hold up the failure
+// report that depends on it.
+const podLogTailTimeout = 15 * time.Second
+
+// tailPodLogs returns the tail of a pod's log, capped at errorTailBytes and
+// trimmed to whole lines, or "" when it cannot be read.
+//
+// Deliberately separate from readPodLogs, which reads the log WHOLE because
+// RunSync returns it to the caller. This one feeds an error message, so it is
+// bounded on both axes.
+func (r *KubernetesRunner) tailPodLogs(ctx context.Context, podName string) string {
+	// Its own deadline, because the caller's may be context.Background():
+	// watchJob runs detached from any request, and the in-cluster client sets
+	// no per-request timeout. A kubelet or log stream that stalls would then
+	// block here for ever, and the caller is the path that reports the
+	// failure — so a log we cannot read would leave a crashed run
+	// non-terminal, which is strictly worse than the failure being less
+	// legible. The exit summary is always available as the answer.
+	ctx, cancel := context.WithTimeout(ctx, podLogTailTimeout)
+	defer cancel()
+
+	out, err := podLogTail(ctx, r.client, r.config.Namespace, podName)
+	if err != nil {
+		apilog.WithFields(apilog.Fields{
+			"pod": podName, "error": err.Error(),
+		}).Warn("Could not read the agent pod's log tail for the failure message")
+		return ""
+	}
+	if len(out) > errorTailBytes {
+		// Keep the END (that is where the failure is) and drop the partial
+		// first line the cut leaves behind.
+		out = out[len(out)-errorTailBytes:]
+		if i := strings.IndexByte(out, '\n'); i >= 0 {
+			out = out[i+1:]
+		}
+	}
+	return out
 }
 
 // newTicker creates a channel that ticks every interval, up to maxTicks times.

@@ -72,6 +72,11 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
   });
   const [logs, setLogs] = useState<SchemaIndexLogLine[]>([]);
   const [runs, setRuns] = useState<SchemaIndexRun[] | null>(null);
+  // Per-datasource cache availability for the roll-up rows, keyed by
+  // datasource id. Undefined for a datasource the API would not answer about
+  // (one removed from the project but still in the history, or an API older
+  // than the field) — never read as "gone".
+  const [cachedByDatasource, setCachedByDatasource] = useState<Record<string, boolean>>({});
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   // Bumped by Retry / Re-index to restart the status poll loop: those actions
   // move a settled project back to pending_indexing, and polling stops once
@@ -143,6 +148,56 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     return () => { alive = false; };
   }, [projectId, settledStatus, settledUpdatedAt, settledError]);
 
+  // Whether each datasource in the roll-up still has a usable cache.
+  //
+  // The project-wide flag cannot answer this: it is true as soon as ONE
+  // datasource has matching rows, so a secondary whose own rows expired kept a
+  // green check and a historical table count here — while discovery skips that
+  // datasource with a warning and runs without it. There is no other surface
+  // that would say so: the settings panel mounts the per-datasource history
+  // for the primary only.
+  //
+  // One request per datasource, on the same trigger as the roll-up itself (a
+  // settled status, not the 2s poll), and skipped entirely when the
+  // project-wide answer is already false, because the banner is amber then and
+  // the roll-up is suppressed.
+  //
+  // Keyed on the same settle signals the roll-up uses, not on the datasource
+  // ids alone. A re-index that repopulates one datasource leaves the id set
+  // and the project-wide flag unchanged — the flag was already true on the
+  // strength of another datasource — so ids alone would keep showing "no
+  // usable cached schema" for a datasource that has just been rebuilt, and go
+  // on recommending a re-index that already happened.
+  const runDatasourceIds = useMemo(
+    () => [...new Set((runs ?? []).map((r) => r.datasource_id).filter(Boolean))].sort().join(','),
+    [runs]
+  );
+  const projectCached = status?.cached;
+  useEffect(() => {
+    if (!runDatasourceIds || projectCached === false) {
+      setCachedByDatasource({});
+      return;
+    }
+    let alive = true;
+    const ids = runDatasourceIds.split(',');
+    Promise.all(
+      ids.map((id) =>
+        api
+          .getSchemaIndexStatus(projectId, id)
+          .then((s) => [id, s.cached] as const)
+          .catch(() => [id, undefined] as const)
+      )
+    ).then((pairs) => {
+      if (!alive) return;
+      const next: Record<string, boolean> = {};
+      for (const [id, cached] of pairs) {
+        if (typeof cached === 'boolean') next[id] = cached;
+      }
+      setCachedByDatasource(next);
+    });
+    return () => { alive = false; };
+  }, [projectId, runDatasourceIds, projectCached, settledStatus, settledUpdatedAt, settledError, pollNonce]);
+
   // The API already returns one newest run per datasource; dedup defensively in
   // case an older client/server returns a full list.
   const latestByDatasource = useMemo(() => {
@@ -161,11 +216,20 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
   // would be offering to redo work that was just done. And it is conditional
   // rather than a rename: a first index, and any run whose structure moved,
   // really do rebuild, so "anyway" would be wrong most of the time.
+  // A datasource whose cached schema has gone SINCE that run is excluded: it
+  // will rebuild on the next ordinary re-index whatever its last run did, so
+  // offering to force one would be offering to force what is already going to
+  // happen — and the panel is simultaneously telling the operator to re-index.
   const reindexAnyway = useMemo(
     () =>
       latestByDatasource.length > 0 &&
-      latestByDatasource.every((r) => r.status === 'ready' && r.outcome === 'reused'),
-    [latestByDatasource],
+      latestByDatasource.every(
+        (r) =>
+          r.status === 'ready' &&
+          r.outcome === 'reused' &&
+          cachedByDatasource[r.datasource_id] !== false,
+      ),
+    [latestByDatasource, cachedByDatasource],
   );
 
   // Sync showLogs when the settings page flips the localStorage key.
@@ -325,7 +389,16 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     if (total > 0) return Math.min(100, Math.round((done / total) * 100));
     return 0;
   })();
+  // `ready` with the cache gone. Two independent lifetimes describing one
+  // thing: `schema_index_status` is a stored word that never expires, the
+  // cached rows are reaped — so the project page showed a green "Ready" over
+  // an empty cache, and the schema editor it links to said "No indexed tables
+  // for this data source yet" on the same visit. Only an explicit `false`
+  // counts: an API older than the field omits it, and a missing field must
+  // not invent a warning.
+  const cacheGone = status?.status === 'ready' && status?.cached === false;
   const phaseLabel = (() => {
+    if (cacheGone) return 'Ready, but there is no usable cached schema';
     if (status?.status === 'ready') return 'Ready';
     if (status?.status === 'failed') return 'Failed';
     if (status?.status === 'cancelled') return 'Cancelled';
@@ -335,18 +408,20 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     return 'Not indexed';
   })();
   const bannerColor =
-    status?.status === 'ready' ? 'green'
-      : status?.status === 'failed' ? 'red'
-        : status?.status === 'cancelled' ? 'orange'
-          : status?.status === 'needs_reindex' ? 'orange'
-            : status?.status === 'indexing' || status?.status === 'pending_indexing' ? 'blue'
-              : 'yellow';
+    cacheGone ? 'yellow'
+      : status?.status === 'ready' ? 'green'
+        : status?.status === 'failed' ? 'red'
+          : status?.status === 'cancelled' ? 'orange'
+            : status?.status === 'needs_reindex' ? 'orange'
+              : status?.status === 'indexing' || status?.status === 'pending_indexing' ? 'blue'
+                : 'yellow';
   const bannerIcon =
-    status?.status === 'ready' ? <IconCheck size={16} />
-      : status?.status === 'failed' ? <IconAlertCircle size={16} />
-        : status?.status === 'cancelled' ? <IconPlayerStop size={16} />
-          : status?.status === 'needs_reindex' ? <IconAlertCircle size={16} />
-            : <IconRotateClockwise size={16} />;
+    cacheGone ? <IconAlertCircle size={16} />
+      : status?.status === 'ready' ? <IconCheck size={16} />
+        : status?.status === 'failed' ? <IconAlertCircle size={16} />
+          : status?.status === 'cancelled' ? <IconPlayerStop size={16} />
+            : status?.status === 'needs_reindex' ? <IconAlertCircle size={16} />
+              : <IconRotateClockwise size={16} />;
 
   if (!status) {
     return hideWhenReady
@@ -370,7 +445,11 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
   // re-appears the moment status changes to anything else
   // (`needs_reindex` after Settings → Clear cache, `indexing`
   // after a re-index kick-off, `failed` / `cancelled` recovery).
-  if (hideWhenReady && status.status === 'ready') {
+  //
+  // Exempt when the cache behind that "ready" is gone: there IS something to
+  // act on then, and hiding it is how an operator ends up with a project that
+  // reads ready, offers no panel, and cannot explain either.
+  if (hideWhenReady && status.status === 'ready' && !cacheGone) {
     return null;
   }
 
@@ -449,7 +528,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
           <Group justify="space-between" wrap="nowrap">
             <Text size="sm" fw={500}>
               {title || 'Schema index'}: {phaseLabel}
-              {status.status === 'ready' && updatedDate && (
+              {status.status === 'ready' && !cacheGone && updatedDate && (
                 <Text component="span" size="xs" c="dimmed" ml="sm">last built {updatedDate}</Text>
               )}
             </Text>
@@ -479,30 +558,50 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
               for ready/failed: on needs_reindex / cancelled the current index was
               deliberately cleared or aborted, so showing a prior success with a
               green check would read as current — the banner's CTA conveys the
-              real state there instead. */}
-          {(status.status === 'ready' || status.status === 'failed') && latestByDatasource.length > 0 && (
+              real state there instead. Same reasoning excludes cacheGone: the
+              run those rows record really did index N tables, and none of them
+              are in the cache now. */}
+          {(status.status === 'failed' || (status.status === 'ready' && !cacheGone)) && latestByDatasource.length > 0 && (
             <Stack gap={2}>
-              {latestByDatasource.map((run) => (
+              {latestByDatasource.map((run) => {
+                // A datasource whose run succeeded but whose cache no longer
+                // matches its configuration is not usable, and a run will
+                // skip it. Its own line is the only place that can say so.
+                const rowCacheGone = cachedByDatasource[run.datasource_id] === false;
+                return (
                 <Group key={run.datasource_id} gap={6} wrap="nowrap">
                   <Text size="xs" fw={500}>{run.datasource_name || run.datasource_id}</Text>
-                  {run.status === 'ready'
-                    ? <IconCheck size={12} color="var(--mantine-color-green-6)" />
-                    : <IconAlertCircle size={12} color="var(--mantine-color-red-6)" />}
-                  <Text size="xs" c="dimmed">
-                    {run.status === 'ready' ? `${run.objects_indexed} ${objectNoun(run.kind)}` : 'failed'}
+                  {run.status !== 'ready'
+                    ? <IconAlertCircle size={12} color="var(--mantine-color-red-6)" />
+                    : rowCacheGone
+                      ? <IconAlertCircle size={12} color="var(--mantine-color-yellow-7)" />
+                      : <IconCheck size={12} color="var(--mantine-color-green-6)" />}
+                  <Text size="xs" c={run.status === 'ready' && rowCacheGone ? 'orange' : 'dimmed'}>
+                    {run.status !== 'ready'
+                      ? 'failed'
+                      : rowCacheGone
+                        ? 'no usable cached schema — re-index to rebuild it'
+                        : `${run.objects_indexed} ${objectNoun(run.kind)}`}
                     {/* A reused index and a rebuilt one are otherwise identical
                         here — same green check, same object count, same
                         timestamp — so without this the operator cannot tell
                         that pressing Re-index did nothing, and would not know
-                        to reach for "Re-index anyway". */}
-                    {run.status === 'ready' && run.outcome === 'reused' ? ' · no change' : ''}
-                    {run.finished_at ? ` · ${new Date(run.finished_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+                        to reach for "Re-index anyway".
+                        Only on the healthy branch: a datasource whose cache has
+                        gone is about to be rebuilt whatever its last run did,
+                        and that line already says to re-index — "no change"
+                        beside it would contradict it. */}
+                    {run.status === 'ready' && !rowCacheGone && run.outcome === 'reused' ? ' · no change' : ''}
+                    {run.finished_at && !(run.status === 'ready' && rowCacheGone)
+                      ? ` · ${new Date(run.finished_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                      : ''}
                   </Text>
                   {run.datasource_id === (primaryDatasourceId ?? run.datasource_id) && (
                     <Anchor size="xs" href={`/projects/${projectId}/settings#warehouse`}>history</Anchor>
                   )}
                 </Group>
-              ))}
+                );
+              })}
             </Stack>
           )}
           {(status.status === 'ready' || status.status === 'failed' || status.status === 'cancelled') &&
@@ -511,6 +610,24 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
                 Blurb LLM tokens — In {progress?.input_tokens ?? 0} · Out {progress?.output_tokens ?? 0}
               </Text>
             )}
+          {/* What the operator can do about it, without claiming more than the
+              API said. `cached: false` has two causes and the dashboard cannot
+              tell them apart: the rows were reaped or cleared, OR they were
+              built for a warehouse configuration the project has since left —
+              in which case they still exist and the schema editor can still
+              show them. Saying they were "cleared or expired" would be the
+              next contradictory status, right after a configuration edit.
+              It also does not promise that the next run will heal the cache by
+              itself: whether it can depends on the release, and a panel that
+              over-promises is the same defect as one that over-reassures. */}
+          {cacheGone && (
+            <Text size="xs">
+              The index is marked ready
+              {updatedDate ? ` (last built ${updatedDate})` : ''}, but no cached schema matches this
+              project&apos;s current data-source configuration — it expired, was cleared, or the
+              configuration changed since it was built. Re-index to rebuild it.
+            </Text>
+          )}
           {status.status === 'failed' && status.error && (
             <Text size="xs" c="red">{status.error}</Text>
           )}

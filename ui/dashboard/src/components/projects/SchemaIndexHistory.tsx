@@ -98,7 +98,11 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
     // dropped. The history table below is legitimately the run records.
     const fetchOnce = async (): Promise<SchemaIndexStatus | null> => {
       const [s, res] = await Promise.all([
-        api.getSchemaIndexStatus(projectId).catch(() => null),
+        // Scoped to this datasource, like the run history beside it: the
+        // project-wide cache answer stays recent while THIS datasource's rows
+        // expire, which is the case that would keep a green Ready and a
+        // historical table count over an empty schema editor.
+        api.getSchemaIndexStatus(projectId, datasourceId).catch(() => null),
         api.listSchemaIndexRuns(projectId, datasourceId),
       ]);
       if (alive) {
@@ -171,6 +175,27 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
       );
     }
     if (live === 'ready') {
+      // Ready with no usable cache behind it. The link directly below this
+      // line goes to the schema editor, whose page says "No indexed tables for
+      // this data source yet" — the other half of the same contradiction, and
+      // the reason this note belongs here and not only on the project page.
+      // Only an explicit `false` counts; an API older than the field omits it.
+      //
+      // Says "no usable cached schema", not "the rows are gone": the API
+      // answers this per data source AND per warehouse configuration, so a
+      // configuration change reads as a miss while the old rows still exist
+      // and the editor can still show them.
+      if (status?.cached === false) {
+        return (
+          <Group gap="xs" wrap="nowrap">
+            <Badge color="yellow" variant="light" size="sm">Ready, no usable cache</Badge>
+            <Text size="xs" c="orange">
+              No cached schema matches this data source&apos;s current configuration — it expired, was
+              cleared, or the configuration changed. Re-index to rebuild it.
+            </Text>
+          </Group>
+        );
+      }
       // A project indexed before this feature existed (or whose best-effort run
       // write failed) is ready with no run record — the index is still usable,
       // so report Ready; just note the per-run history isn't available.

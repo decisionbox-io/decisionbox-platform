@@ -863,7 +863,7 @@ type tailBuffer struct {
 }
 
 func newTailBuffer() *tailBuffer {
-	t := &tailBuffer{cap: 64 * 1024}
+	t := &tailBuffer{cap: errorTailBytes}
 	t.buf.Grow(t.cap)
 	return t
 }
