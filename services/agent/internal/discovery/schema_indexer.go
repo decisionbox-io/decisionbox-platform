@@ -764,18 +764,26 @@ func indexableCatalogItems(items []gowarehouse.CatalogItem) (kept []gowarehouse.
 // unindexed until the next run, which is the safe direction. It takes the whole
 // catalog as well as the indexed subset because the dimensions are a judgement
 // over both — see dimensionRefs.
-func (si *SchemaIndexer) saveCatalogCache(ctx context.Context, projectID string, catalog, indexed []gowarehouse.CatalogItem) {
+// Returns whether the cache now HOLDS what was indexed, which the caller needs
+// in order to decide whether this index may be recorded as reusable. The save
+// clears the previous row before writing the new one, so a failure can leave
+// the OLD refs and dimensions standing — and a later run checking only that
+// SOME refs exist would reuse that mismatched catalog indefinitely.
+func (si *SchemaIndexer) saveCatalogCache(ctx context.Context, projectID string, catalog, indexed []gowarehouse.CatalogItem) bool {
 	cc, ok := si.Cache.(CatalogCache)
 	if !ok || si.WarehouseHash == "" {
-		return
+		// No catalog cache to write, so there is nothing that can be stale.
+		return true
 	}
 	refs := make([]string, 0, len(indexed))
 	for _, it := range indexed {
 		refs = append(refs, it.Ref)
 	}
 	if err := cc.SaveCatalog(ctx, projectID, si.WarehouseID, si.WarehouseHash, refs, dimensionRefs(catalog, indexed)); err != nil {
-		applog.WithError(err).Warn("schema_indexer: catalog cache save failed; consumers will treat this datasource as unindexed until the next run")
+		applog.WithError(err).Warn("schema_indexer: catalog cache save failed; consumers will treat this datasource as unindexed until the next run, and this index will not be recorded as reusable")
+		return false
 	}
+	return true
 }
 
 // dimensionRefs is the subset of indexed refs that identify or group rows.
@@ -954,13 +962,13 @@ func (si *SchemaIndexer) buildCatalogIndex(ctx context.Context, opts IndexOption
 	// Best-effort, and deliberately after the upsert: a failure here leaves a
 	// usable index that consumers will treat as unindexed until the next run,
 	// which is the safe direction. Losing the points would not be.
-	si.saveCatalogCache(ctx, opts.ProjectID, items, indexable)
+	catalogSaved := si.saveCatalogCache(ctx, opts.ProjectID, items, indexable)
 
 	// And what it was built from. A catalog source has one cache row rather
 	// than one per table, so nothing here can be undescribed: the items either
 	// reached the index or were dropped as unusable, and a dropped item is
 	// recorded in the structure exactly as the source reported it.
-	si.recordStructure(ctx, opts, pass, pass.Read.Keys(), len(points) == len(indexable))
+	si.recordStructure(ctx, opts, pass, pass.Read.Keys(), catalogSaved)
 
 	// Close out progress. The catalog path has no per-item leg to report
 	// against — one metadata read, one embedding batch, one upsert — so the

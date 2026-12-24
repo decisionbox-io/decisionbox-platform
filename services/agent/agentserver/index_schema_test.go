@@ -363,14 +363,31 @@ func TestEmbeddingDeploymentIdentity_SeparatesDeployments(t *testing.T) {
 }
 
 // The credential fingerprint identifies which identity collected an index's
-// sample rows, and must never be the credential.
-func TestCredentialFingerprint(t *testing.T) {
+// sample rows, and is taken from the credential the provider was ACTUALLY
+// built with.
+//
+// Not a second, independent read of the secret: a credential rotating between
+// the two reads would have the index collect its samples under the old identity
+// while recording the new identity's fingerprint, and every later run would
+// then compare equal and go on reusing rows the current, more restricted
+// credential was never authorised to read.
+func TestInitWarehouseProviderWithCredential_Fingerprint(t *testing.T) {
 	ctx := context.Background()
-	wh := models.WarehouseConfig{ID: "wh_a", Provider: "postgres"}
-	key := gowarehouse.CredentialsKey("wh_a")
+	key := gowarehouse.CredentialsKey("wh_1")
+	proj := func() *models.Project {
+		return &models.Project{
+			ID: "p1",
+			Warehouses: []models.WarehouseConfig{{
+				ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
+			}},
+		}
+	}
 
 	secrets := &fakeSecretProvider{store: map[string]string{"p1/" + key: "super-secret-dsn"}}
-	got := credentialFingerprint(ctx, secrets, "p1", wh)
+	_, got, err := initWarehouseProviderWithCredential(ctx, proj(), "wh_1", secrets, "p1")
+	if err != nil {
+		t.Fatalf("init: %v", err)
+	}
 	if got == "" {
 		t.Fatal("a readable credential must produce a fingerprint")
 	}
@@ -379,46 +396,62 @@ func TestCredentialFingerprint(t *testing.T) {
 	}
 
 	// Stable for the same credential, different for another.
-	if again := credentialFingerprint(ctx, secrets, "p1", wh); again != got {
+	_, again, err := initWarehouseProviderWithCredential(ctx, proj(), "wh_1", secrets, "p1")
+	if err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if again != got {
 		t.Error("the fingerprint must be stable for an unchanged credential")
 	}
 	secrets.store["p1/"+key] = "a-more-restricted-dsn"
-	if swapped := credentialFingerprint(ctx, secrets, "p1", wh); swapped == got {
+	_, swapped, err := initWarehouseProviderWithCredential(ctx, proj(), "wh_1", secrets, "p1")
+	if err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if swapped == got {
 		t.Fatal("a swapped credential must change the fingerprint; otherwise the index keeps serving rows the previous identity read")
 	}
 
-	// Unreadable or absent answers empty, which the comparison treats as "not
-	// known" rather than as a change — the run then builds the provider itself
-	// and fails on the same credential with its own message.
-	if f := credentialFingerprint(ctx, &fakeSecretProvider{store: map[string]string{}}, "p1", wh); f != "" {
-		t.Errorf("an absent credential must answer empty, got %q", f)
+	// A datasource with no stored credential runs on the ambient identity, and
+	// answers empty rather than failing — an ordinary shape, not a gap.
+	_, ambient, err := initWarehouseProviderWithCredential(ctx, proj(), "wh_1", &fakeSecretProvider{store: map[string]string{}}, "p1")
+	if err != nil {
+		t.Fatalf("init: %v", err)
 	}
-	if f := credentialFingerprint(ctx, &fakeSecretProvider{getErr: errors.New("vault down")}, "p1", wh); f != "" {
-		t.Errorf("an unreadable credential must answer empty, got %q", f)
+	if ambient != "" {
+		t.Errorf("an ambient-credential datasource must answer empty, got %q", ambient)
 	}
 }
 
 // A datasource that NAMES a shared credential is fingerprinted from that slot,
-// not from its own derived one — the same derivation the provider build uses,
-// which is why it is shared rather than copied.
-func TestCredentialFingerprint_FollowsASharedSlot(t *testing.T) {
+// because that is the credential the provider is built with.
+func TestInitWarehouseProviderWithCredential_FollowsASharedSlot(t *testing.T) {
 	ctx := context.Background()
-	shared, ok := gowarehouse.SharedCredentialKey("postgres", "team-warehouse")
+	shared, ok := gowarehouse.SharedCredentialKey("test-tabular-source", "team-warehouse")
 	if !ok {
 		t.Fatal("expected a legal shared key")
 	}
-	wh := models.WarehouseConfig{
-		ID: "wh_a", Provider: "postgres",
-		Config: map[string]string{gowarehouse.CredentialRefKey: "team-warehouse"},
-	}
 	secrets := &fakeSecretProvider{store: map[string]string{
 		"p1/" + shared: "the-shared-dsn",
-		"p1/" + gowarehouse.CredentialsKey("wh_a"): "the-derived-dsn",
+		"p1/" + gowarehouse.CredentialsKey("wh_1"): "the-derived-dsn",
 	}}
+	withRef := &models.Project{ID: "p1", Warehouses: []models.WarehouseConfig{{
+		ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
+		Config: map[string]string{gowarehouse.CredentialRefKey: "team-warehouse"},
+	}}}
+	plain := &models.Project{ID: "p1", Warehouses: []models.WarehouseConfig{{
+		ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
+	}}}
 
-	got := credentialFingerprint(ctx, secrets, "p1", wh)
-	plain := credentialFingerprint(ctx, secrets, "p1", models.WarehouseConfig{ID: "wh_a", Provider: "postgres"})
-	if got == plain {
+	_, fromShared, err := initWarehouseProviderWithCredential(ctx, withRef, "wh_1", secrets, "p1")
+	if err != nil {
+		t.Fatalf("init with ref: %v", err)
+	}
+	_, fromDerived, err := initWarehouseProviderWithCredential(ctx, plain, "wh_1", secrets, "p1")
+	if err != nil {
+		t.Fatalf("init plain: %v", err)
+	}
+	if fromShared == fromDerived {
 		t.Fatal("a datasource naming a shared credential must be fingerprinted from that slot, not its own")
 	}
 }

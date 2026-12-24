@@ -16,6 +16,23 @@ import (
 // minute will not make this pass worth taking.
 const fingerprintTableTimeout = 30 * time.Second
 
+// fingerprintBulkTimeout bounds the one-round-trip read of a whole dataset.
+//
+// The indexing process starts from a background context and the providers pass
+// it straight to QueryContext, so without this a metadata query that blocks —
+// a catalogue view under lock, a warehouse that accepts the connection and then
+// stops answering — leaves the project stuck in indexing with nothing to time
+// it out, on a forced rebuild as much as an ordinary run. The per-table walk
+// has always been bounded; this is the path that was not.
+//
+// Generous, because it covers every table in a dataset rather than one: a
+// read that is doing useful work on an ERP-scale warehouse is measured in
+// seconds, so two minutes distinguishes slow from stuck without cutting off
+// anything real.
+// A var rather than a const so a test can assert that the read is bounded
+// without waiting out the bound.
+var fingerprintBulkTimeout = 2 * time.Minute
+
 // SchemaFingerprinter reads a source's structure as cheaply as the source
 // allows.
 //
@@ -99,8 +116,13 @@ func (f *SchemaFingerprinter) ReadStructure(ctx context.Context) (StructureRead,
 
 // bulkDataset reads one dataset's structure in a single round trip.
 func (f *SchemaFingerprinter) bulkDataset(ctx context.Context, lister gowarehouse.ColumnLister, dataset string) ([]TableStructure, error) {
-	columns, err := lister.ListColumns(ctx, dataset)
+	readCtx, cancel := context.WithTimeout(ctx, fingerprintBulkTimeout)
+	columns, err := lister.ListColumns(readCtx, dataset)
+	cancel()
 	if err != nil {
+		if readCtx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("the source did not return its columns within %s", fingerprintBulkTimeout)
+		}
 		return nil, err
 	}
 	names := make([]string, 0, len(columns))

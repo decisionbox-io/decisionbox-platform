@@ -5,6 +5,8 @@ package agentserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -423,10 +425,35 @@ func warehouseCredentialKey(wh models.WarehouseConfig) (key, sharedRef string, e
 	return shared, sharedRef, nil
 }
 
+// initWarehouseProvider builds a datasource's provider.
+//
+// Callers that must know WHICH credential it was built with use
+// initWarehouseProviderWithCredential instead; this one is the plain form every
+// other caller wants.
 func initWarehouseProvider(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, error) {
+	provider, _, err := initWarehouseProviderWithCredential(ctx, project, warehouseID, secretProvider, projectID)
+	return provider, err
+}
+
+// initWarehouseProviderWithCredential builds the provider and returns a
+// fingerprint of the credential it was actually built with — a hash, never the
+// credential.
+//
+// A second, independent read of the secret is NOT equivalent, and the
+// difference is the wrong way round: a credential rotating between the two
+// reads would have the index collect its sample rows under the OLD identity
+// while recording the NEW identity's fingerprint. Every later run would then
+// compare equal and go on reusing rows the current, more restricted credential
+// was never authorised to read — the exact failure the fingerprint exists to
+// prevent, introduced by the way it was taken.
+//
+// Empty when the datasource has no readable credential, which is an ordinary
+// shape: a source running on the ambient identity of whatever the agent is
+// deployed as.
+func initWarehouseProviderWithCredential(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, string, error) {
 	wh, ok := project.WarehouseByID(warehouseID)
 	if !ok || wh.Provider == "" {
-		return nil, fmt.Errorf("no warehouse provider configured")
+		return nil, "", fmt.Errorf("no warehouse provider configured")
 	}
 
 	// A dataset is required only of a source that has datasets. A
@@ -436,7 +463,7 @@ func initWarehouseProvider(ctx context.Context, project *models.Project, warehou
 	// registration, so this needs no connection and no credentials.
 	datasets := wh.Datasets
 	if len(datasets) == 0 && gowarehouse.RequiresDataset(wh.Provider) {
-		return nil, fmt.Errorf("no datasets configured in project")
+		return nil, "", fmt.Errorf("no datasets configured in project")
 	}
 
 	whCfg := gowarehouse.ProviderConfig{
@@ -458,7 +485,7 @@ func initWarehouseProvider(ctx context.Context, project *models.Project, warehou
 	// found, which is no more a provider's business than the key it replaces.
 	credentialKey, sharedRef, err := warehouseCredentialKey(wh)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	delete(whCfg, gowarehouse.CredentialRefKey)
 
@@ -476,21 +503,21 @@ func initWarehouseProvider(ctx context.Context, project *models.Project, warehou
 		// service account, against a project the customer chose. Refuse instead,
 		// whether the slot is empty, absent, or unreadable.
 		if err == nil {
-			return nil, fmt.Errorf("data source %q reads a shared credential that is stored but empty", wh.ID)
+			return nil, "", fmt.Errorf("data source %q reads a shared credential that is stored but empty", wh.ID)
 		}
-		return nil, fmt.Errorf("data source %q reads a shared credential that is not available: %w", wh.ID, err)
+		return nil, "", fmt.Errorf("data source %q reads a shared credential that is not available: %w", wh.ID, err)
 
 	case err != nil && !errors.Is(err, gosecrets.ErrNotFound):
 		applog.WithError(err).Warn("Failed to read warehouse credentials from secret provider")
 	}
 
 	if err := applyOAuthAppRegistration(ctx, secretProvider, wh.Provider, whCfg); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	provider, err := gowarehouse.NewProvider(wh.Provider, whCfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create warehouse provider (%s): %w", wh.Provider, err)
+		return nil, "", fmt.Errorf("failed to create warehouse provider (%s): %w", wh.Provider, err)
 	}
 	provider = gowarehouse.ApplyMiddleware(provider)
 
@@ -500,7 +527,16 @@ func initWarehouseProvider(ctx context.Context, project *models.Project, warehou
 		"datasets":     datasets,
 	}).Info("Warehouse provider initialized")
 
-	return provider, nil
+	// Fingerprinted from the value this provider was built with, so the
+	// identity recorded alongside an index is the one that collected its
+	// samples. Hashed, never carried: a credential is a secret and this value
+	// is stored and logged.
+	fingerprint := ""
+	if cred := whCfg["credentials_json"]; cred != "" {
+		sum := sha256.Sum256([]byte(cred))
+		fingerprint = hex.EncodeToString(sum[:])
+	}
+	return provider, fingerprint, nil
 }
 
 func initQdrant(ctx context.Context, cfg *config.Config) (vectorstore.Provider, func(), error) {

@@ -3,7 +3,9 @@ package discovery
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/decisionbox-io/decisionbox/libs/go-common/agentplugin"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
@@ -260,5 +262,61 @@ func TestFingerprinter_SpansDatasets(t *testing.T) {
 	}
 	if len(read.Tables) != 3 {
 		t.Fatalf("expected three tables across two datasets, got %+v", read.Fingerprint().Keys())
+	}
+}
+
+// A bulk read that blocks must time out rather than wedge the run.
+//
+// The indexing process starts from a background context and the providers pass
+// it straight to QueryContext, so without a bound a metadata query that never
+// answers leaves the project stuck in indexing with nothing to end it — on a
+// forced rebuild as much as an ordinary run. The per-table walk has always been
+// bounded; this is the path that was not.
+func TestFingerprinter_ABlockedBulkReadTimesOut(t *testing.T) {
+	// The production bound is minutes, which distinguishes slow from stuck on a
+	// real warehouse. Shortened here so the test asserts THAT it is bounded
+	// rather than waiting for the bound.
+	original := fingerprintBulkTimeout
+	fingerprintBulkTimeout = 50 * time.Millisecond
+	defer func() { fingerprintBulkTimeout = original }()
+
+	blocked := &blockingBulkWarehouse{fpWarehouse: newFPWarehouse(), released: make(chan struct{})}
+	defer close(blocked.released)
+
+	// A context with no deadline of its own, as the index run has.
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewSchemaFingerprinter(SchemaFingerprinterOptions{
+			Warehouse: blocked, ProjectID: "p1", Datasets: []string{"sales"},
+		}).ReadStructure(context.Background())
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a blocked bulk read must fail, not succeed")
+		}
+		if !strings.Contains(err.Error(), "did not return its columns") {
+			t.Fatalf("the error must say the source did not answer: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the bulk read was not bounded: the run would sit in indexing indefinitely")
+	}
+}
+
+// blockingBulkWarehouse answers ListColumns only when the context ends, which
+// is what a metadata query under lock looks like from here.
+type blockingBulkWarehouse struct {
+	*fpWarehouse
+	released chan struct{}
+}
+
+func (w *blockingBulkWarehouse) ListColumns(ctx context.Context, _ string) ([]gowarehouse.TableColumns, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-w.released:
+		return nil, nil
 	}
 }
