@@ -124,6 +124,58 @@ func (r *SchemaCacheRepository) Find(ctx context.Context, projectID, warehouseID
 	return out, nil
 }
 
+// CachedKeys returns the set of table keys cached for this datasource at this
+// configuration.
+//
+// A PROJECTION of the keys only, never the rows: a cached table carries its
+// sample data, which on a wide warehouse dwarfs by orders of magnitude the few
+// thousand short strings this question actually needs. The caller is asking
+// "is the cache still all of what the index was built from?", and the answer is
+// a set of names.
+//
+// Catalog rows are excluded, as in Find: a catalog-shaped datasource has one
+// row rather than one per table, so it is checked for presence instead (see
+// FindCatalog) and decoding it here would put an entry under the empty key.
+//
+// An empty set and no cache are the same answer and both come back as an empty
+// map, because the caller treats them the same way: there is nothing here that
+// the recorded structure describes, so rebuild.
+func (r *SchemaCacheRepository) CachedKeys(ctx context.Context, projectID, warehouseID, warehouseHash string) (map[string]struct{}, error) {
+	if projectID == "" {
+		return nil, errors.New("projectID is required")
+	}
+	if warehouseHash == "" {
+		return nil, errors.New("warehouseHash is required")
+	}
+	cur, err := r.col().Find(ctx, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseIDCond(warehouseID),
+		"warehouse_hash": warehouseHash,
+		"entry_kind":     notCatalogCond(),
+	}, options.Find().SetProjection(bson.M{"schema_key": 1, "_id": 0}))
+	if err != nil {
+		return nil, fmt.Errorf("schema cache keys: %w", err)
+	}
+	defer cur.Close(ctx)
+
+	keys := make(map[string]struct{})
+	for cur.Next(ctx) {
+		var row struct {
+			SchemaKey string `bson:"schema_key"`
+		}
+		if err := cur.Decode(&row); err != nil {
+			return nil, fmt.Errorf("schema cache key decode: %w", err)
+		}
+		if row.SchemaKey != "" {
+			keys[row.SchemaKey] = struct{}{}
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, fmt.Errorf("schema cache key cursor: %w", err)
+	}
+	return keys, nil
+}
+
 // Save replaces the cached schemas for (projectID, warehouseID). Every
 // prior row for THIS warehouse — including those tagged with a different
 // hash — is dropped so stale schemas don't accumulate, but rows belonging

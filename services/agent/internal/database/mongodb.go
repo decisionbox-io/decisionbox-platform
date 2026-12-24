@@ -21,6 +21,8 @@ const (
 	CollectionSchemaIndexProgress = "project_schema_index_progress"
 	CollectionSchemaIndexRuns     = "project_schema_index_runs"
 	CollectionSchemaCache         = "project_schema_cache"
+	CollectionSchemaFingerprints  = "project_schema_fingerprints"
+	CollectionSchemaChanges       = "project_schema_changes"
 	CollectionLLMModelWindows     = "llm_model_windows"
 
 	// Re-exports from libs/go-common/mongodb so existing call sites in

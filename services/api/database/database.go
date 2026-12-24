@@ -483,6 +483,13 @@ var projectChildCollections = []string{
 	"project_schema_cache",
 	"project_schema_index_logs",
 	"project_schema_index_runs", // durable per-datasource index-run history, keyed by project_id
+	// The structure each datasource's index was built from, and the record of
+	// every change detected in it. Neither has a TTL — the fingerprint
+	// deliberately outlives the cache it describes, and the change records are
+	// the durable evidence a review reads — so the project delete is the only
+	// thing that reclaims them.
+	"project_schema_fingerprints",
+	"project_schema_changes",
 	"project_schema_edits",      // durable manual schema-edit audit trail, keyed by project_id
 	"llm_model_windows",         // agent-written self-calibrated context windows, keyed by project_id
 	"discovery_questions",       // agent-written clarifying questions + analyst answers, keyed by project_id

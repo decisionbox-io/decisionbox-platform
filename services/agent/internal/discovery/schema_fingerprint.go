@@ -46,16 +46,6 @@ type ColumnStructure struct {
 	Type string
 }
 
-// TableHash pairs a table's key with its own hash, so a comparison can say
-// WHICH tables moved rather than only that something did.
-//
-// Stored as a list rather than a map because a BSON field name cannot carry a
-// dot cleanly and every key here is `dataset.table`.
-type TableHash struct {
-	Key  string `bson:"key" json:"key"`
-	Hash string `bson:"hash" json:"hash"`
-}
-
 // Fingerprint is a source's structure reduced to hashes.
 //
 // What it covers: the set of tables, and for each one its column names and
@@ -76,8 +66,10 @@ type TableHash struct {
 type Fingerprint struct {
 	// Overall is the single value a comparison reads.
 	Overall string
-	// Tables are the per-table hashes, sorted by key.
-	Tables []TableHash
+	// Tables are the per-table hashes, sorted by key. The stored shape
+	// (models.TableHash) is used directly so the repository and the hashing
+	// never hold two copies of the same type that can drift apart.
+	Tables []models.TableHash
 	// Source says how this was read. Diagnostic only.
 	Source string
 }
@@ -148,9 +140,9 @@ func FingerprintTables(tables []TableStructure, source string) Fingerprint {
 // already carries its own key, so it is independent of the order tables were
 // read in and still changes when any single table does.
 func fingerprintFromHashes(byKey map[string]string, source string) Fingerprint {
-	tables := make([]TableHash, 0, len(byKey))
+	tables := make([]models.TableHash, 0, len(byKey))
 	for k, h := range byKey {
-		tables = append(tables, TableHash{Key: k, Hash: h})
+		tables = append(tables, models.TableHash{Key: k, Hash: h})
 	}
 	sort.Slice(tables, func(i, j int) bool { return tables[i].Key < tables[j].Key })
 
