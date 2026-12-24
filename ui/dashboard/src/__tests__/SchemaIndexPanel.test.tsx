@@ -651,20 +651,35 @@ describe('SchemaIndexPanel — a reused index', () => {
     expect(await screen.findByRole('button', { name: /^Re-index$/i })).toBeInTheDocument();
   });
 
-  it('turns the button into "Re-index anyway" and sends force=true', async () => {
+  it('offers "Re-index anyway" BESIDE the ordinary action, and it forces', async () => {
     jest.spyOn(window, 'confirm').mockReturnValue(true);
     mountWithRuns([readyRun('reused')]);
 
-    const btn = await screen.findByRole('button', { name: /Re-index anyway/i });
-    btn.click();
+    const force = await screen.findByRole('button', { name: /Re-index anyway/i });
+    // The ordinary action must still be there. Flipping the single button to
+    // the override would leave an operator checking for drift a week later with
+    // no cheap way to ask: every press would force a full rebuild and discard
+    // their manual edits.
+    expect(screen.getByRole('button', { name: /^Re-index$/i })).toBeInTheDocument();
+
+    force.click();
     await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', true));
   });
 
-  it('keeps the plain button, and sends no force, after a rebuild', async () => {
+  it('keeps the ordinary action cheap after a reused run', async () => {
+    jest.spyOn(window, 'confirm').mockReturnValue(true);
+    mountWithRuns([readyRun('reused')]);
+
+    (await screen.findByRole('button', { name: /^Re-index$/i })).click();
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
+  });
+
+  it('does not offer the override after a rebuild', async () => {
     jest.spyOn(window, 'confirm').mockReturnValue(true);
     mountWithRuns([readyRun('rebuilt')]);
 
     const btn = await screen.findByRole('button', { name: /^Re-index$/i });
+    expect(screen.queryByRole('button', { name: /Re-index anyway/i })).not.toBeInTheDocument();
     btn.click();
     await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
   });
@@ -672,13 +687,12 @@ describe('SchemaIndexPanel — a reused index', () => {
   // Decided from EVERY datasource of the last run, not the primary: a project
   // where one datasource rebuilt did not skip, and offering to force it would
   // be offering to redo work that was just done.
-  it('stays the plain button when only some datasources were reused', async () => {
+  it('does not offer the override when only some datasources were reused', async () => {
     jest.spyOn(window, 'confirm').mockReturnValue(true);
     mountWithRuns([readyRun('reused', 'wh_a'), readyRun('rebuilt', 'wh_b')]);
 
-    const btn = await screen.findByRole('button', { name: /^Re-index$/i });
-    btn.click();
-    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
+    await screen.findByRole('button', { name: /^Re-index$/i });
+    expect(screen.queryByRole('button', { name: /Re-index anyway/i })).not.toBeInTheDocument();
   });
 
   // The dialog has to describe the action that will actually happen. An
@@ -734,5 +748,31 @@ describe('SchemaIndexPanel — a reused index', () => {
     expect(asked).toMatch(/rebuild the schema index anyway/i);
     expect(asked).toMatch(/7 manual schema edits/);
     expect(asked).toMatch(/discarded/i);
+  });
+});
+
+// A datasource whose cached schema has gone SINCE its last run is excluded from
+// the override: the next ordinary re-index rebuilds it whatever that run did, so
+// offering to force one would be offering to force what is already going to
+// happen — while the panel is simultaneously telling the operator to re-index.
+describe('SchemaIndexPanel — a reused run whose cache has since gone', () => {
+  it('does not offer the override, and says nothing about "no change"', async () => {
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({
+      status: 'ready', cached: false, updated_at: '2026-12-24T10:00:03Z',
+    });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [{
+        project_id: 'p1', datasource_id: 'wh_a', datasource_name: 'wh_a', run_id: 'r1',
+        kind: 'tables', objects_indexed: 1416, blurbs_generated: 0, status: 'ready',
+        outcome: 'reused' as const,
+        started_at: '2026-12-24T10:00:00Z', finished_at: '2026-12-24T10:00:03Z',
+      }],
+    });
+    (mockedApi.listSchemaEdits as jest.Mock).mockResolvedValue({ since_last_index: 0 });
+
+    mount();
+    await waitFor(() => expect(screen.getByText(/no usable cached schema/i)).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /Re-index anyway/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/· no change/)).not.toBeInTheDocument();
   });
 });

@@ -94,6 +94,10 @@ type SchemaIndexer struct {
 	Fingerprints  FingerprintStore
 	Changes       ChangeRecorder
 
+	// BeforeRebuild, when set, is called once this run has established it is
+	// going to rebuild, before anything destructive. See BeforeRebuild.
+	BeforeRebuild BeforeRebuild
+
 	// Force skips the comparison and rebuilds regardless. The operator's
 	// override: an index run that decides for itself whether to do anything
 	// needs a way to be told to do it anyway, for the things a structure
@@ -236,6 +240,9 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 	pass := si.structureDecision(ctx, opts)
 	if pass.Decision.Skip {
 		return si.reuseIndex(ctx, opts, pass, start), nil
+	}
+	if err := si.beforeRebuild(ctx, opts); err != nil {
+		return nil, err
 	}
 
 	// 2. Discover tables + schemas. When the cache has a hit for the
@@ -815,6 +822,9 @@ func (si *SchemaIndexer) buildCatalogIndex(ctx context.Context, opts IndexOption
 	if pass.Decision.Skip {
 		return si.reuseIndex(ctx, opts, pass, start), nil
 	}
+	if err := si.beforeRebuild(ctx, opts); err != nil {
+		return nil, err
+	}
 
 	indexable, dropped := indexableCatalogItems(items)
 
@@ -1310,6 +1320,19 @@ func (si *SchemaIndexer) previousColumns(ctx context.Context, opts IndexOptions,
 		return nil
 	}
 	return previous
+}
+
+// beforeRebuild runs the caller's pre-rebuild hook, recording a failure on the
+// run's progress so the dashboard reports it rather than only the exit code.
+func (si *SchemaIndexer) beforeRebuild(ctx context.Context, opts IndexOptions) error {
+	if si.BeforeRebuild == nil {
+		return nil
+	}
+	if err := si.BeforeRebuild(ctx); err != nil {
+		si.recordErr(ctx, opts.ProjectID, err.Error())
+		return fmt.Errorf("schema_indexer: %w", err)
+	}
+	return nil
 }
 
 // logDecision says what the run decided and why, at the level the reason

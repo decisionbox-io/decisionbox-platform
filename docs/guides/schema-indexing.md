@@ -153,7 +153,7 @@ Pressing **Re-index** used to buy the whole index again: one description per tab
 
 A run now reads the structure first. That read is cheap: one query per dataset on PostgreSQL, SQL Server, Snowflake, Databricks, BigQuery and Redshift, which all expose every table's columns in a single statement. A source that cannot do that is walked table by table, which costs what the metadata half of a re-index has always cost.
 
-If the structure has not moved, the run keeps the existing index and finishes in seconds having spent nothing. The run record says `reused`, and the dashboard says "no change" beside that datasource — except where that datasource's cached schema has since gone, which its own line already reports and which will make the next re-index rebuild regardless. Otherwise it rebuilds exactly as before.
+If the structure has not moved, the run keeps the existing index and finishes in seconds having spent nothing — including the embedding provider's pre-flight, which is deferred to the first datasource that actually rebuilds. A project with a working index can therefore confirm it is current while the embedding service is down or out of quota. The run record says `reused`, and the dashboard says "no change" beside that datasource — except where that datasource's cached schema has since gone, which its own line already reports and which will make the next re-index rebuild regardless. Otherwise it rebuilds exactly as before.
 
 The structure means **the set of tables, and each one's column names and types**. Three things are deliberately outside it:
 
@@ -188,7 +188,7 @@ The structure is the warehouse's, so anything that changes the index without cha
 - **A newly added business definition** at the source. It is indexed beside the tables, so a kept index does not pick it up.
 - **A description you want regenerated** because the model wrote a poor one.
 
-For all three, rebuild explicitly: **Re-index anyway** in the dashboard — the button says that once the last run kept the index — or `?force=true` on the API. A forced run drops the index first and rebuilds everything, which is what the button did unconditionally before.
+For all three, rebuild explicitly: **Re-index anyway**, which appears beside the ordinary **Re-index** once the last run kept the index, or `?force=true` on the API. The ordinary action stays available — checking again for drift must stay cheap. A forced run drops the index first and rebuilds everything, which is what the button did unconditionally before.
 
 ### Detected changes are recorded
 

@@ -50,6 +50,21 @@ type SchemaColumnReader interface {
 // success.
 var _ SchemaColumnReader = (*database.SchemaCacheRepository)(nil)
 
+// BeforeRebuild is an optional hook run once a datasource's index is going to
+// be REBUILT, before anything destructive, and never on a run that keeps its
+// index.
+//
+// It exists for the embedding pre-flight, which the run used to perform up
+// front: a single ping embedding, so a credential, quota or dimension error
+// surfaces immediately rather than twenty minutes into the pipeline. That is
+// the right place for it while every run embeds — and the wrong one now, since
+// a run that keeps its index embeds nothing. Up front it made a project with a
+// perfectly good index unable even to CONFIRM that, and pay for the privilege,
+// whenever the embedding service was down or out of quota.
+//
+// An error fails the run, as the pre-flight always did.
+type BeforeRebuild func(ctx context.Context) error
+
 // Fingerprinter reads a source's structure as cheaply as the source allows.
 // The concrete SchemaFingerprinter satisfies it; the interface exists so the
 // indexer's tests can supply a structure without a warehouse.

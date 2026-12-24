@@ -208,20 +208,30 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     return Array.from(seen.values());
   }, [runs]);
 
-  // reindexAnyway turns the button into the override, and only when the last
+  // canForce says the override is worth OFFERING, which is only when the last
   // run reused the index of EVERY datasource it touched.
   //
   // Decided from every datasource rather than from the primary, because a
   // project where one datasource rebuilt did not skip — offering to force it
   // would be offering to redo work that was just done. And it is conditional
-  // rather than a rename: a first index, and any run whose structure moved,
-  // really do rebuild, so "anyway" would be wrong most of the time.
+  // rather than permanent: a first index, and any run whose structure moved,
+  // really do rebuild, so there would be nothing to force past.
+  //
+  // It gates a SECOND button beside the ordinary one, not a change of what the
+  // ordinary one does. Flipping a single button to the override would leave an
+  // operator checking for drift a week later with no cheap way to ask.
   // A datasource whose cached schema has gone SINCE that run is excluded: it
   // will rebuild on the next ordinary re-index whatever its last run did, so
   // offering to force one would be offering to force what is already going to
   // happen — and the panel is simultaneously telling the operator to re-index.
-  const reindexAnyway = useMemo(
+  //
+  // Both signals for that, because they do not overlap: `projectCached` is the
+  // PRIMARY's, and the per-datasource map is deliberately emptied while it is
+  // false (the banner speaks for the project then), so reading the map alone
+  // would miss exactly the case the banner is about.
+  const canForce = useMemo(
     () =>
+      projectCached !== false &&
       latestByDatasource.length > 0 &&
       latestByDatasource.every(
         (r) =>
@@ -229,7 +239,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
           r.outcome === 'reused' &&
           cachedByDatasource[r.datasource_id] !== false,
       ),
-    [latestByDatasource, cachedByDatasource],
+    [projectCached, latestByDatasource, cachedByDatasource],
   );
 
   // Sync showLogs when the settings page flips the localStorage key.
@@ -330,7 +340,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     }
   };
 
-  const handleReindex = async () => {
+  const handleReindex = async (force = false) => {
     // Two different actions behind one button, and the dialog has to describe
     // the one that will actually happen.
     //
@@ -354,13 +364,13 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
       const { since_last_index: n } = await api.listSchemaEdits(projectId);
       if (n > 0) {
         const edits = `${n} manual schema edit${n === 1 ? '' : 's'}`;
-        warn = reindexAnyway
+        warn = force
           ? `\n\nHeads up: you have ${edits} since the last index. This re-discovers the schema from the warehouse, so all of them will be discarded. Review them in the schema editor first — they're saved in the edit history so you can re-apply.`
           : `\n\nHeads up: you have ${edits} since the last index. They are kept if the index is reused, but discarded if a rebuild turns out to be needed — and deleting a table in the schema editor is itself enough to require one. They're saved in the edit history so you can re-apply.`;
       }
     } catch { /* proceed without the warning if the count can't be fetched */ }
 
-    if (reindexAnyway) {
+    if (force) {
       if (!confirm(`Rebuild the schema index anyway? The last run found no change and kept the existing index. This drops it and rebuilds from scratch, which costs time + LLM tokens.${warn}`)) {
         return;
       }
@@ -370,7 +380,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     setBusy(true);
     setError(null);
     try {
-      await api.reindexSchema(projectId, reindexAnyway);
+      await api.reindexSchema(projectId, force);
       reenterPending();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -462,7 +472,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
           <Button size="xs" leftSection={<IconRotateClockwise size={14} />} onClick={handleRetry} loading={busy}>
             Retry indexing
           </Button>
-          <Button size="xs" variant="subtle" onClick={handleReindex} loading={busy}>
+          <Button size="xs" variant="subtle" onClick={() => handleReindex(true)} loading={busy}>
             Reset + rebuild
           </Button>
         </Group>
@@ -470,16 +480,28 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     }
     if (status.status === '') {
       return (
-        <Button size="xs" leftSection={<IconRotateClockwise size={14} />} onClick={handleReindex} loading={busy}>
+        <Button size="xs" leftSection={<IconRotateClockwise size={14} />} onClick={() => handleReindex(false)} loading={busy}>
           Build schema index
         </Button>
       );
     }
     if (status.status === 'ready') {
       return (
-        <Button size="xs" variant="subtle" leftSection={<IconRefresh size={14} />} onClick={handleReindex} loading={busy}>
-          {reindexAnyway ? 'Re-index anyway' : 'Re-index'}
-        </Button>
+        <Group gap="xs">
+          {/* The ordinary action stays, always. Flipping the single button to
+              the override after a reused run would leave an operator checking
+              for drift a week later with no cheap way to ask: every press would
+              force a full rebuild and discard their manual edits. The override
+              is offered beside it, not instead of it. */}
+          <Button size="xs" variant="subtle" leftSection={<IconRefresh size={14} />} onClick={() => handleReindex(false)} loading={busy}>
+            Re-index
+          </Button>
+          {canForce && (
+            <Button size="xs" variant="subtle" color="orange" onClick={() => handleReindex(true)} loading={busy}>
+              Re-index anyway
+            </Button>
+          )}
+        </Group>
       );
     }
     if (status.status === 'indexing' || status.status === 'pending_indexing') {
@@ -503,8 +525,8 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     if (status.status === 'cancelled') {
       return (
         <Group gap="xs">
-          <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={handleReindex} loading={busy}>
-            {reindexAnyway ? 'Re-index anyway' : 'Re-index'}
+          <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={() => handleReindex(false)} loading={busy}>
+            Re-index
           </Button>
         </Group>
       );
@@ -512,7 +534,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     if (status.status === 'needs_reindex') {
       return (
         <Group gap="xs">
-          <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={handleReindex} loading={busy}>
+          <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={() => handleReindex(false)} loading={busy}>
             Re-index now
           </Button>
         </Group>

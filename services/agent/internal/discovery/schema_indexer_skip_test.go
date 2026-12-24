@@ -904,3 +904,67 @@ func TestBuildIndex_ChangeRecordRefusesColumnsThatAreNotThePreviousStructure(t *
 		t.Errorf("no column diff may be claimed: %+v", retyped[0].RetypedColumns)
 	}
 }
+
+// A run that keeps its index must not run the pre-rebuild hook.
+//
+// The hook is the embedding pre-flight — one billable ping that fails the run
+// when the embedding service is down or out of quota. Run up front, as it was,
+// it made a project with a perfectly good index unable even to CONFIRM that,
+// and pay for the attempt, on a service outage it did not depend on.
+func TestBuildIndex_AReusedIndexDoesNotRunThePreflight(t *testing.T) {
+	h := newSkipHarness(t)
+	called := 0
+	h.indexer.BeforeRebuild = func(context.Context) error {
+		called++
+		return errors.New("embedding provider pre-flight failed: quota exhausted")
+	}
+
+	stats, err := h.build(t)
+	if err != nil {
+		t.Fatalf("a reused index must not depend on the embedding service: %v", err)
+	}
+	if stats.Outcome != models.SchemaIndexOutcomeReused {
+		t.Fatalf("outcome = %q", stats.Outcome)
+	}
+	if called != 0 {
+		t.Fatalf("the pre-rebuild hook ran %d times on a reused index, want 0", called)
+	}
+}
+
+// A run that IS going to rebuild runs it, before anything destructive, and its
+// failure fails the run — which is what the pre-flight was always for.
+func TestBuildIndex_ARebuildRunsThePreflightFirst(t *testing.T) {
+	h := newSkipHarness(t)
+	h.fingerprints.entry = nil // no baseline, so this run rebuilds
+	src := &stubSchemaSource{result: map[string]models.TableSchema{
+		"sales.orders": {TableName: "sales.orders"},
+		"sales.items":  {TableName: "sales.items"},
+	}}
+	h.indexer.Discovery = src
+	h.indexer.Blurber = workingBlurber(t)
+	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+	called := 0
+	h.indexer.BeforeRebuild = func(context.Context) error {
+		called++
+		return errors.New("embedding provider pre-flight failed: quota exhausted")
+	}
+
+	_, err := h.build(t)
+	if err == nil {
+		t.Fatal("a failing pre-flight must fail the run")
+	}
+	if !strings.Contains(err.Error(), "pre-flight failed") {
+		t.Fatalf("the run must fail on the pre-flight's own message: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("the hook ran %d times, want 1", called)
+	}
+	// Before anything destructive: the warehouse was not re-read, and nothing
+	// was written to the vector store.
+	if src.calls() != 0 {
+		t.Error("the pre-flight must run before discovery")
+	}
+	if h.qdrant.deletes != 0 || h.qdrant.upserts != 0 {
+		t.Error("the pre-flight must run before anything is cleared or written")
+	}
+}

@@ -6,8 +6,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	gosecrets "github.com/decisionbox-io/decisionbox/libs/go-common/secrets"
 	gosources "github.com/decisionbox-io/decisionbox/libs/go-common/sources"
@@ -106,10 +108,9 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 
 	// Embedding provider is mandatory for schema indexing (plan §3.7).
 	// If it's missing, fail fast with a message the API will relay to
-	// the dashboard's error banner. The provider itself is pre-flight-
-	// validated with a single "ping" embedding so credential / quota /
-	// dimension-mismatch errors surface up-front instead of 20 minutes
-	// into the indexing pipeline.
+	// the dashboard's error banner. The provider itself is validated with a
+	// single "ping" embedding so credential / quota / dimension-mismatch errors
+	// surface before the long part of a rebuild rather than 20 minutes into it.
 	embeddingProvider, err := initEmbeddingProvider(ctx, project, secretProvider, projectID)
 	if err != nil {
 		return fmt.Errorf("embedding provider: %w", err)
@@ -117,12 +118,12 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 	if embeddingProvider == nil {
 		return fmt.Errorf("schema indexing requires an embedding provider — configure one in project settings")
 	}
-	pingCtx, pingCancel := context.WithTimeout(ctx, 30*time.Second)
-	if _, err := embeddingProvider.Embed(pingCtx, []string{"decisionbox schema-index pre-flight"}); err != nil {
-		pingCancel()
-		return fmt.Errorf("embedding provider pre-flight failed: %w", err)
-	}
-	pingCancel()
+	// The pre-flight itself is DEFERRED to the first datasource that is
+	// actually going to rebuild (see embeddingPreflight below). A run that keeps
+	// its index embeds nothing, so a ping up front made a project with a
+	// perfectly good index unable even to confirm that — and billed for the
+	// attempt — whenever the embedding service was down or out of quota.
+	preflight := embeddingPreflight(embeddingProvider)
 
 	// Blurb LLM — independent of the analysis LLM. Falls back to
 	// project.LLM if blurb_llm is not set (e.g. a legacy project), on
@@ -264,6 +265,7 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 			}),
 			Fingerprints:  fingerprints,
 			Changes:       schemaChanges,
+			BeforeRebuild: preflight,
 			Force:         force,
 			WarehouseHash: discovery.WarehouseConfigHash(wh),
 			WarehouseID:   whID,
@@ -332,10 +334,100 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 		if err := indexWarehouse(ctx, wh, false); err != nil {
 			applog.WithError(err).WithField("warehouse_id", wh.ID).
 				Warn("secondary warehouse schema index failed; ask-serve will lack its catalog until it re-indexes")
+			retractDatasource(ctx, schemaCache, fingerprints, retriever, projectID, wh)
 		}
 	}
 
 	return nil
+}
+
+// embeddingPreflight returns the hook that validates the embedding provider
+// with one ping embedding, run at most once per index run and only for a
+// datasource that is going to rebuild.
+//
+// Once, because the provider is the project's: a second datasource rebuilding
+// learns nothing from a second ping, and on a 1,400-table project the ping is
+// noise beside the embeddings that follow it — but on a project of many
+// datasources it would be one needless billable request each.
+//
+// The error is worded as it was when this ran up front, because it means the
+// same thing and the API relays it to the dashboard's banner verbatim.
+func embeddingPreflight(provider goembedding.Provider) discovery.BeforeRebuild {
+	var (
+		once sync.Once
+		err  error
+	)
+	return func(ctx context.Context) error {
+		once.Do(func() {
+			pingCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if _, pingErr := provider.Embed(pingCtx, []string{"decisionbox schema-index pre-flight"}); pingErr != nil {
+				err = fmt.Errorf("embedding provider pre-flight failed: %w", pingErr)
+			}
+		})
+		return err
+	}
+}
+
+// retractDatasource withdraws what a previous run indexed for a SECONDARY
+// datasource whose own run has just failed.
+//
+// It exists because the re-index no longer wipes the project's cache and
+// vectors before handing off — that wipe is what made the agent's decision
+// possible at all — and a secondary's failure is deliberately non-fatal: the
+// run goes on and the project settles to `ready`. Without this, a secondary
+// whose warehouse grants were revoked keeps serving the schemas and SAMPLE
+// DATA its last successful index cached, under a project reporting ready, from
+// a warehouse the credential may no longer be allowed to read. The unconditional
+// wipe used to clear that; this restores it, scoped to the one datasource that
+// failed instead of the whole project.
+//
+// Only a secondary needs it. A failing PRIMARY aborts the run and the project
+// goes `failed`, which gates discovery and Ask off entirely, so nothing is
+// served from its stale rows.
+//
+// The cost of being wrong is the right way round. A transient failure here
+// leaves that datasource unsearchable until it next indexes — which is exactly
+// what a re-index did to it before, since the wipe preceded a rebuild that then
+// failed. Serving data from a source this run could not read is the worse
+// answer, and the one that cannot be noticed.
+//
+// Best-effort: this runs on a failing path, so an error is logged rather than
+// returned. Replacing the reason the datasource failed with the reason its
+// cleanup failed would hide the problem the operator needs to see.
+func retractDatasource(
+	ctx context.Context,
+	cache *database.SchemaCacheRepository,
+	fingerprints *database.SchemaFingerprintRepository,
+	retriever *schema_retrieve.Retriever,
+	projectID string,
+	wh models.WarehouseConfig,
+) {
+	whID := warehouseIDOrDefault(wh)
+	hash := discovery.WarehouseConfigHash(wh)
+	log := applog.WithFields(applog.Fields{"project_id": projectID, "warehouse_id": whID})
+
+	// The recorded structure goes with what it describes. Two independent
+	// conditions would catch it anyway — the retracted datasource has no points
+	// and no cache — but a record that describes an index which has been
+	// withdrawn breaks the one invariant every reader of it relies on.
+	if err := fingerprints.Clear(ctx, projectID, whID, hash); err != nil {
+		log.WithError(err).Warn("could not clear this datasource's recorded structure after its index failed")
+	}
+
+	if retriever != nil {
+		if err := retriever.DeleteWarehousePoints(ctx, projectID, whID); err != nil {
+			log.WithError(err).Warn("could not clear this datasource's vector points after its index failed; stale items may stay searchable until it re-indexes")
+		}
+	}
+	// Saving an empty set is how this cache is told a datasource now offers
+	// nothing; there is no narrower delete, and SaveCatalog's own contract says
+	// an empty save is a statement rather than a no-op.
+	if err := cache.SaveCatalog(ctx, projectID, whID, hash, nil, nil); err != nil {
+		log.WithError(err).Warn("could not clear this datasource's cached schema after its index failed; stale schemas and sample data may stay readable until it re-indexes")
+		return
+	}
+	log.Info("cleared this datasource's cached schema and vector points after its index failed, so nothing it cached is served as current")
 }
 
 // schemaIndexRunRecorder is the slim write surface stampSchemaIndexRun needs —
@@ -512,7 +604,20 @@ func newBlurbGenerator(ctx context.Context, cfg *config.Config, project *models.
 	if err != nil {
 		return nil, "", fmt.Errorf("blurb generator: %w", err)
 	}
-	return gen, spec.Provider + "/" + spec.Model, nil
+	// The label identifies WHICH model wrote a description, which an index run
+	// compares against what wrote the index: a changed description model is a
+	// reason to rebuild even when the warehouse has not moved.
+	//
+	// So it has to distinguish two deployed endpoints on the same provider. A
+	// user-deployed endpoint serves its own model, which is why an empty model
+	// name is allowed above — and provider + "/" + "" is the same string for
+	// every endpoint that provider has, so switching between two of them would
+	// read as no change and keep the previous model's descriptions.
+	label := spec.Provider + "/" + spec.Model
+	if endpoint := strings.TrimSpace(spec.Config[llmlayer.EndpointIDConfigKey]); endpoint != "" {
+		label += "@" + endpoint
+	}
+	return gen, label, nil
 }
 
 // newSchemaRetriever opens a Qdrant connection for schema-retrieval.
