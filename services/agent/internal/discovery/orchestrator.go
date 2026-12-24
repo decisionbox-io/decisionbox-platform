@@ -998,7 +998,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// overwritten by a previous attempt's agent that is somehow still alive
 	// (see database.attemptFilter). Must come after o.resume is assigned —
 	// read before it, this would be 1 on every attempt and fence nothing.
-	o.statusReporter.attempt = o.resume.attemptNumber()
+	o.statusReporter.attempt = o.resume.AttemptNumber()
 
 	// A resumed run HAS checkpoints — that is what it was resumed from — so
 	// it is resumable before it writes a single new one. Set here rather than
@@ -1019,7 +1019,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		"project_id":           o.projectID,
 		"domain":               o.domain,
 		"category":             o.category,
-		"attempt":              o.resume.attemptNumber(),
+		"attempt":              o.resume.AttemptNumber(),
 		"replayable_steps":     o.resume.prefixLen(),
 		"exploration_complete": o.resume.explorationComplete(),
 	}).Info("Starting discovery run")
@@ -2419,7 +2419,7 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		RunID: o.runID,
 		// Which attempt produced it, so a previous attempt's late cleanup
 		// can tell this result from one of its own. See DiscoveryResult.Attempt.
-		Attempt:        o.resume.attemptNumber(),
+		Attempt:        o.resume.AttemptNumber(),
 		Domain:         o.domain,
 		Category:       o.category,
 		RunType:        runType,

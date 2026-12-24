@@ -8,10 +8,19 @@ import (
 	"testing"
 	"time"
 
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"testing/iotest"
+
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 // --- Config tests ---
@@ -664,6 +673,258 @@ func TestKubernetesRunner_Run_OmitsQdrantEnvWhenUnset(t *testing.T) {
 		if e.Name == "QDRANT_URL" || e.Name == "QDRANT_API_KEY" {
 			t.Errorf("expected %s to be absent from Job env, got value %q", e.Name, e.Value)
 		}
+	}
+}
+
+// TestKubernetesRunner_WatchJob_KeepsAnAuthoritativeDeadlineReason: a Job that
+// failed on ActiveDeadlineSeconds reports `DeadlineExceeded` on its own
+// condition, and nothing in the pod improves on that. The container was killed
+// from outside, so its last log line is whatever the agent happened to be
+// doing — and overwriting an authoritative reason with a plausible wrong one
+// is worse than leaving it, which is what the unconditional overwrite did once
+// the pod could answer with agent output.
+func TestKubernetesRunner_WatchJob_KeepsAnAuthoritativeDeadlineReason(t *testing.T) {
+	prevTick := watchTickInterval
+	watchTickInterval = 5 * time.Millisecond
+	t.Cleanup(func() { watchTickInterval = prevTick })
+	prevWindow := watchTotalWindow
+	watchTotalWindow = func(_ int) time.Duration { return 2 * time.Second }
+	t.Cleanup(func() { watchTotalWindow = prevWindow })
+
+	const jobName = "discovery-run-deadline"
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "test-ns"},
+			Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  "DeadlineExceeded",
+				Message: "Job was active longer than specified deadline",
+			}}},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "pod-deadline", Namespace: "test-ns",
+				Labels: map[string]string{"job-name": jobName},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: agentContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137,
+						Reason:   "Error",
+						Message:  `{"level":"error","error":"query timed out after 30s"}`,
+					}},
+				}},
+			},
+		},
+	)
+
+	got := make(chan string, 1)
+	go r.watchJob(jobName, "run-deadline-1", func(_, msg string) { got <- msg })
+
+	select {
+	case msg := <-got:
+		if msg != "K8s Job failed (DeadlineExceeded): Job was active longer than specified deadline" {
+			t.Errorf("recorded %q, want the Job's own deadline reason", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher never reported the failed Job")
+	}
+}
+
+// TestKubernetesRunner_WatchJob_StillPrefersThePodForAnOrdinaryFailure is the
+// other side of that guard: a Job whose condition only says a pod failed
+// (`BackoffLimitExceeded`, or no reason at all) carries no diagnosis, and the
+// pod's own account is the whole point of reading it.
+func TestKubernetesRunner_WatchJob_StillPrefersThePodForAnOrdinaryFailure(t *testing.T) {
+	prevTick := watchTickInterval
+	watchTickInterval = 5 * time.Millisecond
+	t.Cleanup(func() { watchTickInterval = prevTick })
+	prevWindow := watchTotalWindow
+	watchTotalWindow = func(_ int) time.Duration { return 2 * time.Second }
+	t.Cleanup(func() { watchTotalWindow = prevWindow })
+
+	const jobName = "discovery-run-backoff"
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "test-ns"},
+			Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  "BackoffLimitExceeded",
+				Message: "Job has reached the specified backoff limit",
+			}}},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "pod-backoff", Namespace: "test-ns",
+				Labels: map[string]string{"job-name": jobName},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: agentContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1,
+						Reason:   "Error",
+						Message:  `{"level":"fatal","error":"no datasets configured in project"}`,
+					}},
+				}},
+			},
+		},
+	)
+
+	got := make(chan string, 1)
+	go r.watchJob(jobName, "run-backoff-1", func(_, msg string) { got <- msg })
+
+	select {
+	case msg := <-got:
+		if msg != "no datasets configured in project" {
+			t.Errorf("recorded %q, want the pod's own reason", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("watcher never reported the failed Job")
+	}
+}
+
+// TestKubernetesRunner_JobFailureMessage_AppliesTheSameRuleEverywhere is the
+// symmetry guard. The kill-precedence rule lived in watchJob while RunSync,
+// RunIndexSchema and RunValidateDoc called getPodErrorMessage directly — so an
+// index or validation job that overran its 30-minute deadline reported an
+// unrelated earlier application error instead of DeadlineExceeded. Asserted on
+// the shared function, which is what makes it true in all four places at once.
+func TestKubernetesRunner_JobFailureMessage_AppliesTheSameRuleEverywhere(t *testing.T) {
+	const jobName = "index-schema-proj-1"
+	failedJob := func(reason, message string) *batchv1.Job {
+		j := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "test-ns"}}
+		if reason != "" || message != "" {
+			j.Status.Conditions = []batchv1.JobCondition{{
+				Type: batchv1.JobFailed, Status: corev1.ConditionTrue,
+				Reason: reason, Message: message,
+			}}
+		}
+		j.Status.Failed = 1
+		return j
+	}
+	// A pod whose log reads plausibly and explains nothing about the kill.
+	agentPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "pod-1", Namespace: "test-ns",
+			Labels: map[string]string{"job-name": jobName},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 137, Reason: "Error",
+					Message: `{"level":"error","error":"query timed out after 30s"}`,
+				}},
+			}},
+		},
+	}
+
+	// The interim condition the controller publishes BEFORE the terminal one.
+	// Status.Failed moves before either, so a poll can land in that window.
+	failureTargetJob := func(reason, message string) *batchv1.Job {
+		j := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "test-ns"}}
+		j.Status.Conditions = []batchv1.JobCondition{{
+			Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue,
+			Reason: reason, Message: message,
+		}}
+		j.Status.Failed = 1
+		return j
+	}
+
+	cases := []struct {
+		name string
+		job  *batchv1.Job
+		want string
+	}{
+		{
+			name: "a deadline kill is the Job's to report",
+			job:  failedJob("DeadlineExceeded", "Job was active longer than specified deadline"),
+			want: "K8s Job failed (DeadlineExceeded): Job was active longer than specified deadline",
+		},
+		{
+			name: "a kill named only on the interim FailureTarget condition still wins",
+			job:  failureTargetJob("DeadlineExceeded", "Job was active longer than specified deadline"),
+			want: "K8s Job failed (DeadlineExceeded): Job was active longer than specified deadline",
+		},
+		{
+			name: "an interim condition with no kill reason says only that a failure is coming",
+			job:  failureTargetJob("BackoffLimitExceeded", "Job has reached the specified backoff limit"),
+			want: "query timed out after 30s",
+		},
+		{
+			name: "an ordinary failure defers to the pod",
+			job:  failedJob("BackoffLimitExceeded", "Job has reached the specified backoff limit"),
+			want: "query timed out after 30s",
+		},
+		{
+			name: "no terminal condition yet — the synchronous runners poll Status.Failed, which moves first",
+			job:  failedJob("", ""),
+			want: "query timed out after 30s",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newFakeK8sRunner()
+			r.client = fake.NewClientset(tc.job, agentPod)
+			if got := r.jobFailureMessage(context.Background(), tc.job); got != tc.want {
+				t.Errorf("jobFailureMessage = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestKubernetesRunner_RunIndexSchema_ReportsADeadlineKill drives the rule
+// through one of the three synchronous runners end to end, so the shared
+// function is known to be reached rather than merely to exist.
+func TestKubernetesRunner_RunIndexSchema_ReportsADeadlineKill(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset()
+	// The Job the runner is about to create fails on its deadline, and its pod
+	// carries an unrelated earlier error.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		jobs, err := r.client.BatchV1().Jobs("test-ns").List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(jobs.Items) == 0 {
+			return
+		}
+		j := jobs.Items[0]
+		j.Status.Failed = 1
+		j.Status.Conditions = []batchv1.JobCondition{{
+			Type: batchv1.JobFailed, Status: corev1.ConditionTrue,
+			Reason: "DeadlineExceeded", Message: "Job was active longer than specified deadline",
+		}}
+		_, _ = r.client.BatchV1().Jobs("test-ns").UpdateStatus(context.Background(), &j, metav1.UpdateOptions{})
+		_, _ = r.client.CoreV1().Pods("test-ns").Create(context.Background(), &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "pod-idx", Namespace: "test-ns",
+				Labels: map[string]string{"job-name": j.Name},
+			},
+			Status: corev1.PodStatus{
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: agentContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 137, Reason: "Error",
+						Message: `{"level":"error","error":"query timed out after 30s"}`,
+					}},
+				}},
+			},
+		}, metav1.CreateOptions{})
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := r.RunIndexSchema(ctx, IndexSchemaOptions{ProjectID: "proj-1"})
+	if err == nil {
+		t.Fatal("RunIndexSchema returned no error for a failed Job")
+	}
+	if !strings.Contains(err.Error(), "DeadlineExceeded") {
+		t.Errorf("error = %q, want the Job's deadline reason", err.Error())
 	}
 }
 
@@ -1507,6 +1768,7 @@ func TestKubernetesRunner_PodErrorMessage_IsScopedToTheAttemptsJob(t *testing.T)
 			},
 			Status: corev1.PodStatus{
 				ContainerStatuses: []corev1.ContainerStatus{{
+					Name: agentContainerName,
 					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 						ExitCode: 1,
 						Reason:   "Error",
@@ -1536,10 +1798,284 @@ func TestKubernetesRunner_PodErrorMessage_IsScopedToTheAttemptsJob(t *testing.T)
 	}
 }
 
+// stubPodLogTail replaces the pod-log read for one test and restores it after.
+//
+// client-go's fake clientset answers GetLogs with a canned, non-empty body no
+// matter what the pod is — so "this pod's log cannot be read", which is the
+// whole reason source 3 of getPodErrorMessage exists, is not expressible
+// against the fake. This seam is how a test says what the log read returned.
+func stubPodLogTail(t *testing.T, out string, err error) {
+	t.Helper()
+	prev := podLogTail
+	podLogTail = func(context.Context, kubernetes.Interface, string, string) (string, error) {
+		return out, err
+	}
+	t.Cleanup(func() { podLogTail = prev })
+}
+
+// TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough: with
+// the default termination-message policy the kubelet never fills this field
+// from the log, so a message here was written deliberately — and a job that
+// wrote a short sentence to /dev/termination-log keeps it verbatim.
+func TestKubernetesRunner_PodErrorMessage_PassesAHandWrittenMessageThrough(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-written",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-written"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+					Message:  "warehouse credentials rejected",
+				}},
+			}},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-written"); got != "warehouse credentials rejected" {
+		t.Errorf("error = %q, want the hand-written message unchanged", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty covers
+// a kubelet that attached no message at all — it lost it, or the Job predates
+// the TerminationMessagePolicy this runner now sets and is still inside its
+// TTL. The pod log is the same evidence by another route.
+func TestKubernetesRunner_PodErrorMessage_ReadsTheLogWhenTheMessageIsEmpty(t *testing.T) {
+	stubPodLogTail(t, strings.Join([]string{
+		`{"level":"info","msg":"Phase 2: indexing schema"}`,
+		`{"level":"fatal","msg":"schema indexing failed","error":"permission denied for schema analytics"}`,
+	}, "\n"), nil)
+
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-nomsg",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-nomsg"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+				}},
+			}},
+		},
+	})
+
+	got := r.getPodErrorMessage(context.Background(), "discovery-run-nomsg")
+	if got != "permission denied for schema analytics" {
+		t.Errorf("error = %q, want the reason recovered from the pod log", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_AKillBeatsTheAgentsOwnOutput: an
+// OOM-killed agent is SIGKILLed mid-write, so it never logs the kill — but it
+// has logged plenty before it, and that log is still readable. Diagnosing from
+// it returns an unrelated earlier line and loses the one word that tells an
+// operator to raise the memory limit, so the kubelet's reason wins.
+func TestKubernetesRunner_PodErrorMessage_AKillBeatsTheAgentsOwnOutput(t *testing.T) {
+	// A log that reads plausibly and explains nothing about the kill. If it
+	// won, the run would be recorded as having failed on a timed-out query.
+	stubPodLogTail(t, `{"level":"error","error":"query timed out after 30s"}`, nil)
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-oom-with-logs",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-oom"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 137,
+					Reason:   "OOMKilled",
+					// No termination message: under the default policy the
+					// kubelet writes none, and a SIGKILLed process writes none
+					// of its own.
+				}},
+			}},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-oom"); got != "Container exited with code 137: OOMKilled" {
+		t.Errorf("error = %q, want the kubelet's own diagnosis", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_StartupFailureKeepsTheRuntimeMessage is
+// the limit on that rule. A container that never ran has no log to show, and
+// its message carries the runtime's own diagnosis — "exec format error" on a
+// wrong-architecture image, a permission error on the entrypoint.
+//
+// Returned verbatim, not through extractErrorMessage: that extractor is built
+// for the agent's line-structured zap output, so it keeps the LAST line and
+// truncates at 200 bytes, and a containerd or runc error is a long single
+// sentence whose actionable half is at the end of a prefix. The message here
+// is a real one, long enough that truncation would bite.
+func TestKubernetesRunner_PodErrorMessage_StartupFailureKeepsTheRuntimeMessage(t *testing.T) {
+	const runtimeErr = "failed to create containerd task: failed to create shim task: OCI runtime create failed: " +
+		"runc create failed: unable to start container process: exec: \"/app/decisionbox-agent\": " +
+		"permission denied: unknown"
+	if len(runtimeErr) <= 200 {
+		t.Fatalf("the fixture is %d bytes; it has to exceed the extractor's 200-byte truncation to prove anything", len(runtimeErr))
+	}
+
+	for _, reason := range []string{"ContainerCannotRun", "StartError"} {
+		t.Run(reason, func(t *testing.T) {
+			r := newFakeK8sRunner()
+			r.client = fake.NewClientset(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pod-" + reason,
+					Namespace: "test-ns",
+					Labels:    map[string]string{"job-name": "discovery-run-" + reason},
+				},
+				Status: corev1.PodStatus{
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name: agentContainerName,
+						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 128,
+							Reason:   reason,
+							Message:  runtimeErr,
+						}},
+					}},
+				},
+			})
+
+			got := r.getPodErrorMessage(context.Background(), "discovery-run-"+reason)
+			if got != runtimeErr {
+				t.Errorf("error = %q, want the runtime's own diagnosis whole", got)
+			}
+		})
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_ReadsAPodLevelKill covers the kills
+// Kubernetes does NOT record on the container. An eviction sets the reason on
+// the POD (with the node pressure in its message) and a deadline kill does the
+// same, while the container's own reason stays the generic `Error` — so a
+// container-only check left both unreachable and diagnosed an evicted agent
+// from an unrelated earlier line of its log.
+func TestKubernetesRunner_PodErrorMessage_ReadsAPodLevelKill(t *testing.T) {
+	cases := []struct {
+		reason  string
+		message string
+		want    string
+	}{
+		{"Evicted", "The node was low on resource: memory. Container agent was using 2Gi, which exceeds its request of 1Gi.",
+			"Pod terminated (Evicted): The node was low on resource: memory. Container agent was using 2Gi, which exceeds its request of 1Gi."},
+		{"DeadlineExceeded", "", "Pod terminated: DeadlineExceeded"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			// A log that reads plausibly and explains nothing: if the
+			// container status won, this is what the run would record.
+			stubPodLogTail(t, `{"level":"error","error":"query timed out after 30s"}`, nil)
+			r := newFakeK8sRunner()
+			r.client = fake.NewClientset(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pod-" + tc.reason,
+					Namespace: "test-ns",
+					Labels:    map[string]string{"job-name": "discovery-run-" + tc.reason},
+				},
+				Status: corev1.PodStatus{
+					Reason:  tc.reason,
+					Message: tc.message,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name: agentContainerName,
+						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 137,
+							Reason:   "Error", // what Kubernetes actually leaves here
+							Message:  `{"level":"error","error":"query timed out after 30s"}`,
+						}},
+					}},
+				},
+			})
+
+			if got := r.getPodErrorMessage(context.Background(), "discovery-run-"+tc.reason); got != tc.want {
+				t.Errorf("error = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_AnUnremarkablePodReasonIsIgnored keeps
+// the pod-level check from swallowing the container's own account. A pod whose
+// status reason is empty or generic says nothing, and the container's output
+// is the answer.
+func TestKubernetesRunner_PodErrorMessage_AnUnremarkablePodReasonIsIgnored(t *testing.T) {
+	for _, podReason := range []string{"", "Error", "PodFailurePolicy"} {
+		t.Run("pod reason "+podReason, func(t *testing.T) {
+			r := newFakeK8sRunner()
+			r.client = fake.NewClientset(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pod-generic-status",
+					Namespace: "test-ns",
+					Labels:    map[string]string{"job-name": "discovery-run-generic-status"},
+				},
+				Status: corev1.PodStatus{
+					Reason: podReason,
+					ContainerStatuses: []corev1.ContainerStatus{{
+						Name: agentContainerName,
+						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+							ExitCode: 1,
+							Reason:   "Error",
+							Message:  `{"level":"fatal","error":"no datasets configured in project"}`,
+						}},
+					}},
+				},
+			})
+
+			if got := r.getPodErrorMessage(context.Background(), "discovery-run-generic-status"); got != "no datasets configured in project" {
+				t.Errorf("error = %q, want the container's own reason", got)
+			}
+		})
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_GenericErrorReasonDefersToTheOutput is
+// the other half of that rule. Kubernetes sets `Error` for every non-zero
+// exit, so it diagnoses nothing — if it were allowed to win, this change would
+// have reinstated exactly the "Container exited with code 1: Error" it exists
+// to remove.
+func TestKubernetesRunner_PodErrorMessage_GenericErrorReasonDefersToTheOutput(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-generic",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-generic"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1,
+					Reason:   "Error",
+					Message:  `{"level":"fatal","error":"no datasets configured in project"}`,
+				}},
+			}},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-generic"); got != "no datasets configured in project" {
+		t.Errorf("error = %q, want the container's own reason", got)
+	}
+}
+
 // TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode covers the pod
 // that terminated without writing a termination message — the common case,
 // since nothing writes /dev/termination-log unless asked to.
 func TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode(t *testing.T) {
+	stubPodLogTail(t, "", nil)
 	r := newFakeK8sRunner()
 	r.client = fake.NewClientset(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1549,6 +2085,7 @@ func TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode(t *testing.T) {
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 137,
 					Reason:   "OOMKilled",
@@ -1560,6 +2097,77 @@ func TestKubernetesRunner_PodErrorMessage_FallsBackToExitCode(t *testing.T) {
 	got := r.getPodErrorMessage(context.Background(), "discovery-run-xyz")
 	if got != "Container exited with code 137: OOMKilled" {
 		t.Errorf("error = %q, want the exit-code fallback", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_DiagnosesTheAgentNotASidecar: in a
+// namespace with an injected sidecar the pod has more than one container, and
+// the first with a non-zero exit is not necessarily the one that matters.
+// Taking it would pair a sidecar's exit status with the agent's log tail and
+// report the result as the run's failure.
+func TestKubernetesRunner_PodErrorMessage_DiagnosesTheAgentNotASidecar(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-meshed",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-meshed"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					// Listed first, as a mesh sidecar usually is.
+					Name: "istio-proxy",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 2, Reason: "Error", Message: "envoy: epoll_wait failed",
+					}},
+				},
+				{
+					Name: agentContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1, Reason: "Error",
+						Message: `{"level":"fatal","error":"no datasets configured in project"}`,
+					}},
+				},
+			},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-meshed"); got != "no datasets configured in project" {
+		t.Errorf("error = %q, want the agent's own reason, not the sidecar's", got)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_ASidecarOnlyFailureIsReportedAsItself:
+// the agent exited cleanly and something else in the pod did not. Its log
+// cannot explain another container's exit, so the other container is named
+// rather than recovered from.
+func TestKubernetesRunner_PodErrorMessage_ASidecarOnlyFailureIsReportedAsItself(t *testing.T) {
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-sidecar-only",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-sidecar-only"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:  agentContainerName,
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}},
+				},
+				{
+					Name: "istio-proxy",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 2, Reason: "Error",
+					}},
+				},
+			},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-sidecar-only"); got != "Container istio-proxy exited with code 2: Error" {
+		t.Errorf("error = %q, want the failing container named as itself", got)
 	}
 }
 
@@ -1576,6 +2184,7 @@ func TestKubernetesRunner_PodErrorMessage_IgnoresASuccessfulContainer(t *testing
 		},
 		Status: corev1.PodStatus{
 			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 					ExitCode: 0,
 					Message:  "clean exit",
@@ -1588,6 +2197,347 @@ func TestKubernetesRunner_PodErrorMessage_IgnoresASuccessfulContainer(t *testing
 		t.Errorf("a clean exit must produce no error message; got %q", got)
 	}
 }
+
+// TestKubernetesRunner_PodErrorMessage_UnreadableLogKeepsTheExitCode covers the
+// log read failing rather than coming back empty — no RBAC for pods/log, the
+// pod already garbage-collected, the API server unreachable. A diagnostic
+// path must never make the failure less legible than it was.
+func TestKubernetesRunner_PodErrorMessage_UnreadableLogKeepsTheExitCode(t *testing.T) {
+	stubPodLogTail(t, "", fmt.Errorf("pods \"pod-gone\" not found"))
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-gone",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-gone"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 2,
+					Reason:   "Error",
+				}},
+			}},
+		},
+	})
+
+	if got := r.getPodErrorMessage(context.Background(), "discovery-run-gone"); got != "Container exited with code 2: Error" {
+		t.Errorf("error = %q, want the exit-code fallback when the log cannot be read", got)
+	}
+}
+
+// TestKubernetesRunner_TailPodLogs_KeepsTheEndWithinTheSharedBudget pins both
+// halves of the cap: the tail is trimmed to errorTailBytes — the same budget
+// the Docker runner's stderr buffer uses, which is why it is one constant —
+// and it is trimmed from the FRONT, because the line that says why a run
+// failed is the last one.
+func TestKubernetesRunner_TailPodLogs_KeepsTheEndWithinTheSharedBudget(t *testing.T) {
+	var b strings.Builder
+	for b.Len() < errorTailBytes*2 {
+		b.WriteString("padding line that the cap is supposed to drop\n")
+	}
+	b.WriteString("FATAL the only line that matters\n")
+	stubPodLogTail(t, b.String(), nil)
+
+	r := newFakeK8sRunner()
+	got := r.tailPodLogs(context.Background(), "pod-noisy")
+	if len(got) > errorTailBytes {
+		t.Errorf("tail is %d bytes, want at most %d", len(got), errorTailBytes)
+	}
+	if !strings.HasSuffix(got, "FATAL the only line that matters\n") {
+		t.Error("the cap dropped the end of the log; it must drop the start")
+	}
+	// Trimmed to whole lines: a half line at the front is noise that the
+	// extractor could mistake for a message.
+	if strings.HasPrefix(got, "adding") || strings.HasPrefix(got, "ing line") {
+		t.Errorf("tail starts mid-line: %.40q", got)
+	}
+}
+
+// TestKubernetesRunner_PodLogTail_ReadsThroughTheRealClient exercises the
+// production podLogTail — the one every other test here replaces — so the
+// request it builds is known to work against a client rather than only
+// against the stub. The fake clientset answers GetLogs with a canned body and
+// ignores PodLogOptions, which is exactly why it cannot stand in for the
+// empty and error cases, but it does prove the stream is opened and read.
+func TestKubernetesRunner_PodLogTail_ReadsThroughTheRealClient(t *testing.T) {
+	r := newFakeK8sRunner()
+	got, err := podLogTail(context.Background(), r.client, r.config.Namespace, "pod-any")
+	if err != nil {
+		t.Fatalf("podLogTail returned %v, want a readable stream", err)
+	}
+	if got == "" {
+		t.Error("podLogTail read nothing from a client that serves a log body")
+	}
+}
+
+// TestReadTail_KeepsTheEndOfAnOversizedStream covers the read itself, not the
+// trim after it. An io.LimitReader here stops after the first errorTailBytes
+// of a 200-line response, so a response longer than the budget was cut off at
+// its START and the failure — which is at the end — was never read at all.
+// That is the same mistake PodLogOptions.LimitBytes would have made, and the
+// stubbed tailPodLogs tests cannot see it because they hand over a string that
+// was never truncated.
+func TestReadTail_KeepsTheEndOfAnOversizedStream(t *testing.T) {
+	var b strings.Builder
+	for b.Len() < errorTailBytes*3 {
+		b.WriteString("padding line the window is supposed to roll past\n")
+	}
+	b.WriteString("FATAL the only line that matters\n")
+
+	// A reader that answers in small pieces, because the rolling window has to
+	// hold across reads — a single-Read reader would pass even if it did not.
+	got, err := readTail(iotest.OneByteReader(strings.NewReader(b.String())), errorTailBytes)
+	if err != nil {
+		t.Fatalf("readTail returned %v", err)
+	}
+	if len(got) != errorTailBytes {
+		t.Errorf("tail is %d bytes, want exactly the %d-byte budget", len(got), errorTailBytes)
+	}
+	if !strings.HasSuffix(got, "FATAL the only line that matters\n") {
+		t.Error("readTail kept the start of the stream; it must keep the end")
+	}
+}
+
+// TestReadTail_ShorterThanTheBudgetIsReturnedWhole: the common case. A pod
+// that logged three lines must not be padded, trimmed or rejected.
+func TestReadTail_ShorterThanTheBudgetIsReturnedWhole(t *testing.T) {
+	const logs = "INFO starting\nINFO listing tables\nFATAL permission denied\n"
+	got, err := readTail(strings.NewReader(logs), errorTailBytes)
+	if err != nil {
+		t.Fatalf("readTail returned %v", err)
+	}
+	if got != logs {
+		t.Errorf("tail = %q, want the whole stream", got)
+	}
+}
+
+// TestReadTail_SurfacesAReadFailure: a stream that dies mid-read has no
+// trustworthy tail, and half a log is worse than none — getPodErrorMessage
+// falls through to the exit code on an error, which is honest.
+func TestReadTail_SurfacesAReadFailure(t *testing.T) {
+	r := io.MultiReader(strings.NewReader("INFO starting\n"), iotest.ErrReader(fmt.Errorf("connection reset")))
+	if _, err := readTail(r, errorTailBytes); err == nil {
+		t.Error("readTail swallowed a read failure")
+	}
+}
+
+// TestKubernetesRunner_TailPodLogs_BoundsAStalledRead: watchJob runs detached
+// from any request (its ctx is context.Background()) and the in-cluster client
+// sets no per-request timeout, so a stalled kubelet or log stream would block
+// the very call that is about to report the failure — leaving a crashed run
+// non-terminal. Strictly worse than a less legible message, which is why this
+// read carries its own deadline and an expiry answers "".
+func TestKubernetesRunner_TailPodLogs_BoundsAStalledRead(t *testing.T) {
+	var sawDeadline bool
+	prev := podLogTail
+	podLogTail = func(ctx context.Context, _ kubernetes.Interface, _, _ string) (string, error) {
+		_, sawDeadline = ctx.Deadline()
+		// What a stalled read looks like once the deadline fires.
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	t.Cleanup(func() { podLogTail = prev })
+
+	r := newFakeK8sRunner()
+	done := make(chan string, 1)
+	go func() { done <- r.tailPodLogs(context.Background(), "pod-stalled") }()
+
+	select {
+	case got := <-done:
+		if got != "" {
+			t.Errorf("tail = %q, want empty so the caller falls back to the exit summary", got)
+		}
+	case <-time.After(podLogTailTimeout + 10*time.Second):
+		t.Fatal("tailPodLogs did not return; the read is unbounded")
+	}
+	if !sawDeadline {
+		t.Error("the log read was given a context with no deadline")
+	}
+}
+
+// TestKubernetesRunner_PodLogTail_NamesTheAgentContainer: in a namespace with
+// an injected sidecar the pod has more than one container, and the log API
+// refuses a request that does not say which — so an unnamed request fails on
+// exactly the clusters that run a service mesh, and only there. Checked
+// against a real typed client over a recording server rather than the fake
+// clientset, which ignores PodLogOptions entirely.
+func TestKubernetesRunner_PodLogTail_NamesTheAgentContainer(t *testing.T) {
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		_, _ = w.Write([]byte("FATAL something went wrong\n"))
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+
+	out, err := podLogTail(context.Background(), client, "test-ns", "pod-sidecar")
+	if err != nil {
+		t.Fatalf("podLogTail: %v", err)
+	}
+	if out != "FATAL something went wrong\n" {
+		t.Errorf("read %q, want the server's body", out)
+	}
+	if !strings.HasSuffix(gotPath, "/namespaces/test-ns/pods/pod-sidecar/log") {
+		t.Errorf("path = %q, want the pod's log subresource", gotPath)
+	}
+	q, err := url.ParseQuery(gotQuery)
+	if err != nil {
+		t.Fatalf("query %q: %v", gotQuery, err)
+	}
+	if q.Get("container") != agentContainerName {
+		t.Errorf("container = %q, want %q", q.Get("container"), agentContainerName)
+	}
+	if q.Get("tailLines") != strconv.Itoa(podLogTailLines) {
+		t.Errorf("tailLines = %q, want %d", q.Get("tailLines"), podLogTailLines)
+	}
+}
+
+// TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader: an unhandled Go
+// panic writes a header at column 0 and then a stack, with no zap level on
+// either — so an extractor looking for a FATAL or ERROR line finds nothing,
+// and without recognising the header the fallback records the last stack
+// frame as the reason.
+func TestKubernetesRunner_PodErrorMessage_RecoversAPanicHeader(t *testing.T) {
+	const frame = "\tgithub.com/decisionbox-io/decisionbox/services/agent/internal/discovery.(*Orchestrator).analyse(0xc000420)\n" +
+		"\t/app/services/agent/internal/discovery/analysis.go:118 +0x2c4"
+	stubPodLogTail(t, "panic: runtime error: index out of range [3] with length 2\n\ngoroutine 42 [running]:\n"+frame, nil)
+
+	r := newFakeK8sRunner()
+	r.client = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-panic",
+			Namespace: "test-ns",
+			Labels:    map[string]string{"job-name": "discovery-run-panic"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: agentContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 2,
+					Reason:   "Error",
+					// No termination message, which is the normal case under
+					// the default policy.
+				}},
+			}},
+		},
+	})
+
+	got := r.getPodErrorMessage(context.Background(), "discovery-run-panic")
+	if got != "panic: runtime error: index out of range [3] with length 2" {
+		t.Errorf("error = %q, want the panic header from the pod log", got)
+	}
+}
+
+// TestExtractErrorMessage_AnErrorLevelLineYieldsItsErrorField is a
+// pre-existing defect this PR surfaced rather than caused, and it is exactly
+// the thing the PR is about: zap writes an ERROR as
+// {"level":"error","error":"…"}, so the quoted token `"error"` appears first as
+// the level's VALUE. extractJSONField took that first occurrence, found no
+// colon after it and gave up — so every ERROR line's message was dropped and
+// the run recorded the raw JSON line in its place. FATAL lines were unaffected,
+// which is why it survived: the level value there is "fatal".
+func TestExtractErrorMessage_AnErrorLevelLineYieldsItsErrorField(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		want   string
+	}{
+		{
+			name:   "zap ERROR line",
+			stderr: `{"level":"error","ts":1766000000,"msg":"step failed","error":"bigquery: quota exceeded"}`,
+			want:   "bigquery: quota exceeded",
+		},
+		{
+			name:   "the field appearing as a value does not shadow the key",
+			stderr: `{"level":"error","caller":"error/handler.go:12","error":"connection refused"}`,
+			want:   "connection refused",
+		},
+		{
+			name:   "a line with the token only as a value still has no error field",
+			stderr: `{"level":"error","msg":"no detail"}` + "\nplain trailing line",
+			want:   "plain trailing line",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractErrorMessage(tc.stderr, fmt.Errorf("exit status 1")); got != tc.want {
+				t.Errorf("extractErrorMessage = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestExtractErrorMessage_RuntimeCrashHeaderBeatsAStackFrame pins the same
+// rule at the extractor, where every runner mode shares it. The fallback's own
+// comment says the last line is "what makes a panic readable"; with a
+// multi-line stack the last line is a frame, and this is what makes the
+// comment true.
+func TestExtractErrorMessage_RuntimeCrashHeaderBeatsAStackFrame(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		want   string
+	}{
+		{
+			name: "panic",
+			stderr: "INFO  starting discovery\n" +
+				"panic: runtime error: invalid memory address or nil pointer dereference\n" +
+				"[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x4a1b2c]\n" +
+				"\ngoroutine 1 [running]:\n\tmain.main()\n\t/app/main.go:42 +0x1d",
+			want: "panic: runtime error: invalid memory address or nil pointer dereference",
+		},
+		{
+			name:   "fatal runtime error",
+			stderr: "INFO  indexing\nfatal error: concurrent map writes\n\ngoroutine 7 [running]:\n\truntime.throw(0x1)",
+			want:   "fatal error: concurrent map writes",
+		},
+		{
+			name: "a log line that merely mentions a panic is not the crash",
+			stderr: `{"level":"info","msg":"recovered from panic: in a plugin hook"}` + "\n" +
+				`{"level":"fatal","error":"warehouse unreachable"}`,
+			want: "warehouse unreachable",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractErrorMessage(tc.stderr, fmt.Errorf("exit status 2")); got != tc.want {
+				t.Errorf("extractErrorMessage = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestKubernetesRunner_BuildJob_DoesNotCopyTheLogIntoPodStatus pins a
+// deliberate omission, which is the kind that gets helpfully added back.
+//
+// FallbackToLogsOnError would have the kubelet copy the container's log tail
+// into pod status on any non-zero exit, saving getPodErrorMessage an API call.
+// Pod status is readable with `get` on `pods`, without the separate
+// `pods/log` permission, and the agent's last lines are a warehouse driver's
+// last lines — a driver asked to parse a malformed connection string prints it
+// back, password included. The copy happens when the kubelet writes, before
+// this runner sees anything, so nothing downstream can undo it. tailPodLogs
+// reads the same evidence under a permission the chart already grants.
+func TestKubernetesRunner_BuildJob_DoesNotCopyTheLogIntoPodStatus(t *testing.T) {
+	r := newFakeK8sRunner()
+	job := r.buildJob(jobSpec{
+		name:   "discovery-run-policy",
+		args:   []string{"--project-id", "p"},
+		ttl:    3600,
+		cpuReq: "100m", cpuLim: "1", memReq: "128Mi", memLim: "512Mi",
+	})
+	c := job.Spec.Template.Spec.Containers[0]
+	if c.TerminationMessagePolicy == corev1.TerminationMessageFallbackToLogsOnError {
+		t.Error("the agent container asks the kubelet to copy its log tail into pod status; it must not")
+	}
+}
+
 // The two reasons actually recorded against crashed runs on a live stack,
 // verbatim including the ANSI escapes the agent's console logger emits. A
 // SIGKILL and a `docker stop` both leave no error line at all, so the old
@@ -1667,9 +2617,9 @@ func TestExitStatusError(t *testing.T) {
 		{143, "agent was killed by SIGTERM (exit status 143)"},
 		{139, "agent was killed by SIGSEGV (exit status 139)"},
 		{134, "agent was killed by SIGABRT (exit status 134)"},
-		{1, "exit status 1"},   // an ordinary failure, not a signal
-		{2, "exit status 2"},   // what `docker stop` actually produced
-		{0, "exit status 0"},   // not a failure at all; must not be mislabelled
+		{1, "exit status 1"}, // an ordinary failure, not a signal
+		{2, "exit status 2"}, // what `docker stop` actually produced
+		{0, "exit status 0"}, // not a failure at all; must not be mislabelled
 		{255, "exit status 255"},
 	}
 	for _, tc := range tests {

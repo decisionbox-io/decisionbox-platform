@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/decisionbox-io/decisionbox/services/api/models"
 	"go.mongodb.org/mongo-driver/bson"
 )
 
@@ -378,5 +379,163 @@ func TestInteg_SchemaCacheRepo_ListTables_ScopedByWarehouse(t *testing.T) {
 	// The default/primary listing includes legacy (warehouse_id-less) rows only.
 	if got, err := r.ListTables(ctx, proj, "default"); err != nil || len(got) != 1 || got[0] != "public.legacy" {
 		t.Fatalf("ListTables(default) = %v (err %v), want [public.legacy]", got, err)
+	}
+}
+
+// seedCacheRowsForWarehouseAt is seedCacheRowsAt with an explicit warehouse
+// id, for the per-datasource readiness queries.
+func seedCacheRowsForWarehouseAt(t *testing.T, projectID, warehouseID, hash string, n int, cachedAt time.Time) {
+	t.Helper()
+	col := testDB.Collection("project_schema_cache")
+	docs := make([]interface{}, 0, n)
+	for i := 0; i < n; i++ {
+		docs = append(docs, bson.M{
+			"project_id":     projectID,
+			"warehouse_id":   warehouseID,
+			"warehouse_hash": hash,
+			"schema_key":     warehouseID + ".t" + strconv.Itoa(i),
+			"schema":         bson.M{"name": "t"},
+			"cached_at":      cachedAt,
+		})
+	}
+	if _, err := col.InsertMany(context.Background(), docs); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+}
+
+// TestInteg_SchemaCacheRepo_CachedAtForConfigs_IgnoresAPreviousConfiguration
+// is the query's whole point. Changing a dataset list or a connection moves
+// the warehouse's config hash and deletes nothing, so the rows the previous
+// configuration wrote are still there — and the agent's own read, keyed on the
+// hash, sees none of them. A readiness answer that counted them would report a
+// cache discovery cannot use.
+func TestInteg_SchemaCacheRepo_CachedAtForConfigs_IgnoresAPreviousConfiguration(t *testing.T) {
+	ctx := context.Background()
+	r := NewSchemaCacheRepository(testDB)
+
+	projectID := "proj-cache-integ-configscope"
+	t.Cleanup(func() { _ = r.Invalidate(ctx, projectID) })
+
+	when := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	seedCacheRowsForWarehouseAt(t, projectID, "wh_primary", "hash-before", 3, when)
+
+	// Asked about the configuration those rows were written under: cached.
+	got, err := r.CachedAtForConfigs(ctx, projectID, []WarehouseCacheKey{
+		{WarehouseID: "wh_primary", ConfigHash: "hash-before"},
+	})
+	if err != nil {
+		t.Fatalf("CachedAtForConfigs: %v", err)
+	}
+	if got.IsZero() {
+		t.Fatal("rows written under this configuration were not found")
+	}
+
+	// Asked about the configuration the project moved to: not cached, even
+	// though the collection still holds the project's rows.
+	got, err = r.CachedAtForConfigs(ctx, projectID, []WarehouseCacheKey{
+		{WarehouseID: "wh_primary", ConfigHash: "hash-after"},
+	})
+	if err != nil {
+		t.Fatalf("CachedAtForConfigs: %v", err)
+	}
+	if !got.IsZero() {
+		t.Errorf("CachedAtForConfigs = %v, want zero — those rows belong to a configuration the project has left", got)
+	}
+
+	// And LastCachedAt still answers the wide question, which is what
+	// /cache-info's "Last cached: …" display wants.
+	wide, err := r.LastCachedAt(ctx, projectID)
+	if err != nil {
+		t.Fatalf("LastCachedAt: %v", err)
+	}
+	if wide.IsZero() {
+		t.Error("LastCachedAt changed meaning; it must still report any row of the project")
+	}
+}
+
+// TestInteg_SchemaCacheRepo_CachedAtForConfigs_IsScopedPerDatasource covers
+// the multi-warehouse case: each key pairs a datasource with ITS hash, so one
+// datasource's live cache cannot vouch for another's.
+func TestInteg_SchemaCacheRepo_CachedAtForConfigs_IsScopedPerDatasource(t *testing.T) {
+	ctx := context.Background()
+	r := NewSchemaCacheRepository(testDB)
+
+	projectID := "proj-cache-integ-perdatasource"
+	t.Cleanup(func() { _ = r.Invalidate(ctx, projectID) })
+
+	when := time.Date(2026, 4, 25, 10, 30, 0, 0, time.UTC)
+	seedCacheRowsForWarehouseAt(t, projectID, "wh_secondary", "hash-secondary", 2, when)
+
+	primary := []WarehouseCacheKey{{WarehouseID: "wh_primary", ConfigHash: "hash-primary"}}
+	if got, err := r.CachedAtForConfigs(ctx, projectID, primary); err != nil {
+		t.Fatalf("CachedAtForConfigs: %v", err)
+	} else if !got.IsZero() {
+		t.Errorf("the primary reads as cached (%v) on the secondary's rows", got)
+	}
+
+	// Both datasources together — the project-wide answer — is cached on the
+	// strength of the one that has rows.
+	both := []WarehouseCacheKey{
+		primary[0],
+		{WarehouseID: "wh_secondary", ConfigHash: "hash-secondary"},
+	}
+	got, err := r.CachedAtForConfigs(ctx, projectID, both)
+	if err != nil {
+		t.Fatalf("CachedAtForConfigs: %v", err)
+	}
+	if !got.Equal(when) && got.Sub(when).Abs() > time.Millisecond {
+		t.Errorf("CachedAtForConfigs = %v, want the newest match %v", got, when)
+	}
+}
+
+// TestInteg_SchemaCacheRepo_CachedAtForConfigs_MatchesLegacyRows: a
+// single-warehouse project indexed before warehouse_id existed has rows with
+// the field missing. The default/primary key has to keep matching them, or
+// every such project would read as having lost its cache.
+func TestInteg_SchemaCacheRepo_CachedAtForConfigs_MatchesLegacyRows(t *testing.T) {
+	ctx := context.Background()
+	r := NewSchemaCacheRepository(testDB)
+
+	projectID := "proj-cache-integ-legacyrows"
+	t.Cleanup(func() { _ = r.Invalidate(ctx, projectID) })
+
+	when := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	// seedCacheRowsAt writes no warehouse_id at all — the legacy shape.
+	seedCacheRowsAt(t, projectID, "hash-legacy", 2, when)
+
+	for _, id := range []string{"", models.DefaultWarehouseID} {
+		got, err := r.CachedAtForConfigs(ctx, projectID, []WarehouseCacheKey{
+			{WarehouseID: id, ConfigHash: "hash-legacy"},
+		})
+		if err != nil {
+			t.Fatalf("CachedAtForConfigs(%q): %v", id, err)
+		}
+		if got.IsZero() {
+			t.Errorf("warehouse id %q did not match rows written before the field existed", id)
+		}
+	}
+}
+
+// TestInteg_SchemaCacheRepo_CachedAtForConfigs_RejectsEmptyInput: no project is
+// an error, and no keys is an empty answer rather than a query that matches
+// every row of the project.
+func TestInteg_SchemaCacheRepo_CachedAtForConfigs_RejectsEmptyInput(t *testing.T) {
+	ctx := context.Background()
+	r := NewSchemaCacheRepository(testDB)
+
+	if _, err := r.CachedAtForConfigs(ctx, "", []WarehouseCacheKey{{WarehouseID: "wh", ConfigHash: "h"}}); err == nil {
+		t.Error("an empty projectID was accepted")
+	}
+
+	projectID := "proj-cache-integ-nokeys"
+	t.Cleanup(func() { _ = r.Invalidate(ctx, projectID) })
+	seedCacheRowsForWarehouseAt(t, projectID, "wh_primary", "hash", 2, time.Now().UTC())
+
+	got, err := r.CachedAtForConfigs(ctx, projectID, nil)
+	if err != nil {
+		t.Fatalf("CachedAtForConfigs: %v", err)
+	}
+	if !got.IsZero() {
+		t.Errorf("CachedAtForConfigs = %v with no keys, want zero", got)
 	}
 }

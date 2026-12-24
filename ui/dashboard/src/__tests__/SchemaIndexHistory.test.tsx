@@ -70,6 +70,46 @@ describe('SchemaIndexHistory', () => {
     expect(screen.getByRole('button', { name: /View history/i })).toBeInTheDocument();
   });
 
+  it('says the cache is gone instead of a green Ready with a count', async () => {
+    // The link directly below this line goes to the schema editor, whose page
+    // says "No indexed tables for this data source yet". Reporting "42 tables
+    // indexed" here was the other half of that contradiction.
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready', cached: false });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun, olderRun] });
+    mount();
+    await waitFor(() => expect(screen.getByText(/No cached schema matches this data source's current configuration/i)).toBeInTheDocument());
+    expect(screen.getByText(/Ready, no usable cache/i)).toBeInTheDocument();
+    expect(screen.getByText(/expired, was cleared, or the configuration changed/i)).toBeInTheDocument();
+    // The stale count is what read as current.
+    expect(screen.queryByText(/42 tables indexed/)).not.toBeInTheDocument();
+    // The durable history is still legitimately a history — those runs
+    // happened — so the toggle stays.
+    expect(screen.getByRole('button', { name: /View history \(2\)/i })).toBeInTheDocument();
+  });
+
+  it('asks about its own datasource, not the project', async () => {
+    // The run history beside this line is filtered to one datasource; the
+    // cache question has to be too. A multi-warehouse project indexed at
+    // different times has a recent project-wide answer over an expired
+    // primary, which is exactly the case that would keep a green Ready here.
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready', cached: false });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun] });
+    mount('wh_primary', 'Redshift');
+    await waitFor(() => expect(screen.getByText(/No cached schema matches/i)).toBeInTheDocument());
+    expect(mockedApi.getSchemaIndexStatus).toHaveBeenCalledWith('p1', 'wh_primary');
+  });
+
+  it('keeps the plain Ready line when the API does not report `cached`', async () => {
+    // Only an explicit false counts: an API older than the field omits it, and
+    // reading a missing field as "gone" would warn on every ready project of a
+    // mixed-version deployment.
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready' });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun] });
+    mount();
+    await waitFor(() => expect(screen.getByText(/42 tables indexed/)).toBeInTheDocument());
+    expect(screen.queryByText(/no usable cache/i)).not.toBeInTheDocument();
+  });
+
   it('reports Ready (not "not indexed") for a pre-feature index with no run rows', async () => {
     // Projects indexed before project_schema_index_runs existed are ready with
     // an empty run list — the index is usable, so don't claim it's absent.

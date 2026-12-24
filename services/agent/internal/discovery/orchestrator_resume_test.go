@@ -171,8 +171,8 @@ func TestResumeState_NilIsAnOrdinaryRun(t *testing.T) {
 	if r.explorationComplete() {
 		t.Error("nil ResumeState must not claim exploration finished")
 	}
-	if r.attemptNumber() != 1 {
-		t.Errorf("nil ResumeState attempt = %d, want 1", r.attemptNumber())
+	if r.AttemptNumber() != 1 {
+		t.Errorf("nil ResumeState attempt = %d, want 1", r.AttemptNumber())
 	}
 	if r.engineResume() != nil {
 		t.Error("nil ResumeState must produce no engine replay state")
@@ -184,8 +184,8 @@ func TestResumeState_NilIsAnOrdinaryRun(t *testing.T) {
 	if empty.prefixLen() != 0 || empty.explorationComplete() || empty.engineResume() != nil {
 		t.Errorf("an empty checkpoint set must read as nothing to replay: %+v", empty)
 	}
-	if empty.attemptNumber() != 2 {
-		t.Errorf("attempt = %d, want 2", empty.attemptNumber())
+	if empty.AttemptNumber() != 2 {
+		t.Errorf("attempt = %d, want 2", empty.AttemptNumber())
 	}
 }
 

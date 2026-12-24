@@ -2,7 +2,7 @@
  * @jest-environment jsdom
  */
 import '@testing-library/jest-dom';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
 import { SchemaIndexPanel } from '@/components/SchemaIndexPanel';
 import { api } from '@/lib/api';
@@ -279,6 +279,173 @@ describe('SchemaIndexPanel', () => {
     mount(); // no hideWhenReady — default false
     await waitFor(() => expect(screen.getByText(/Schema index:/)).toBeInTheDocument());
     expect(screen.getByText(/Ready/)).toBeInTheDocument();
+  });
+
+  // --- ready over a cache that is gone (#581 V4) ---
+
+  it('hideWhenReady=true + ready with cached=false still renders, and says what to do', async () => {
+    // The state the exemption exists for. `schema_index_status` is a stored
+    // word with no expiry and the cached rows are reaped, so `ready` outlives
+    // them — and under hideWhenReady the operator was shown no panel at all
+    // while the schema editor said "No indexed tables for this data source
+    // yet" on the same visit.
+    mockedApi.getSchemaIndexStatus.mockResolvedValue({
+      status: 'ready',
+      cached: false,
+      updated_at: '2026-05-22T18:00:00Z',
+    });
+    mountHideWhenReady();
+
+    await waitFor(() => expect(screen.getByText(/Schema index:/)).toBeInTheDocument());
+    // Prominence, not presence: the headline itself has to carry the problem.
+    // A green "Ready · last built 22 May" with the warning buried below is the
+    // same lie in smaller type.
+    const heading = screen.getByText(/Schema index:/);
+    expect(heading).toHaveTextContent('Schema index: Ready, but there is no usable cached schema');
+    expect(heading).not.toHaveTextContent(/last built/i);
+    // Actionable, and no more specific than the API was. `cached: false` has
+    // two causes the dashboard cannot tell apart — reaped rows, or rows built
+    // for a configuration the project has left, which still exist — so a
+    // sentence claiming they were deleted would be the next wrong status.
+    expect(screen.getByText(/no cached schema matches this project's current data-source configuration/i)).toBeInTheDocument();
+    expect(screen.getByText(/expired, was cleared, or the configuration changed/i)).toBeInTheDocument();
+    expect(screen.getByText(/Re-index to rebuild it/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Re-index/i })).toBeInTheDocument();
+  });
+
+  it('hideWhenReady=true + ready with cached=true stays hidden', async () => {
+    // The exemption must not swallow the steady state it was carved out of.
+    mockedApi.getSchemaIndexStatus.mockResolvedValue({
+      status: 'ready',
+      cached: true,
+      last_cached_at: '2026-05-22T18:00:00Z',
+    });
+    mountHideWhenReady();
+    await waitFor(() => expect(mockedApi.getSchemaIndexStatus).toHaveBeenCalled());
+    expect(screen.queryByText(/Schema index:/)).not.toBeInTheDocument();
+  });
+
+  it('hideWhenReady=true + ready from an API that does not send `cached` stays hidden', async () => {
+    // Only an explicit false counts. An API older than the field omits it, and
+    // a missing field must not be read as "the cache is gone" — that would put
+    // a permanent amber warning on every project of a mixed-version
+    // deployment.
+    mockedApi.getSchemaIndexStatus.mockResolvedValue({ status: 'ready', updated_at: '2026-05-22T18:00:00Z' });
+    mountHideWhenReady();
+    await waitFor(() => expect(mockedApi.getSchemaIndexStatus).toHaveBeenCalled());
+    expect(screen.queryByText(/Schema index:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no usable cached schema/i)).not.toBeInTheDocument();
+  });
+
+  it('marks a roll-up row whose own datasource has no usable cache', async () => {
+    // The project-wide flag is true as soon as ONE datasource has matching
+    // rows, so a secondary whose own rows expired kept a green check and a
+    // table count here — while discovery skips that datasource with a warning
+    // and runs without it. Nothing else would say so: the settings panel
+    // mounts the per-datasource history for the primary only.
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockImplementation(
+      (_p: string, warehouseId?: string) => {
+        if (warehouseId === 'wh_b') return Promise.resolve({ status: 'ready', cached: false });
+        return Promise.resolve({ status: 'ready', cached: true });
+      }
+    );
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [
+        { datasource_id: 'wh_a', datasource_name: 'Redshift', run_id: 'a', kind: 'tables', objects_indexed: 42, blurbs_generated: 42, status: 'ready', finished_at: '2026-09-01T14:20:00Z' },
+        { datasource_id: 'wh_b', datasource_name: 'Snowflake', run_id: 'b', kind: 'tables', objects_indexed: 10, blurbs_generated: 10, status: 'ready', finished_at: '2026-09-01T14:25:00Z' },
+      ],
+    });
+    mount();
+
+    await waitFor(() => expect(screen.getByText(/no usable cached schema — re-index to rebuild it/i)).toBeInTheDocument());
+    // The one that is fine still reports its count; the one that is not does
+    // not get to claim 10 tables.
+    expect(screen.getByText(/42 tables/)).toBeInTheDocument();
+    expect(screen.queryByText(/10 tables/)).not.toBeInTheDocument();
+    // And the panel as a whole is not amber: the project does have a usable
+    // cache, so the Run button and the banner are unaffected.
+    expect(screen.queryByText(/no usable cached schema matches/i)).not.toBeInTheDocument();
+  });
+
+  it('stops warning about a datasource once its re-index has repopulated the cache', async () => {
+    // The trap: a re-index that rebuilds the secondary leaves the datasource
+    // id set unchanged AND the project-wide flag unchanged (it was already
+    // true on the primary's strength), so keying the lookup on those alone
+    // kept recommending a re-index that had just happened.
+    let secondaryCached = false;
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockImplementation(
+      (_p: string, warehouseId?: string) => {
+        if (warehouseId === 'wh_b') return Promise.resolve({ status: 'ready', cached: secondaryCached });
+        if (warehouseId === 'wh_a') return Promise.resolve({ status: 'ready', cached: true });
+        return Promise.resolve({ status: 'ready', cached: true, updated_at: updatedAt });
+      }
+    );
+    let updatedAt = '2026-09-01T14:20:00Z';
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [
+        { datasource_id: 'wh_a', datasource_name: 'Redshift', run_id: 'a', kind: 'tables', objects_indexed: 42, blurbs_generated: 42, status: 'ready', finished_at: '2026-09-01T14:20:00Z' },
+        { datasource_id: 'wh_b', datasource_name: 'Snowflake', run_id: 'b', kind: 'tables', objects_indexed: 10, blurbs_generated: 10, status: 'ready', finished_at: '2026-09-01T14:25:00Z' },
+      ],
+    });
+    mount();
+    await waitFor(() => expect(screen.getByText(/no usable cached schema — re-index to rebuild it/i)).toBeInTheDocument());
+
+    // The re-index lands: same datasources, same project-wide answer, new
+    // ready timestamp. A focus event is what the panel re-polls on.
+    secondaryCached = true;
+    updatedAt = '2026-09-01T15:00:00Z';
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+
+    await waitFor(() =>
+      expect(screen.queryByText(/no usable cached schema — re-index to rebuild it/i)).not.toBeInTheDocument()
+    );
+    expect(screen.getByText(/10 tables/)).toBeInTheDocument();
+  });
+
+  it('leaves every roll-up row alone when each datasource is cached', async () => {
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockResolvedValue({ status: 'ready', cached: true });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [
+        { datasource_id: 'wh_a', datasource_name: 'Redshift', run_id: 'a', kind: 'tables', objects_indexed: 42, blurbs_generated: 42, status: 'ready', finished_at: '2026-09-01T14:20:00Z' },
+      ],
+    });
+    mount();
+    await waitFor(() => expect(screen.getByText(/42 tables/)).toBeInTheDocument());
+    expect(screen.queryByText(/no usable cached schema/i)).not.toBeInTheDocument();
+  });
+
+  it('does not mark a roll-up row the API will not answer about', async () => {
+    // A datasource removed from the project keeps its history rows, and the
+    // API answers "unanswerable" for it. That must not read as "gone" — the
+    // row is a record of a run that really happened.
+    (mockedApi.getSchemaIndexStatus as jest.Mock).mockImplementation(
+      (_p: string, warehouseId?: string) =>
+        Promise.resolve(warehouseId ? { status: 'ready', cached: true } : { status: 'ready', cached: true })
+    );
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [
+        { datasource_id: 'wh_removed', datasource_name: 'Old Redshift', run_id: 'a', kind: 'tables', objects_indexed: 7, blurbs_generated: 7, status: 'ready', finished_at: '2026-09-01T14:20:00Z' },
+      ],
+    });
+    mount();
+    await waitFor(() => expect(screen.getByText(/7 tables/)).toBeInTheDocument());
+    expect(screen.queryByText(/no usable cached schema/i)).not.toBeInTheDocument();
+  });
+
+  it('suppresses the per-datasource roll-up when the cache behind it is gone', async () => {
+    // Same reasoning the panel already applies to needs_reindex: the run those
+    // rows record really did index 42 tables, and none of them are in the
+    // cache now, so a green check beside the count would read as current.
+    mockedApi.getSchemaIndexStatus.mockResolvedValue({ status: 'ready', cached: false });
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [
+        { datasource_id: 'wh_a', datasource_name: 'Redshift', run_id: 'r1', kind: 'tables', objects_indexed: 42, blurbs_generated: 42, status: 'ready', finished_at: '2026-09-01T14:20:00Z' },
+      ],
+    });
+    mount();
+    await waitFor(() => expect(screen.getByText(/no usable cached schema/i)).toBeInTheDocument());
+    expect(screen.queryByText(/42 tables/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Redshift')).not.toBeInTheDocument();
   });
 
   // --- persistent per-datasource roll-up (#413) ---

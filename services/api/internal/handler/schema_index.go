@@ -84,6 +84,15 @@ type IndexCanceller interface {
 type SchemaCacheInvalidator interface {
 	Invalidate(ctx context.Context, projectID string) error
 	LastCachedAt(ctx context.Context, projectID string) (time.Time, error)
+	// CachedAtForConfigs answers /status's readiness question: has this
+	// project — or one named datasource of it — got cached rows written under
+	// the configuration it is on NOW. Both halves matter. The datasource,
+	// because the dashboard asks on a per-datasource surface and a
+	// multi-warehouse project's project-wide maximum hides a datasource whose
+	// own rows have gone. The configuration, because changing a dataset list
+	// or a connection moves the config hash and deletes nothing, so the rows
+	// left behind are rows the agent's own read will not see.
+	CachedAtForConfigs(ctx context.Context, projectID string, keys []database.WarehouseCacheKey) (time.Time, error)
 	ListTables(ctx context.Context, projectID, warehouseID string) ([]string, error)
 }
 
@@ -325,6 +334,22 @@ type SchemaIndexStatusResponse struct {
 	// doc exists yet — e.g. a project freshly flipped to
 	// pending_indexing that the worker hasn't claimed).
 	Progress *SchemaIndexProgressView `json:"progress,omitempty"`
+	// Cached is whether the schema cache this status claims to describe
+	// actually holds anything. Status and cache have independent
+	// lifetimes — `schema_index_status` is a stored word with no expiry,
+	// the cached rows are reaped — so `ready` can and does outlive the
+	// rows behind it, and a project page reading status alone showed a
+	// green "Ready" over an empty cache.
+	//
+	// True when the cache repo is not wired at all: a build without it
+	// cannot see a cache, and warning about one it cannot see would be a
+	// worse answer than saying nothing.
+	Cached bool `json:"cached"`
+	// LastCachedAt is when the most recent catalog pass landed in the
+	// cache; empty when nothing is cached. Same value /cache-info
+	// returns — served here too so the project page can show the state
+	// without a second request on every poll.
+	LastCachedAt string `json:"last_cached_at,omitempty"`
 }
 
 // SchemaIndexProgressView is the subset of
@@ -362,6 +387,27 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 		resp.UpdatedAt = p.SchemaIndexUpdatedAt.UTC().Format("2006-01-02T15:04:05Z")
 	}
 
+	// Whether the cache behind that status still exists. Deliberately does
+	// NOT feed resp.Status: the project page gates its Run button on
+	// `status === 'ready'`, and a cold cache is no longer a reason to block a
+	// run, so deriving the word from cache presence would turn an honesty fix
+	// into an outage. The dashboard renders this as its own actionable state.
+	//
+	// `cached: true` is the no-warning answer, and it is what every case that
+	// cannot answer the question returns: no cache repository wired, a lookup
+	// that failed, a `warehouse_id` that is not on the project. None of those
+	// is evidence that a cache is gone, and an amber banner over a cache that
+	// is fine is a worse failure than no banner at all.
+	resp.Cached = true
+	if h.cacheRepo != nil {
+		if last, ok := h.cachedAt(r.Context(), p, id, r.URL.Query().Get("warehouse_id")); ok {
+			resp.Cached = !last.IsZero()
+			if !last.IsZero() {
+				resp.LastCachedAt = last.UTC().Format(time.RFC3339)
+			}
+		}
+	}
+
 	prog, err := h.progress.Get(r.Context(), id)
 	if err != nil {
 		apilog.WithError(err).Warn("schema-index: progress lookup failed; serving status without live counters")
@@ -381,6 +427,68 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// cachedAt answers when this request's subject was last cached under the
+// configuration it is on now, and whether the question could be answered at
+// all.
+//
+// The subject is one datasource: the one `?warehouse_id=` names, or the
+// project's PRIMARY when it names none.
+//
+// The primary, not the newest across all of them. "Is anything cached" is not
+// a fact anybody acts on, and reading it that way is a lie in the direction
+// that matters: a project whose primary has gone cold while a secondary is
+// still warm answers `true` and shows a green banner, and that project's next
+// run FAILS — discoverSchemas and buildDatasourceContext both treat a cold
+// primary as fatal and a cold secondary as a datasource to skip with a
+// warning. So the unscoped answer is the primary's, which is the one that
+// decides whether a run can proceed; each secondary is reported on its own
+// line, by a request that names it.
+//
+// Scoped to the current configuration in both cases. Rows written under a
+// previous warehouse config survive a dataset-list or connection change — the
+// status stays `ready`, nothing deletes them, and the agent's own read, keyed
+// on the config hash, sees none of them. Counting those rows would report a
+// cache discovery cannot use.
+//
+// An id that is not on the project is not an error here. This endpoint is
+// polled, and failing the whole status — the lifecycle view the dashboard has
+// no other source for — over one query parameter would cost more than the
+// parameter is worth. It is reported as unanswerable, which is the
+// no-warning answer.
+func (h *SchemaIndexHandler) cachedAt(ctx context.Context, p *models.Project, projectID, whID string) (time.Time, bool) {
+	// WarehouseByID("") resolves to the project's primary, which is what the
+	// unscoped question means — see the doc comment.
+	wh, ok := p.WarehouseByID(whID)
+	if !ok {
+		if whID != "" {
+			apilog.WithFields(apilog.Fields{
+				"project_id": projectID, "warehouse_id": whID,
+			}).Warn("schema-index: status asked about a warehouse that is not on the project; serving status without the cache state")
+		}
+		// Or: the project has no datasource at all. Nothing can be cached and
+		// nothing is wrong — such a project has never been indexed either, so
+		// its status is not `ready` and the dashboard reads neither field.
+		return time.Time{}, false
+	}
+	id := wh.ID
+	if id == "" {
+		id = models.DefaultWarehouseID
+	}
+
+	last, err := h.cacheRepo.CachedAtForConfigs(ctx, projectID, []database.WarehouseCacheKey{
+		{WarehouseID: id, ConfigHash: wh.CacheHash()},
+	})
+	if err != nil {
+		// Best-effort, like the progress lookup: a status request that fails
+		// outright costs the dashboard its only view of the indexing
+		// lifecycle, and a transient Mongo error is not evidence that a cache
+		// is gone.
+		apilog.WithError(err).Warn("schema-index: cache lookup failed; serving status without the cache state")
+		return time.Time{}, false
+	}
+	return last, true
 }
 
 // SchemaIndexRunView is the wire shape of one durable per-datasource run

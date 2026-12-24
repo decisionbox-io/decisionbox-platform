@@ -97,7 +97,7 @@ func (o *Orchestrator) checkpointRecommendations(ctx context.Context, step *mode
 	err := o.recommendationCheckpointRepo.SaveDraft(ctx, database.RecommendationCheckpointInput{
 		ProjectID:          o.projectID,
 		RunID:              o.runID,
-		Attempt:            o.resume.attemptNumber(),
+		Attempt:            o.resume.AttemptNumber(),
 		ExplorationAttempt: o.explorationSummaryAttempt,
 		Step:               *step,
 		EligibleInsightIDs: eligibleIDs,
@@ -252,7 +252,7 @@ func (o *Orchestrator) checkpointRecommendationVerdict(ctx context.Context, vr m
 	pauseRequested := o.statusReporter != nil && o.statusReporter.Standing(ctx) == standingPauseRequested
 	landed, err := o.recommendationCheckpointRepo.SaveRecVerdict(ctx, database.RecommendationVerdictInput{
 		RunID:            o.runID,
-		Attempt:          o.resume.attemptNumber(),
+		Attempt:          o.resume.AttemptNumber(),
 		RecommendationID: vr.InsightID,
 		Verdict:          vr,
 	})

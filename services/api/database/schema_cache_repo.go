@@ -434,6 +434,56 @@ func (r *SchemaCacheRepository) LastCachedAt(ctx context.Context, projectID stri
 	return doc.CachedAt, nil
 }
 
+// WarehouseCacheKey names one datasource AT one configuration: its id, and the
+// hash of the warehouse config the rows were written under.
+type WarehouseCacheKey struct {
+	WarehouseID string
+	ConfigHash  string
+}
+
+// CachedAtForConfigs returns the most recent cached_at among rows written for
+// any of these (datasource, configuration) pairs, or zero when none exists.
+//
+// The hash is the point. Every other cached_at query here answers "has this
+// project/datasource got rows", and rows written under a PREVIOUS warehouse
+// configuration are still rows: changing a dataset list or a connection moves
+// the config hash and nothing deletes the old entries, while the agent's own
+// read (Find, keyed on project_id + warehouse_hash) sees none of them. So a
+// readiness answer built on the other queries reports a cache that discovery
+// cannot use — which is the class of lie the readiness field exists to stop.
+//
+// One query rather than one per datasource: a project page polls this every
+// two seconds.
+func (r *SchemaCacheRepository) CachedAtForConfigs(ctx context.Context, projectID string, keys []WarehouseCacheKey) (time.Time, error) {
+	if projectID == "" {
+		return time.Time{}, errors.New("projectID is required")
+	}
+	if len(keys) == 0 {
+		return time.Time{}, nil
+	}
+	clauses := make(bson.A, 0, len(keys))
+	for _, k := range keys {
+		clauses = append(clauses, bson.M{
+			"warehouse_id":   schemaCacheWarehouseCond(k.WarehouseID),
+			"warehouse_hash": k.ConfigHash,
+		})
+	}
+	opts := options.FindOne().
+		SetSort(bson.D{{Key: "cached_at", Value: -1}}).
+		SetProjection(bson.M{"cached_at": 1, "_id": 0})
+	var doc struct {
+		CachedAt time.Time `bson:"cached_at"`
+	}
+	err := r.col.FindOne(ctx, bson.M{"project_id": projectID, "$or": clauses}, opts).Decode(&doc)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return time.Time{}, nil
+		}
+		return time.Time{}, fmt.Errorf("schema cache cached at for configs: %w", err)
+	}
+	return doc.CachedAt, nil
+}
+
 // DatasourceCachedAt returns the most recent cached_at for ONE of a project's
 // warehouses (the last time that datasource's catalog was re-discovered), or
 // zero when it has no cached rows. This is the exact cutoff for "which of a

@@ -63,8 +63,15 @@ func (r *ResumeState) explorationComplete() bool {
 	return r != nil && r.Checkpoints.ExplorationComplete()
 }
 
-// attemptNumber is the attempt this run is, 1 when it is not a resume.
-func (r *ResumeState) attemptNumber() int {
+// AttemptNumber is the attempt this run is, 1 when it is not a resume.
+//
+// Exported because the attempt is the fence every write against the run
+// document is filtered on, and agentserver makes one of those writes too — the
+// failure record for an error raised before the orchestrator reaches its own
+// terminal write. One rule in one place: a second copy of "nil or zero means
+// attempt 1" in another package is a fence that can drift out of agreement
+// with this one without anything failing.
+func (r *ResumeState) AttemptNumber() int {
 	if r == nil || r.Attempt <= 0 {
 		return 1
 	}
@@ -162,7 +169,7 @@ func (o *Orchestrator) checkpointStep(ctx context.Context, step models.Explorati
 	err := o.checkpointRepo.SaveStep(ctx, database.CheckpointStepInput{
 		ProjectID: o.projectID,
 		RunID:     o.runID,
-		Attempt:   o.resume.attemptNumber(),
+		Attempt:   o.resume.AttemptNumber(),
 		Step:      step,
 		RowSample: verifier.CheckpointSample(step.QueryResult, o.validationCfg.Bundle),
 		Args:      args,
@@ -316,7 +323,7 @@ func (o *Orchestrator) checkpointExplorationSummary(ctx context.Context, res *ai
 	err := o.checkpointRepo.SaveExplorationSummary(ctx, database.CheckpointSummaryInput{
 		ProjectID: o.projectID,
 		RunID:     o.runID,
-		Attempt:   o.resume.attemptNumber(),
+		Attempt:   o.resume.AttemptNumber(),
 		Summary: models.ExplorationCheckpointSummary{
 			Completed:     res.Completed,
 			CompletionMsg: res.CompletionMsg,
@@ -342,7 +349,7 @@ func (o *Orchestrator) checkpointExplorationSummary(ctx context.Context, res *ai
 	o.keepStepIndex = true
 	// The summary is durable, so areas analysed from here on can be
 	// checkpointed against it. See the doc comment above.
-	o.explorationSummaryAttempt = o.resume.attemptNumber()
+	o.explorationSummaryAttempt = o.resume.AttemptNumber()
 	// Exploration is banked, so a stop is free and saves the operator the
 	// whole analysis phase. Set AFTER explorationSummaryAttempt, so a resume
 	// of this pause restores against the summary rather than re-exploring.
@@ -499,7 +506,7 @@ func (o *Orchestrator) recordAttemptOutcome(ctx context.Context, elapsed time.Du
 	ev := models.RunLifecycleEvent{
 		Status:      models.RunStatusCompleted,
 		At:          time.Now(),
-		Attempt:     o.resume.attemptNumber(),
+		Attempt:     o.resume.AttemptNumber(),
 		LLMProvider: o.llmProvider,
 		LLMModel:    o.llmModel,
 	}
@@ -594,7 +601,7 @@ func (o *Orchestrator) retireOwnResult(ctx context.Context, discoveryID string) 
 }
 
 func (o *Orchestrator) retireSupersededAttempts(ctx context.Context, keepDiscoveryID string) {
-	retireSuperseded(ctx, o.runID, keepDiscoveryID, o.resume.attemptNumber(), retireDeps{
+	retireSuperseded(ctx, o.runID, keepDiscoveryID, o.resume.AttemptNumber(), retireDeps{
 		discoveries:     o.discoveryRepo,
 		logs:            o.discoveryLogRepo,
 		embed:           o.embedIndexStore,
@@ -861,7 +868,7 @@ func (o *Orchestrator) replayLiveFeedForResume(ctx context.Context) {
 	}
 	applog.WithFields(applog.Fields{
 		"run_id":  o.runID,
-		"attempt": o.resume.attemptNumber(),
+		"attempt": o.resume.AttemptNumber(),
 		"steps":   len(steps),
 	}).Info("resume: re-emitted the replayable prefix into this attempt's live feed")
 }
@@ -1095,7 +1102,7 @@ func (o *Orchestrator) pauseAttempt(ctx context.Context, detail string) error {
 	}
 	if !applied {
 		applog.WithFields(applog.Fields{
-			"run_id": o.runID, "attempt": o.resume.attemptNumber(),
+			"run_id": o.runID, "attempt": o.resume.AttemptNumber(),
 		}).Warn("the run was no longer running when this attempt tried to pause it; exiting without claiming anything")
 		return ai.ErrAttemptSuperseded
 	}
@@ -1109,7 +1116,7 @@ func (o *Orchestrator) pauseAttempt(ctx context.Context, detail string) error {
 		Timestamp: time.Now(),
 	})
 	applog.WithFields(applog.Fields{
-		"run_id": o.runID, "attempt": o.resume.attemptNumber(), "detail": detail,
+		"run_id": o.runID, "attempt": o.resume.AttemptNumber(), "detail": detail,
 	}).Info("Discovery run paused at an operator's request; its checkpoints are kept, so it can be resumed")
 	return ai.ErrPauseRequested
 }
