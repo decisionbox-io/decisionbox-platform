@@ -542,19 +542,39 @@ func (h *SchemaIndexHandler) Retry(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": models.SchemaIndexStatusPendingIndexing})
 }
 
-// Reindex forces a full re-index. Works from any status except while a run is
-// already in flight (rejected with 409 — cancel it first) — the Advanced-tab UI
-// uses this to apply config changes that don't auto-reindex (plan §3.3). Drops
-// the Qdrant collection so the worker cannot accidentally resume against stale
-// vectors.
+// Reindex starts a re-index. Works from any status except while a run is
+// already in flight (rejected with 409 — cancel it first); the Advanced-tab UI
+// uses it to apply config changes that don't auto-reindex (plan §3.3).
 //
-// A re-index rebuilds the schema from the warehouse as it is *now*: it
-// drops the schema cache so the worker re-discovers the catalog instead
-// of reusing it. That has two effects — it picks up warehouse schema
-// drift (added/dropped tables and columns the config hash wouldn't
-// catch), and it discards any manual schema-editor edits, which are
-// ephemeral by design; the edit history lets a user re-apply the ones
-// that still make sense.
+// A re-index asks the agent to bring the index up to date with the warehouse as
+// it is *now*. The agent decides what that costs: it reads the structure
+// cheaply and, when nothing has moved and the index is intact, keeps what is
+// there rather than buying 1,400 descriptions and their embeddings again. The
+// run reports which it did.
+//
+// `?force=true` is the operator's override, for the things a structure
+// comparison cannot see — a manual schema edit, a newly added business
+// definition, a description worth regenerating — and for an operator who simply
+// does not believe the comparison.
+//
+// # Why the cleanup is now conditional
+//
+// This handler used to invalidate the whole schema cache and drop the project's
+// Qdrant collection before handing off, which is precisely what made the
+// agent's decision impossible: with the cache and the points gone there is
+// nothing to keep, so every re-index rebuilt by construction rather than by
+// choice. Under `force` it still does exactly that, because that is what the
+// operator is asking for and it keeps the old contract intact — including that
+// a forced re-index DISCARDS manual schema-editor edits, which are ephemeral by
+// design (the edit history lets a user re-apply the ones that still make
+// sense). Without `force` neither happens, and the agent replaces what it
+// rebuilds: Save clears a datasource's cache rows before writing fresh ones,
+// and BuildIndex clears that datasource's points before re-upserting them.
+//
+// Dropping the whole collection was always over-broad for a multi-datasource
+// project — the indexer's own comment says so, since the collection is shared
+// and dropping it wipes every other datasource's vectors — so keeping it under
+// `force` alone is also the narrower behaviour.
 // POST /api/v1/projects/{id}/reindex
 func (h *SchemaIndexHandler) Reindex(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -572,6 +592,8 @@ func (h *SchemaIndexHandler) Reindex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "project not found")
 		return
 	}
+
+	force := reindexForced(r)
 
 	// Refuse while a real indexing run is live on this instance. IsRunning is the
 	// authoritative "a worker is actively running right now" signal (it doesn't
@@ -608,38 +630,65 @@ func (h *SchemaIndexHandler) Reindex(w http.ResponseWriter, r *http.Request) {
 	// by the worker, and immediately retryable — rather than leaving it stuck in
 	// the indexing lock (which only the boot-time stale sweep would reclaim) or
 	// ready with its cache/vectors gone.
-	//
-	// Invalidate the schema cache so the rebuild re-discovers from the warehouse
-	// (a cache hit would reuse the stale catalog and preserve manual edits).
-	// Nil-safe on Qdrant-less builds; idempotent (a no-op when nothing is cached).
-	if h.cacheRepo != nil {
-		if err := h.cacheRepo.Invalidate(r.Context(), id); err != nil {
+	if force {
+		// Invalidate the schema cache so the rebuild re-discovers from the
+		// warehouse. Nil-safe on Qdrant-less builds; idempotent (a no-op when
+		// nothing is cached).
+		if h.cacheRepo != nil {
+			if err := h.cacheRepo.Invalidate(r.Context(), id); err != nil {
+				h.parkNeedsReindex(r.Context(), id)
+				writeError(w, http.StatusInternalServerError, "invalidate cache: "+err.Error())
+				return
+			}
+		}
+
+		// Best-effort collection drop so the next indexing run starts from
+		// a clean slate. Indexer.BuildIndex also clears this datasource's
+		// points, so missing collections here are harmless; we only surface an
+		// error when Qdrant itself is unreachable (which would eventually fail
+		// the worker run anyway — better to fail fast at the API).
+		if h.dropper != nil {
+			if err := h.dropper.DropCollection(r.Context(), id); err != nil {
+				h.parkNeedsReindex(r.Context(), id)
+				writeError(w, http.StatusBadGateway, "drop collection: "+err.Error())
+				return
+			}
+		}
+
+		// Tell the run itself, as well as clearing the ground under it. The
+		// cleanup alone would make the agent rebuild — it would find no points
+		// and no cache — but it would get there by reporting a datasource whose
+		// cache has gone missing, which is a true statement about a state
+		// nobody should read as a fault. Saying "forced" outright is both
+		// honest and the only form a Qdrant-less or cache-less deployment can
+		// rely on. Written while the project is still locked in "indexing", so
+		// no worker can claim the run between here and the hand-off below.
+		if err := h.projects.RequestForcedReindex(r.Context(), id); err != nil {
 			h.parkNeedsReindex(r.Context(), id)
-			writeError(w, http.StatusInternalServerError, "invalidate cache: "+err.Error())
+			writeError(w, http.StatusInternalServerError, "reindex: "+err.Error())
 			return
 		}
 	}
 
-	// Best-effort collection drop so the next indexing run starts from
-	// a clean slate. Indexer.BuildIndex also drops first, so missing
-	// collections here are harmless; we only surface an error when
-	// Qdrant itself is unreachable (which would eventually fail the
-	// worker run anyway — better to fail fast at the API).
-	if h.dropper != nil {
-		if err := h.dropper.DropCollection(r.Context(), id); err != nil {
-			h.parkNeedsReindex(r.Context(), id)
-			writeError(w, http.StatusBadGateway, "drop collection: "+err.Error())
-			return
-		}
-	}
-
-	// Cleanup done — hand the project to the worker to rebuild from scratch.
+	// Hand the project to the worker.
 	if err := h.projects.SetSchemaIndexStatus(r.Context(), id, models.SchemaIndexStatusPendingIndexing, ""); err != nil {
 		h.parkNeedsReindex(r.Context(), id)
 		writeError(w, http.StatusInternalServerError, "reindex: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": models.SchemaIndexStatusPendingIndexing})
+}
+
+// reindexForced reads the ?force= parameter.
+//
+// Anything other than an explicit true is false, including a malformed value: a
+// forced re-index spends real money on a large warehouse, so a typo must not
+// buy one. A query parameter rather than a body because that is how this
+// handler family takes its options (?datasource_id=, ?limit=, ?source=) and
+// because the dashboard's existing call sends no body at all.
+func reindexForced(r *http.Request) bool {
+	v, err := strconv.ParseBool(r.URL.Query().Get("force"))
+	return err == nil && v
 }
 
 // parkNeedsReindex downgrades a project from the "indexing" re-index lock to

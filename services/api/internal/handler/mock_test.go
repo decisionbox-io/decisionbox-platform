@@ -62,6 +62,7 @@ type mockProjectRepo struct {
 	deleteCascadeErr error
 	setStatusErr     error
 	beginReindexErr  error
+	forceErr         error
 	cascadeCalls     []string
 }
 
@@ -298,6 +299,35 @@ func (m *mockProjectRepo) SetSchemaIndexStatus(_ context.Context, id, status, er
 	} else {
 		p.SchemaIndexError = ""
 	}
+	// Mirrors the real repo: a forced-rebuild request is consumed by the run it
+	// was made for, so it is cleared when that run SETTLES and not on the way
+	// into one. pending_indexing and indexing are the two states it has to
+	// survive — /reindex sets it and then moves to pending_indexing, and the
+	// worker claims it into indexing before reading it.
+	switch status {
+	case models.SchemaIndexStatusReady,
+		models.SchemaIndexStatusFailed,
+		models.SchemaIndexStatusCancelled,
+		models.SchemaIndexStatusNeedsReindex:
+		p.SchemaIndexForce = false
+	}
+	return nil
+}
+
+// RequestForcedReindex mirrors the real repo: it marks the project, which is
+// where the worker reads the request from and therefore where the tests assert
+// it.
+func (m *mockProjectRepo) RequestForcedReindex(_ context.Context, id string) error {
+	if m.forceErr != nil {
+		return m.forceErr
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[id]
+	if !ok {
+		return fmt.Errorf("project not found")
+	}
+	p.SchemaIndexForce = true
 	return nil
 }
 

@@ -197,7 +197,17 @@ func (w *Worker) tick(ctx context.Context) {
 		ProjectID: p.ID,
 		RunID:     runID,
 		OnLogLine: onLine,
+		// The operator's forced-rebuild request, made while /reindex held the
+		// project and read here because the claim is the first moment a worker
+		// sees it. It stays on the project until this run settles, so a crashed
+		// forced run that is requeued is still forced — the request has not
+		// been honoured yet.
+		Force: p.SchemaIndexForce,
 	})
+	if p.SchemaIndexForce {
+		apilog.WithField("project_id", p.ID).
+			Info("Schema-index run is forced: it will rebuild every datasource regardless of whether its structure has changed")
+	}
 	// Use a detached context for the status transition — ctx may be
 	// cancelled by Start's return (clean shutdown) and we still want
 	// the final state to make it to Mongo.
