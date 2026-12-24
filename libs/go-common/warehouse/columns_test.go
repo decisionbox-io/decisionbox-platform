@@ -37,10 +37,10 @@ func (w *wrapper) GetTableSchema(ctx context.Context, t string) (*TableSchema, e
 func (w *wrapper) GetTableSchemaInDataset(ctx context.Context, d, t string) (*TableSchema, error) {
 	return w.inner.GetTableSchemaInDataset(ctx, d, t)
 }
-func (w *wrapper) GetDataset() string                   { return w.inner.GetDataset() }
-func (w *wrapper) SQLDialect() string                   { return w.inner.SQLDialect() }
-func (w *wrapper) QuoteRef(parts ...string) string      { return w.inner.QuoteRef(parts...) }
-func (w *wrapper) SQLFixPrompt() string                 { return w.inner.SQLFixPrompt() }
+func (w *wrapper) GetDataset() string                         { return w.inner.GetDataset() }
+func (w *wrapper) SQLDialect() string                         { return w.inner.SQLDialect() }
+func (w *wrapper) QuoteRef(parts ...string) string            { return w.inner.QuoteRef(parts...) }
+func (w *wrapper) SQLFixPrompt() string                       { return w.inner.SQLFixPrompt() }
 func (w *wrapper) ValidateReadOnly(ctx context.Context) error { return w.inner.ValidateReadOnly(ctx) }
 func (w *wrapper) ValidateSQL(ctx context.Context, s string) error {
 	return w.inner.ValidateSQL(ctx, s)
