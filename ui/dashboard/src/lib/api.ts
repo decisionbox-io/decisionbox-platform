@@ -2053,6 +2053,12 @@ export interface TestConnectionResult {
   provider?: string;
   model?: string;
   datasets?: string[];
+  /**
+   * A warehouse test only: whether the account could change data, read from
+   * its own grants ("none", "write", or "unknown" where the source cannot
+   * tell). Absent from an older agent.
+   */
+  write_access?: { access: 'none' | 'write' | 'unknown'; found?: string[] };
 }
 
 // --- Vector Search Types ---

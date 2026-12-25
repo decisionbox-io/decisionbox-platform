@@ -690,13 +690,24 @@ func runTestConnection(cfg *config.Config, projectID, target, warehouseID, layer
 			return fmt.Errorf("warehouse health check failed: %w", err)
 		}
 
+		// Whether the account could change data, from its own grants. A
+		// provider without the capability, or one that cannot read them, says
+		// "unknown"; the test still passes, since it reached the source.
+		access := gowarehouse.AccessReport{Access: gowarehouse.WriteAccessUnknown}
+		inspectCtx, inspectCancel := context.WithTimeout(whCtx, 15*time.Second)
+		if report, err := gowarehouse.InspectWriteAccess(inspectCtx, provider); err == nil {
+			access = report
+		}
+		inspectCancel()
+
 		// Report the datasource we actually health-checked (the one under
 		// test), not the legacy singular Warehouse field — the two diverge on a
 		// real multi-warehouse project where Warehouse is empty/stale.
 		out, err := json.Marshal(map[string]interface{}{
-			"success":  true,
-			"provider": testWH.Provider,
-			"datasets": testWH.GetDatasets(),
+			"success":      true,
+			"provider":     testWH.Provider,
+			"datasets":     testWH.GetDatasets(),
+			"write_access": access,
 		})
 		if err != nil {
 			return fmt.Errorf("failed to marshal result: %w", err)
