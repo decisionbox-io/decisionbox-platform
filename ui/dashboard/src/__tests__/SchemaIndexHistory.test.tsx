@@ -204,3 +204,57 @@ describe('SchemaIndexHistory', () => {
     await waitFor(() => expect(screen.getByText(/Couldn't load indexing status: mongo down/)).toBeInTheDocument());
   });
 });
+
+// ---------------------------------------------------------------------------
+// What a run DID, as opposed to how it ended
+// ---------------------------------------------------------------------------
+//
+// Both questions used to collapse into one answer here: a run that kept the
+// existing index and one that rebuilt it both showed `ready`, the same object
+// count and a timestamp, and the only hint was a zero in the Blurbs column.
+describe('SchemaIndexHistory — reused vs rebuilt', () => {
+  const reusedRun: SchemaIndexRun = {
+    ...readyRun, run_id: 'r3', outcome: 'reused', blurbs_generated: 0,
+  };
+
+  it('says the index was kept, in the status line', async () => {
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [reusedRun] });
+    mount('wh_a', 'Redshift');
+    await waitFor(() =>
+      expect(screen.getByText(/nothing to rebuild — the structure had not changed/i)).toBeInTheDocument());
+  });
+
+  it('says nothing of the sort when the run rebuilt', async () => {
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [{ ...readyRun, outcome: 'rebuilt' as const }],
+    });
+    mount('wh_a', 'Redshift');
+    await waitFor(() => expect(screen.getByText(/42 tables indexed/)).toBeInTheDocument());
+    expect(screen.queryByText(/nothing to rebuild/i)).not.toBeInTheDocument();
+  });
+
+  it('labels each run in the history table', async () => {
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({
+      runs: [reusedRun, { ...readyRun, outcome: 'rebuilt' as const }, olderRun],
+    });
+    mount('wh_a', 'Redshift');
+    fireEvent.click(await screen.findByRole('button', { name: /View history/i }));
+
+    await waitFor(() => expect(screen.getByText('No change')).toBeInTheDocument());
+    expect(screen.getByText('Rebuilt')).toBeInTheDocument();
+    // A failed run did neither, so it gets no result label — "rebuilt" would be
+    // a claim about work that did not finish.
+    const resultCells = screen.getAllByText('—');
+    expect(resultCells.length).toBeGreaterThan(0);
+  });
+
+  // A record written before outcomes existed means rebuilt: that was the only
+  // thing a run could do.
+  it('treats a record with no outcome as a rebuild', async () => {
+    (mockedApi.listSchemaIndexRuns as jest.Mock).mockResolvedValue({ runs: [readyRun] });
+    mount('wh_a', 'Redshift');
+    fireEvent.click(await screen.findByRole('button', { name: /View history/i }));
+    await waitFor(() => expect(screen.getByText('Rebuilt')).toBeInTheDocument());
+    expect(screen.queryByText('No change')).not.toBeInTheDocument();
+  });
+});

@@ -55,6 +55,7 @@ const POLL_MS = 2000;
 const LOG_LIMIT = 300; // recent lines on first open; then since-cursor
 
 const PHASE_LABELS: Record<string, string> = {
+  structure_fingerprint: 'Checking for schema changes',
   listing_tables: 'Listing tables',
   schema_discovery: 'Discovering table schemas',
   describing_tables: 'Generating blurbs',
@@ -207,6 +208,41 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     return Array.from(seen.values());
   }, [runs]);
 
+  // canForce says the override is worth OFFERING, which is when ANY datasource
+  // of the last run kept its index and still has a cache.
+  //
+  // `some`, not `every`. Requiring all of them made the override permanently
+  // unreachable for a realistic project: a primary whose index is reused beside
+  // a secondary that consistently rebuilds — because it has a table nothing can
+  // describe, say — still reaches `ready`, and ordinary re-indexing goes on
+  // keeping the primary. An operator could then never regenerate the primary's
+  // descriptions or pick up a new business definition from the dashboard at
+  // all. Forcing rebuilds the whole project, which the dialog says.
+  //
+  // It gates a SECOND button beside the ordinary one, not a change of what the
+  // ordinary one does. Flipping a single button to the override would leave an
+  // operator checking for drift a week later with no cheap way to ask.
+  //
+  // A datasource whose cached schema has gone SINCE its run does not count
+  // towards it: that one rebuilds on the next ordinary re-index whatever its
+  // last run did, so it is not something to force past — and the panel is
+  // simultaneously telling the operator to re-index. Both cache signals are
+  // read, because they do not overlap: `projectCached` is the PRIMARY's, and
+  // the per-datasource map is deliberately emptied while it is false (the
+  // banner speaks for the project then), so reading the map alone would miss
+  // exactly the case the banner is about.
+  const canForce = useMemo(
+    () =>
+      projectCached !== false &&
+      latestByDatasource.some(
+        (r) =>
+          r.status === 'ready' &&
+          r.outcome === 'reused' &&
+          cachedByDatasource[r.datasource_id] !== false,
+      ),
+    [projectCached, latestByDatasource, cachedByDatasource],
+  );
+
   // Sync showLogs when the settings page flips the localStorage key.
   // Uses a storage event + a focus refetch so both same-tab and
   // cross-tab updates show up without a hard reload.
@@ -305,25 +341,47 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     }
   };
 
-  const handleReindex = async () => {
-    // Warn if there are manual schema edits: a re-index re-discovers the schema
-    // from the warehouse, so every manual edit (blurb, keywords, removed
-    // columns, deleted tables) is discarded. Best-effort — a failed count must
-    // not block the re-index.
+  const handleReindex = async (force = false) => {
+    // Two different actions behind one button, and the dialog has to describe
+    // the one that will actually happen.
+    //
+    // An ordinary re-index asks the agent to bring the index up to date: it
+    // reads the structure cheaply and, when nothing has moved, keeps what is
+    // there. So it does NOT drop the index, does not necessarily spend tokens,
+    // and does not necessarily discard manual edits — promising all three would
+    // be wrong in exactly the case that is now the common one.
+    //
+    // "Re-index anyway" forces a rebuild, and there the old wording is the
+    // accurate one: the index is dropped, the tokens are spent, and every
+    // manual edit goes.
+    // Manual schema edits are discarded by any REBUILD, so the warning belongs
+    // on both branches — an ordinary re-index is not a promise that nothing
+    // will change. Deleting a table in the schema editor removes its cache row,
+    // which is itself enough to make the next ordinary run rebuild (and restore
+    // that table), so the case where the ordinary dialog would be wrong is not
+    // hypothetical. Best-effort: a failed count must not block the re-index.
     let warn = '';
     try {
       const { since_last_index: n } = await api.listSchemaEdits(projectId);
       if (n > 0) {
-        warn = `\n\nHeads up: you have ${n} manual schema edit${n === 1 ? '' : 's'} since the last index. Re-indexing re-discovers the schema from the warehouse, so all of them will be discarded. Review them in the schema editor first — they're saved in the edit history so you can re-apply.`;
+        const edits = `${n} manual schema edit${n === 1 ? '' : 's'}`;
+        warn = force
+          ? `\n\nHeads up: you have ${edits} since the last index. This re-discovers the schema from the warehouse, so all of them will be discarded. Review them in the schema editor first — they're saved in the edit history so you can re-apply.`
+          : `\n\nHeads up: you have ${edits} since the last index. They are kept if the index is reused, but discarded if a rebuild turns out to be needed — and deleting a table in the schema editor is itself enough to require one. They're saved in the edit history so you can re-apply.`;
       }
     } catch { /* proceed without the warning if the count can't be fetched */ }
-    if (!confirm(`Re-index schema? Drops the current index and rebuilds from scratch. Costs time + LLM tokens.${warn}`)) {
+
+    if (force) {
+      if (!confirm(`Rebuild the schema index anyway? The last run found no change and kept the existing index. This drops it and rebuilds from scratch, which costs time + LLM tokens.${warn}`)) {
+        return;
+      }
+    } else if (!confirm(`Re-index schema? The warehouse is checked for structural changes first, and the existing index is kept when it is still correct — but that is not guaranteed: a rebuild also happens when the index was never recorded (including the first re-index after an upgrade), when a model has changed, or when part of the index is missing. A rebuild costs time + LLM tokens.${warn}`)) {
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      await api.reindexSchema(projectId);
+      await api.reindexSchema(projectId, force);
       reenterPending();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -415,7 +473,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
           <Button size="xs" leftSection={<IconRotateClockwise size={14} />} onClick={handleRetry} loading={busy}>
             Retry indexing
           </Button>
-          <Button size="xs" variant="subtle" onClick={handleReindex} loading={busy}>
+          <Button size="xs" variant="subtle" onClick={() => handleReindex(true)} loading={busy}>
             Reset + rebuild
           </Button>
         </Group>
@@ -423,16 +481,28 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     }
     if (status.status === '') {
       return (
-        <Button size="xs" leftSection={<IconRotateClockwise size={14} />} onClick={handleReindex} loading={busy}>
+        <Button size="xs" leftSection={<IconRotateClockwise size={14} />} onClick={() => handleReindex(false)} loading={busy}>
           Build schema index
         </Button>
       );
     }
     if (status.status === 'ready') {
       return (
-        <Button size="xs" variant="subtle" leftSection={<IconRefresh size={14} />} onClick={handleReindex} loading={busy}>
-          Re-index
-        </Button>
+        <Group gap="xs">
+          {/* The ordinary action stays, always. Flipping the single button to
+              the override after a reused run would leave an operator checking
+              for drift a week later with no cheap way to ask: every press would
+              force a full rebuild and discard their manual edits. The override
+              is offered beside it, not instead of it. */}
+          <Button size="xs" variant="subtle" leftSection={<IconRefresh size={14} />} onClick={() => handleReindex(false)} loading={busy}>
+            Re-index
+          </Button>
+          {canForce && (
+            <Button size="xs" variant="subtle" color="orange" onClick={() => handleReindex(true)} loading={busy}>
+              Re-index anyway
+            </Button>
+          )}
+        </Group>
       );
     }
     if (status.status === 'indexing' || status.status === 'pending_indexing') {
@@ -456,7 +526,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     if (status.status === 'cancelled') {
       return (
         <Group gap="xs">
-          <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={handleReindex} loading={busy}>
+          <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={() => handleReindex(false)} loading={busy}>
             Re-index
           </Button>
         </Group>
@@ -465,7 +535,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     if (status.status === 'needs_reindex') {
       return (
         <Group gap="xs">
-          <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={handleReindex} loading={busy}>
+          <Button size="xs" leftSection={<IconRefresh size={14} />} onClick={() => handleReindex(false)} loading={busy}>
             Re-index now
           </Button>
         </Group>
@@ -535,6 +605,16 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
                       : rowCacheGone
                         ? 'no usable cached schema — re-index to rebuild it'
                         : `${run.objects_indexed} ${objectNoun(run.kind)}`}
+                    {/* A reused index and a rebuilt one are otherwise identical
+                        here — same green check, same object count, same
+                        timestamp — so without this the operator cannot tell
+                        that pressing Re-index did nothing, and would not know
+                        to reach for "Re-index anyway".
+                        Only on the healthy branch: a datasource whose cache has
+                        gone is about to be rebuilt whatever its last run did,
+                        and that line already says to re-index — "no change"
+                        beside it would contradict it. */}
+                    {run.status === 'ready' && !rowCacheGone && run.outcome === 'reused' ? ' · no change' : ''}
                     {run.finished_at && !(run.status === 'ready' && rowCacheGone)
                       ? ` · ${new Date(run.finished_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
                       : ''}

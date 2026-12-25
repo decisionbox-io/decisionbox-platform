@@ -514,6 +514,13 @@ var projectChildCollections = []string{
 	"discovery_ledger_tasks",
 	"discovery_ledger_learnings",
 	"discovery_pack_proposals",
+	// The structure each datasource's index was built from, and the record of
+	// every change detected in it. Neither carries a TTL — the fingerprint
+	// deliberately outlives the cache it describes, and the change records are
+	// the durable evidence a review reads — so the project delete is the only
+	// thing that reclaims either.
+	"project_schema_fingerprints",
+	"project_schema_changes",
 }
 
 // DeleteCascade removes every Mongo row owned by a project, then the
@@ -678,6 +685,36 @@ func (r *ProjectRepository) EnsureIndexes(ctx context.Context) error {
 // (safe to requeue to pending_indexing). Not surfaced on the API.
 const schemaReindexCleanupField = "schema_reindex_cleanup"
 
+// schemaIndexForceField is the transient marker a /reindex sets when the
+// operator asked for a rebuild regardless of whether anything has changed. The
+// worker reads it when it claims the run and the run's terminal transition
+// clears it. See models.Project.SchemaIndexForce for why it lives here.
+const schemaIndexForceField = "schema_index_force"
+
+// RequestForcedReindex marks the project's next index run as forced.
+//
+// Called by /reindex while it holds the project in the "indexing" cleanup lock,
+// so no worker can claim the run between this write and the hand-off. Separate
+// from SetSchemaIndexStatus because it is not a lifecycle transition: the
+// status moves to pending_indexing either way, and this says something about
+// the run that is about to start rather than about where the project is.
+func (r *ProjectRepository) RequestForcedReindex(ctx context.Context, id string) error {
+	oid, err := primitive.ObjectIDFromHex(id)
+	if err != nil {
+		return fmt.Errorf("invalid project id %q: %w", id, err)
+	}
+	res, err := r.col.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{
+		"$set": bson.M{schemaIndexForceField: true, "updated_at": time.Now().UTC()},
+	})
+	if err != nil {
+		return fmt.Errorf("request forced reindex: %w", err)
+	}
+	if res.MatchedCount == 0 {
+		return fmt.Errorf("project not found")
+	}
+	return nil
+}
+
 func (r *ProjectRepository) SetSchemaIndexStatus(ctx context.Context, id, status, errMsg string) error {
 	if !isValidSchemaIndexStatus(status) {
 		return fmt.Errorf("invalid schema_index_status: %q", status)
@@ -713,6 +750,23 @@ func (r *ProjectRepository) SetSchemaIndexStatus(ctx context.Context, id, status
 		// Entering a non-failed state → clear any prior error message so the
 		// UI doesn't show a stale banner.
 		unset["schema_index_error"] = ""
+	}
+	// A forced-rebuild request is consumed by the run it was made for, so it is
+	// cleared when that run SETTLES and not on the way into one.
+	//
+	// pending_indexing and indexing are the two states a request has to
+	// survive: /reindex sets the marker and then moves the project to
+	// pending_indexing, and the worker claims it into indexing before reading
+	// it. Clearing on either would drop the request between being made and
+	// being read. needs_reindex settles it too — the cleanup failed and the
+	// run never started, so the operator is being asked to press the button
+	// again and will make the request again with it.
+	switch status {
+	case models.SchemaIndexStatusReady,
+		models.SchemaIndexStatusFailed,
+		models.SchemaIndexStatusCancelled,
+		models.SchemaIndexStatusNeedsReindex:
+		unset[schemaIndexForceField] = ""
 	}
 	update["$unset"] = unset
 
@@ -856,6 +910,10 @@ func (r *ProjectRepository) ClaimNextPendingIndex(ctx context.Context) (*models.
 		// Clear the error and (defensively) the re-index cleanup marker: this
 		// "indexing" row is a genuine worker run, so the stale sweep must requeue
 		// it, not park it.
+		//
+		// The forced-rebuild marker is deliberately NOT cleared here: this is
+		// the read that consumes it, and the returned document is where the
+		// worker finds it. It is cleared when the run settles.
 		"$unset": bson.M{"schema_index_error": "", schemaReindexCleanupField: ""},
 	}
 	opts := options.FindOneAndUpdate().

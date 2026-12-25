@@ -19,6 +19,24 @@ const (
 	SchemaIndexPhaseSchemaDiscovery  = "schema_discovery" // per-table columns + samples (the longest leg on big warehouses)
 	SchemaIndexPhaseDescribingTables = "describing_tables"
 	SchemaIndexPhaseEmbedding        = "embedding"
+	// SchemaIndexPhaseStructureFingerprint is the cheap structural read a run
+	// takes before deciding whether it has anything to rebuild. Seconds, not
+	// minutes — reported separately so the cost of deciding is visible beside
+	// the cost of the rebuild it avoids.
+	SchemaIndexPhaseStructureFingerprint = "structure_fingerprint"
+)
+
+// What an index run did. Stamped on SchemaIndexRun.Outcome.
+//
+// An absent value means Rebuilt: every run recorded before this existed
+// rebuilt, because that was the only thing a run could do.
+const (
+	// SchemaIndexOutcomeRebuilt: the index was rebuilt from the source.
+	SchemaIndexOutcomeRebuilt = "rebuilt"
+	// SchemaIndexOutcomeReused: the structure had not changed and the existing
+	// index was kept — no descriptions written, no vectors computed, no tokens
+	// spent.
+	SchemaIndexOutcomeReused = "reused"
 )
 
 // SchemaIndexRunKindTables is the object kind stamped on a run record for a
@@ -44,8 +62,14 @@ type SchemaIndexRun struct {
 	PhaseDurations  map[string]int64 `bson:"phase_durations,omitempty" json:"phase_durations,omitempty"`
 	TokensIn        int              `bson:"tokens_in,omitempty" json:"tokens_in,omitempty"`
 	TokensOut       int              `bson:"tokens_out,omitempty" json:"tokens_out,omitempty"`
-	StartedAt       time.Time        `bson:"started_at" json:"started_at"`
-	FinishedAt      time.Time        `bson:"finished_at" json:"finished_at"`
+	// Outcome is whether this run rebuilt the index or reused what was
+	// already there (SchemaIndexOutcome*), and Reason is the word for why.
+	// Empty on every record written before the two existed, which means
+	// rebuilt — that was the only thing a run could do.
+	Outcome    string    `bson:"outcome,omitempty" json:"outcome,omitempty"`
+	Reason     string    `bson:"reason,omitempty" json:"reason,omitempty"`
+	StartedAt  time.Time `bson:"started_at" json:"started_at"`
+	FinishedAt time.Time `bson:"finished_at" json:"finished_at"`
 }
 
 // BlurbLLMConfig picks the LLM used to generate per-table natural-language

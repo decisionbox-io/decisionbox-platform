@@ -437,6 +437,21 @@ jobs:
           mkdir -p "$COV"
           cd providers/secrets/mongodb && go test -tags=integration -count=1 -timeout=5m -coverprofile="$COV/secrets-mongodb-integ.txt" ./...
 
+      - name: PostgreSQL provider integration tests
+        # The agreement test: the bulk column read must return EXACTLY what the
+        # per-table read returns. A disagreement there is not a cosmetic
+        # difference — a caller comparing a bulk read against a structure
+        # recorded from the per-table path would report a change that never
+        # stops being a change, so the datasource rebuilds its whole index on
+        # every run with no error anywhere. The guard is cheap, the container
+        # class is already used by this job, and the failure it prevents is
+        # silent.
+        if: ${{ !cancelled() }}
+        run: |
+          COV="${GITHUB_WORKSPACE}/coverage"
+          mkdir -p "$COV"
+          cd providers/warehouse/postgres && go test -tags=integration_postgres -count=1 -timeout=10m -coverprofile="$COV/postgres-integ.txt" ./...
+
       - name: Merge integration coverage profiles
         run: |
           echo "mode: set" > coverage/coverage.txt

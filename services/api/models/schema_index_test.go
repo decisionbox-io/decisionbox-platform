@@ -24,11 +24,26 @@ func TestSchemaIndexStatusConstants(t *testing.T) {
 	}
 }
 
+func TestSchemaIndexOutcomeConstants(t *testing.T) {
+	cases := map[string]string{
+		SchemaIndexOutcomeRebuilt: "rebuilt",
+		SchemaIndexOutcomeReused:  "reused",
+	}
+	for got, want := range cases {
+		if got != want {
+			t.Errorf("outcome constant = %q, want %q", got, want)
+		}
+	}
+}
+
 func TestSchemaIndexPhaseConstants(t *testing.T) {
 	cases := map[string]string{
 		SchemaIndexPhaseListingTables:    "listing_tables",
 		SchemaIndexPhaseDescribingTables: "describing_tables",
 		SchemaIndexPhaseEmbedding:        "embedding",
+		// The two services read and write the same documents, so a phase name
+		// that drifted between them would silently stop matching.
+		SchemaIndexPhaseStructureFingerprint: "structure_fingerprint",
 	}
 	for got, want := range cases {
 		if got != want {
@@ -150,12 +165,12 @@ func TestSchemaIndexProgress_OmitEmptyRunID(t *testing.T) {
 func TestProject_SchemaIndexFields_RoundTrip(t *testing.T) {
 	now := time.Now().Truncate(time.Millisecond)
 	original := Project{
-		ID:                "proj-1",
-		Name:              "t",
-		Domain:            "gaming",
-		Category:          "match3",
-		SchemaIndexStatus: SchemaIndexStatusReady,
-		SchemaIndexError:  "",
+		ID:                   "proj-1",
+		Name:                 "t",
+		Domain:               "gaming",
+		Category:             "match3",
+		SchemaIndexStatus:    SchemaIndexStatusReady,
+		SchemaIndexError:     "",
 		SchemaIndexUpdatedAt: &now,
 		BlurbLLM: &BlurbLLMConfig{
 			Provider: "bedrock",

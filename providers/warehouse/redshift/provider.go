@@ -298,8 +298,10 @@ func (p *RedshiftProvider) ListTablesInDataset(ctx context.Context, dataset stri
 		}
 		for _, t := range page.Tables {
 			name := aws.ToString(t.Name)
-			// Skip system tables
-			if !strings.HasPrefix(name, "pg_") && !strings.HasPrefix(name, "stl_") && !strings.HasPrefix(name, "svv_") {
+			// Skip system tables. Shared with ListColumns, which must drop
+			// exactly the same names or the bulk and per-table reads of this
+			// schema disagree permanently.
+			if !isRedshiftCatalogTable(name) {
 				tables = append(tables, name)
 			}
 		}

@@ -186,6 +186,9 @@ func (r *SubprocessRunner) RunIndexSchema(ctx context.Context, opts IndexSchemaO
 	if opts.RunID != "" {
 		args = append(args, "--run-id", opts.RunID)
 	}
+	if opts.Force {
+		args = append(args, "--force")
+	}
 
 	cmd := exec.CommandContext(ctx, "decisionbox-agent", args...) //nolint:gosec // controlled binary name
 	cmd.Env = append(os.Environ(),

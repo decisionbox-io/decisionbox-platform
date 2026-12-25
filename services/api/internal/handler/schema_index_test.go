@@ -125,6 +125,20 @@ func makeHandlerWithProject(t *testing.T, p *models.Project) (*SchemaIndexHandle
 	return h, projRepo, prog, drop
 }
 
+// makeReindexHandler wires both halves of the cleanup — the cache invalidator
+// and the collection dropper — so a test can observe whether either ran.
+func makeReindexHandler(t *testing.T, p *models.Project) (*SchemaIndexHandler, *mockProjectRepo, *mockCacheInvalidator, *mockDropper) {
+	t.Helper()
+	projRepo := newMockProjectRepo()
+	if err := projRepo.Create(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	cache := &mockCacheInvalidator{}
+	drop := &mockDropper{}
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), drop, nil, nil, cache, nil)
+	return h, projRepo, cache, drop
+}
+
 func newReq(method, url, projectID string, body string) *http.Request {
 	r := httptest.NewRequest(method, url, strings.NewReader(body))
 	r.SetPathValue("id", projectID)
@@ -577,21 +591,95 @@ func TestSchemaIndex_Retry_MissingProject(t *testing.T) {
 
 // --- Reindex ---
 
-func TestSchemaIndex_Reindex_FromReady_DropsAndTransitions(t *testing.T) {
+// An ordinary re-index hands the project to the worker WITHOUT wiping the index
+// first.
+//
+// This is the change that makes the agent's decision possible at all: with the
+// cache and the points already gone there is nothing to keep, so every
+// re-index would rebuild by construction rather than by choice. The agent
+// replaces what it rebuilds — a save clears a datasource's cache rows before
+// writing fresh ones, and the build clears that datasource's points before
+// re-upserting them — so nothing is left stale by not wiping here.
+func TestSchemaIndex_Reindex_FromReady_HandsOffWithoutWipingTheIndex(t *testing.T) {
 	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3", SchemaIndexStatus: models.SchemaIndexStatusReady}
-	h, proj, _, drop := makeHandlerWithProject(t, p)
+	h, proj, cache, drop := makeReindexHandler(t, p)
 
 	w := httptest.NewRecorder()
 	h.Reindex(w, newReq("POST", "/reindex", p.ID, ""))
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("status = %d", w.Code)
 	}
-	if len(drop.calls) != 1 || drop.calls[0] != p.ID {
-		t.Errorf("DropCollection called with %v", drop.calls)
+	if len(drop.calls) != 0 {
+		t.Errorf("an ordinary re-index must not drop the project's collection: %v", drop.calls)
+	}
+	if len(cache.called) != 0 {
+		t.Errorf("an ordinary re-index must not invalidate the schema cache: %d calls", len(cache.called))
 	}
 	got, _ := proj.GetByID(context.Background(), p.ID)
 	if got.SchemaIndexStatus != "pending_indexing" {
 		t.Errorf("status = %q", got.SchemaIndexStatus)
+	}
+	if got.SchemaIndexForce {
+		t.Error("an ordinary re-index must not mark the run forced")
+	}
+}
+
+// force=true keeps the old contract exactly: wipe the cache, drop the
+// collection, and tell the run it is forced.
+func TestSchemaIndex_Reindex_ForceWipesAndMarks(t *testing.T) {
+	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3", SchemaIndexStatus: models.SchemaIndexStatusReady}
+	h, proj, cache, drop := makeReindexHandler(t, p)
+
+	w := httptest.NewRecorder()
+	h.Reindex(w, newReq("POST", "/reindex?force=true", p.ID, ""))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if len(drop.calls) != 1 || drop.calls[0] != p.ID {
+		t.Errorf("DropCollection called with %v", drop.calls)
+	}
+	if len(cache.called) != 1 {
+		t.Errorf("the schema cache must be invalidated: %d calls", len(cache.called))
+	}
+	got, _ := proj.GetByID(context.Background(), p.ID)
+	if !got.SchemaIndexForce {
+		t.Error("the run must be marked forced: the cleanup alone would make the agent rebuild, but it would get there by reporting a cache that has gone missing — and a deployment with no Qdrant and no cache repo has no cleanup to rely on")
+	}
+	if got.SchemaIndexStatus != "pending_indexing" {
+		t.Errorf("status = %q", got.SchemaIndexStatus)
+	}
+}
+
+// Anything other than an explicit true is not a force. A forced re-index spends
+// real money on a large warehouse, so a typo must not buy one.
+func TestSchemaIndex_Reindex_ForceParsing(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		want  bool
+	}{
+		{"", false},
+		{"?force=true", true},
+		{"?force=1", true},
+		{"?force=false", false},
+		{"?force=0", false},
+		{"?force=", false},
+		{"?force=yes", false},
+		{"?force=TRUE", true},
+		{"?force=True", true},
+		{"?force=t", true},
+		{"?forced=true", false},
+	} {
+		p := &models.Project{Name: "t", Domain: "gaming", Category: "match3"}
+		h, proj, _, _ := makeHandlerWithProject(t, p)
+		w := httptest.NewRecorder()
+		h.Reindex(w, newReq("POST", "/reindex"+tc.query, p.ID, ""))
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("%q: status = %d", tc.query, w.Code)
+		}
+		got, _ := proj.GetByID(context.Background(), p.ID)
+		if got.SchemaIndexForce != tc.want {
+			t.Errorf("%q: forced = %v, want %v", tc.query, got.SchemaIndexForce, tc.want)
+		}
 	}
 }
 
@@ -610,13 +698,15 @@ func TestSchemaIndex_Reindex_FromFailed_Allowed(t *testing.T) {
 	}
 }
 
+// Only a FORCED re-index drops the collection, so only a forced one can fail on
+// the dropper.
 func TestSchemaIndex_Reindex_DropperErrorPropagated(t *testing.T) {
 	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3"}
 	h, proj, _, drop := makeHandlerWithProject(t, p)
 	drop.err = errors.New("qdrant down")
 
 	w := httptest.NewRecorder()
-	h.Reindex(w, newReq("POST", "/reindex", p.ID, ""))
+	h.Reindex(w, newReq("POST", "/reindex?force=true", p.ID, ""))
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", w.Code)
 	}
@@ -716,7 +806,9 @@ func TestSchemaIndex_Reindex_StaleIndexing_Recovers(t *testing.T) {
 	h := NewSchemaIndexHandler(projRepo, newMockProgress(), drop, nil, canceller, ci, nil)
 
 	w := httptest.NewRecorder()
-	h.Reindex(w, newReq("POST", "/reindex", p.ID, ""))
+	// Forced, so the cleanup it reclaims the lock to perform actually runs —
+	// the lock, not the cleanup, is what this pins.
+	h.Reindex(w, newReq("POST", "/reindex?force=true", p.ID, ""))
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want 202 (stale indexing should be reclaimable), body=%s", w.Code, w.Body.String())
 	}
@@ -762,7 +854,7 @@ func TestSchemaIndex_Reindex_InvalidatesCache(t *testing.T) {
 	h := NewSchemaIndexHandler(projRepo, newMockProgress(), drop, nil, nil, ci, nil)
 
 	w := httptest.NewRecorder()
-	h.Reindex(w, newReq("POST", "/reindex", p.ID, ""))
+	h.Reindex(w, newReq("POST", "/reindex?force=true", p.ID, ""))
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 	}
@@ -789,7 +881,7 @@ func TestSchemaIndex_Reindex_CacheInvalidateError_500(t *testing.T) {
 	h := NewSchemaIndexHandler(projRepo, newMockProgress(), drop, nil, nil, ci, nil)
 
 	w := httptest.NewRecorder()
-	h.Reindex(w, newReq("POST", "/reindex", p.ID, ""))
+	h.Reindex(w, newReq("POST", "/reindex?force=true", p.ID, ""))
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", w.Code)
 	}
@@ -2739,5 +2831,129 @@ func TestAgentTableLister_ErrorsWrapAClass(t *testing.T) {
 	})
 	if _, err := empty.ListWarehouseTables(context.Background(), "p1", ""); !errors.Is(err, ErrListingNoResult) {
 		t.Errorf("err = %v, want ErrListingNoResult", err)
+	}
+}
+
+// A forced request survives the hand-off and is cleared only when the run it
+// was made for SETTLES — not on the way into one.
+//
+// The marker lives on the project because that is the only channel between this
+// handler and the worker: the handler hands off by setting pending_indexing and
+// the worker claims the run later, so a request made here has nowhere else to
+// wait. Clearing it on pending_indexing or indexing would drop it between being
+// made and being read.
+func TestSchemaIndex_Reindex_ForceSurvivesTheHandoffAndClearsOnSettle(t *testing.T) {
+	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3", SchemaIndexStatus: models.SchemaIndexStatusReady}
+	h, proj, _, _ := makeReindexHandler(t, p)
+
+	w := httptest.NewRecorder()
+	h.Reindex(w, newReq("POST", "/reindex?force=true", p.ID, ""))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d", w.Code)
+	}
+
+	// Handed off: still forced, because the worker has not read it yet.
+	got, _ := proj.GetByID(context.Background(), p.ID)
+	if got.SchemaIndexStatus != models.SchemaIndexStatusPendingIndexing || !got.SchemaIndexForce {
+		t.Fatalf("after hand-off: status %q forced %v — the request must survive to the claim", got.SchemaIndexStatus, got.SchemaIndexForce)
+	}
+
+	// Claimed into the run: still forced, because this is the read that
+	// consumes it.
+	if err := proj.SetSchemaIndexStatus(context.Background(), p.ID, models.SchemaIndexStatusIndexing, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = proj.GetByID(context.Background(), p.ID)
+	if !got.SchemaIndexForce {
+		t.Fatal("the request must survive the transition into the run that reads it")
+	}
+
+	// Settled: cleared, so the next ordinary re-index is not silently forced.
+	if err := proj.SetSchemaIndexStatus(context.Background(), p.ID, models.SchemaIndexStatusReady, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = proj.GetByID(context.Background(), p.ID)
+	if got.SchemaIndexForce {
+		t.Fatal("a settled run must clear the request, or every later re-index would be forced too")
+	}
+}
+
+// A deployment with neither a cache repo nor a dropper — a Qdrant-less build —
+// still honours force. The cleanup is not what makes a forced run rebuild; the
+// marker is.
+func TestSchemaIndex_Reindex_ForceWorksWithoutAnyCleanupWired(t *testing.T) {
+	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3"}
+	projRepo := newMockProjectRepo()
+	_ = projRepo.Create(context.Background(), p)
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, nil, nil)
+
+	w := httptest.NewRecorder()
+	h.Reindex(w, newReq("POST", "/reindex?force=true", p.ID, ""))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("status = %d", w.Code)
+	}
+	got, _ := projRepo.GetByID(context.Background(), p.ID)
+	if !got.SchemaIndexForce {
+		t.Fatal("force must reach the run even where there is no cleanup to perform")
+	}
+}
+
+// The runs endpoint must carry every field the dashboard branches on.
+//
+// `SchemaIndexRunView` is a hand-maintained wire shape beside the stored
+// record, so a field added to the record and not to the view is a feature that
+// exists everywhere except where anyone can see it — which is what happened:
+// `outcome` never reached the dashboard, so a reused run rendered as a rebuild
+// and the forced-rebuild control could never appear. The dashboard's own tests
+// could not catch it, because they mock the API client.
+func TestSchemaIndex_ListRuns_CarriesOutcomeAndReason(t *testing.T) {
+	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3", SchemaIndexStatus: models.SchemaIndexStatusReady}
+	projRepo := newMockProjectRepo()
+	_ = projRepo.Create(context.Background(), p)
+	runs := &mockRunLister{runs: []models.SchemaIndexRun{{
+		ProjectID: p.ID, DatasourceID: "wh_a", RunID: "r1", Kind: "tables",
+		ObjectsIndexed: 1416, BlurbsGenerated: 0,
+		Status:  models.SchemaIndexStatusReady,
+		Outcome: models.SchemaIndexOutcomeReused,
+		Reason:  "unchanged",
+		PhaseDurations: map[string]int64{
+			models.SchemaIndexPhaseStructureFingerprint: 410,
+		},
+		StartedAt: time.Now().Add(-time.Minute), FinishedAt: time.Now(),
+	}}}
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, nil, runs)
+
+	w := httptest.NewRecorder()
+	h.ListRuns(w, newReq("GET", "/schema-index/runs", p.ID, ""))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	body := w.Body.String()
+	for _, want := range []string{`"outcome":"reused"`, `"reason":"unchanged"`, `"structure_fingerprint":410`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("response is missing %s — the dashboard branches on it\n%s", want, body)
+		}
+	}
+}
+
+// A rebuilt run says so rather than saying nothing, so the dashboard does not
+// have to read an absent field as a rebuild on the current path as well as the
+// legacy one.
+func TestSchemaIndex_ListRuns_RebuiltOutcomeSurvivesToo(t *testing.T) {
+	p := &models.Project{Name: "t", Domain: "gaming", Category: "match3", SchemaIndexStatus: models.SchemaIndexStatusReady}
+	projRepo := newMockProjectRepo()
+	_ = projRepo.Create(context.Background(), p)
+	runs := &mockRunLister{runs: []models.SchemaIndexRun{{
+		ProjectID: p.ID, DatasourceID: "wh_a", RunID: "r1", Kind: "tables",
+		Status: models.SchemaIndexStatusReady, Outcome: models.SchemaIndexOutcomeRebuilt,
+		Reason: "structure_changed", StartedAt: time.Now(), FinishedAt: time.Now(),
+	}}}
+	h := NewSchemaIndexHandler(projRepo, newMockProgress(), nil, nil, nil, nil, runs)
+
+	w := httptest.NewRecorder()
+	h.ListRuns(w, newReq("GET", "/schema-index/runs", p.ID, ""))
+	if !strings.Contains(w.Body.String(), `"outcome":"rebuilt"`) {
+		t.Errorf("response is missing the rebuilt outcome:\n%s", w.Body.String())
 	}
 }

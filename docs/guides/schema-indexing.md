@@ -86,7 +86,9 @@ The indexed schema is stored in `project_schema_cache` and is **not** on a fixed
 
 What is reclaimed is the cache of a project nobody uses. `SCHEMA_CACHE_IDLE_RETENTION` (default `720h`, i.e. 30 days) is how long one survives with nothing asking anything of it; after that MongoDB removes its rows and the project needs a re-index before it can run again. Set it on the **API**, which owns the index — a change takes effect at its next start.
 
-Note that nothing here notices a warehouse whose **physical** schema drifted while its config stayed the same: added columns and new tables reach the index at the next re-index and not before. That is what the [staleness nudge](#triggering-a-re-index) and the manual re-index are for.
+MongoDB removes those rows one at a time, so an interrupted sweep can leave part of a datasource behind. A re-index notices: it compares the cached table keys against the structure the index was built from and rebuilds rather than keeping a partial cache, naming the missing keys in the log.
+
+Note that nothing here notices a warehouse whose **physical** schema drifted while its config stayed the same: added columns and new tables reach the index at the next re-index and not before. That is what the [staleness nudge](#triggering-a-re-index) and the manual re-index are for — and a re-index now compares the structure rather than assuming it moved, so pressing it on an unchanged warehouse costs nothing (see [What a re-index costs](#what-a-re-index-costs-and-when-it-costs-nothing)).
 
 ## Triggering a re-index
 
@@ -102,8 +104,12 @@ tweaking config. The dashboard surfaces a "schema may be stale"
 nudge after edits that plausibly invalidate the index.
 
 ```bash
-# Re-index a specific project (drops and rebuilds).
+# Re-index a specific project. The agent checks for structural changes first
+# and keeps the existing index when there are none.
 curl -X POST http://localhost:8080/api/v1/projects/{id}/reindex
+
+# Rebuild regardless of whether anything changed (see "What a re-index costs").
+curl -X POST "http://localhost:8080/api/v1/projects/{id}/reindex?force=true"
 
 # Retry after a failure (only valid from `failed`).
 curl -X POST http://localhost:8080/api/v1/projects/{id}/schema-index/retry
@@ -141,6 +147,66 @@ It says "no cached schema matches the current configuration", not "the cache was
 
 On a multi-warehouse project the banner therefore tracks the **primary** — the one whose absence stops a run — and each secondary is reported on **its own line in the panel's per-datasource roll-up**, which asks per data source: that line says "no usable cached schema" instead of a table count. (The Data Warehouse settings panel shows the per-datasource indexing history for the primary only, so the roll-up is the surface that covers a secondary.)
 
+## What a re-index costs, and when it costs nothing
+
+Pressing **Re-index** used to buy the whole index again: one description per table from the blurb LLM, an embedding for each, and a full serial re-read of the warehouse. On a 1,400-table warehouse that is minutes and real money, whether or not anything had changed — because nothing could answer "has the structure actually changed since the last index?" except paying for the rebuild and comparing it with your memory of the last one.
+
+A run now reads the structure first. That read is cheap: one query per dataset on PostgreSQL, SQL Server, Snowflake, Databricks, BigQuery and Redshift, which all expose every table's columns in a single statement. A source that cannot do that is walked table by table, which costs what the metadata half of a re-index has always cost.
+
+If the structure has not moved, the run keeps the existing index and finishes in seconds having spent nothing — including the embedding provider's pre-flight, which is deferred to the first datasource that actually rebuilds. A project with a working index can therefore confirm it is current while the embedding service is down or out of quota. The run record says `reused`, and the dashboard says "no change" beside that datasource — except where that datasource's cached schema has since gone, which its own line already reports and which will make the next re-index rebuild regardless. Otherwise it rebuilds exactly as before.
+
+The structure means **the set of tables, and each one's column names and types**. Three things are deliberately outside it:
+
+- **Row counts and sample rows.** A warehouse that loads daily changes both every day, and a check that trips every day detects nothing.
+- **Nullability.** A column flipping between `NULL` and `NOT NULL` changes nothing the description, the retrieval payload or a generated query names.
+- **Column order.** A table rebuilt with its columns in a new position has not changed.
+
+### Five things that rebuild even when the structure has not moved
+
+An unchanged structure is not the same as nothing to do, so the run also checks:
+
+1. **The description model changed.** A re-index is how a new blurb model reaches the index.
+2. **The embedding model changed, or cannot be identified.** Likewise for the vectors. Compared as a deployment identity rather than a model name, because a name does not identify one: a user-deployed endpoint serves its own model, and a gateway alias can serve a different model under the same label. The vector width is part of it — a reused index keeps the collection it has, so a deployment of a different width would otherwise leave search failing at query time. A deployment that leaves dimensions **blank for automatic detection** has no knowable width until it is probed, so its identity cannot be established and it never reuses its index either.
+3. **The datasource's credential changed, or cannot be identified.** Swapping one for a more restricted identity leaves every table and column visible while changing which **rows** that identity may read, and a cached table carries sample rows that reach the model. The configuration hash cannot catch it, since the credential is resolved from the secret provider; the index records a fingerprint of it instead, never the credential.
+
+   That fingerprint is built the way a stored password is — argon2id, salted per datasource — and not as a digest. For the password auth methods the credential **is** the password, and a deployment that keeps its secrets in a provider-backed store keeps them out of MongoDB on purpose; a plain digest would put an offline, wordlist-speed verifier back in, and equal digests would tell anyone reading the collection which datasources share a password.
+
+   A datasource that authenticates with an **ambient identity** — BigQuery on Application Default Credentials, Redshift on an instance or pod role — cannot be identified at all, and **never reuses its index**. Two unknown identities are not the same identity: repointing the deployment's service account at one with narrower row access would leave every check equal while the rows it may read changed. Declining costs that datasource the saving, which is the lesser loss; identifying it properly means asking the cloud who the ambient principal is, which is a change of its own.
+
+   This is a question about the **auth method**, not about whether a credential happens to be stored. Switching a datasource from a service-account key to ADC does not delete the key — the connection form writes a replacement and never deletes — so a credential outlives the method that needed it, and hashing it would record an identity that cannot move when the real one does. Only a method the provider actually authenticates with counts: a key, a password, a token, or the durable token a consent produced.
+4. **The index is not all there.** A dropped collection has nothing to keep, and a partial one is not complete either — the schema editor deletes a table's vector before its cache row, so a failure between the two leaves every expected cache key in place and that table unsearchable. The run compares the live point count against the count the index was recorded with.
+5. **The schema cache no longer holds all of what the index was built from.** MongoDB's retention deletes rows one at a time, so an interrupted sweep can leave part of a datasource behind — and a partial cache reads as a complete one to every consumer. The run compares the cached table keys against the recorded structure before keeping anything, and logs the missing ones if they diverge.
+
+A datasource indexed before any of this existed has no recorded structure, so its first re-index rebuilds and records one. It is not reported as a problem — there is nothing to compare against, which is a different thing from a comparison that failed.
+
+A rebuild **retires the previous record before it touches anything**, and writes a new one only if it can vouch for what it built. So a run that cannot vouch leaves **no** record and the next re-index rebuilds rather than compares — and so does a run that never finishes. That second case is why the retirement comes first: replacing an index is not atomic (the cached schemas are rewritten minutes before the descriptions and vectors that follow), and a record that outlived an interrupted rebuild would vouch for an index that is gone, over a cache that has already been replaced. Every check would read it as healthy. A record that cannot be retired fails the run, before anything has been mutated.
+
+Four ways a run cannot vouch for what it built, all with the same answer:
+
+- its **structural read failed**, so it cannot say what it built from;
+- it could not **replace the cached schema** — that save clears the previous rows before writing the new ones, so a failure would leave the old ones, including their sample rows, under a rebuilt index. Such a run FAILS rather than finishing, because declining to record it would only stop a later run reusing it while the cache's readers would serve the stale rows immediately. The same holds for a catalog source's single cache row, which is the authority for what that source currently offers;
+- **discovery could not read** some of the tables the structure names — a per-table timeout, a dataset that would not list — so they are not in the cache;
+- a **description failed**, so the index is missing tables that *are* in the cache (the description generator has a failure budget, so the build succeeds without them) and the completeness check, which compares the cache, cannot see them.
+
+A datasource in any of those states never reuses its index until a run covers it completely — which is what it did before any of this existed, and the re-index is how its missing tables get another attempt. The alternative was tried and is worse: recording the tables a run had missed, so the check could excuse them, made a **transient** failure permanent. One run later, a table missed because a read timed out is indistinguishable from one that is permanently unreadable, and every later run then reported "unchanged" while that table stayed unsearchable.
+
+### What the check does NOT cover
+
+The structure is the warehouse's, so anything that changes the index without changing the warehouse is invisible to it:
+
+- **A change in what the credential may READ.** The identity check compares the credential, not what the warehouse now lets it see. Tightening a row-level security policy, narrowing a view, or changing a role's row filters leaves the credential, the visible columns, the cached table keys and the point count all unchanged — so an unchanged structure keeps the sample rows collected before the change, and those rows reach the model. Every re-index used to re-read them. Detecting it would mean re-reading the rows, which is the work the comparison exists to avoid, so there is no cheap check to add: **after tightening row access, use Re-index anyway** rather than the ordinary action. A credential *swap* is caught, because the fingerprint moves.
+- **A manual schema edit.** Edits live in the cache rows, so a run that keeps the index keeps them too — but any rebuild still discards them, as it always has, and a run that finds a reason to rebuild will. Deleting a table in the schema editor removes its cache row, which is by itself enough to make the next re-index rebuild and restore that table.
+- **A newly added business definition** at the source. It is indexed beside the tables, so a kept index does not pick it up.
+- **A description you want regenerated** because the model wrote a poor one.
+
+For all three, rebuild explicitly: **Re-index anyway**, which appears beside the ordinary **Re-index** once a datasource's index has been kept, or `?force=true` on the API. The ordinary action stays available — checking again for drift must stay cheap. A forced run rebuilds the whole project, including datasources whose last run rebuilt anyway. A forced run drops the index first and rebuilds everything, which is what the button did unconditionally before.
+
+### Detected changes are recorded
+
+When the structure has moved, the run appends one immutable record to `project_schema_changes`: the tables added, the tables removed, and for each table whose columns changed, which columns were added, removed or retyped (with the types). The previous columns come from the schema cache, so when the cache is gone the tables are still named and their columns are reported as unknown rather than as unchanged.
+
+The record is written at the moment the change is detected, before the rebuild starts — so it survives whatever the rebuild comes out like, a rebuild that fails outright included. A change that was detected happened, and the previous structure has already been retired by then, so a run that stopped halfway and left no record of the change would leave the next one with nothing to compare and nothing to report: the history would simply be missing it.
+
 ## Per-datasource run history
 
 `schema_index_status` is project-level and live — it is reset at the start of
@@ -160,7 +226,14 @@ Each record carries the datasource id + name, the run id, the object kind
 (`tables` today — kept generic so other object kinds slot in without a schema
 change), the number of objects indexed and blurbs generated, the blurb-LLM
 token totals, per-phase durations, the `ready` / `failed` status with the error
-on failure, and the start / finish timestamps.
+on failure, the start / finish timestamps, and what the run DID: `outcome` is
+`rebuilt` or `reused`, with `reason` giving the word for why (`unchanged`,
+`structure_changed`, `blurb_model_changed`, `embedding_model_changed`,
+`embedding_model_unknown`, `credential_changed`, `credential_unknown`,
+`no_points`, `points_incomplete`, `cache_incomplete`, `cache_empty`,
+`no_structure`, `no_baseline`, `forced`). A
+record written before those two existed carries neither, which means rebuilt —
+that was the only thing a run could do.
 
 Read the history — newest finished first, optionally filtered to one
 datasource:

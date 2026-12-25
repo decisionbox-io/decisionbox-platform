@@ -62,6 +62,7 @@ type Client interface {
 	DeleteCollection(ctx context.Context, name string) error
 	Upsert(ctx context.Context, req *pb.UpsertPoints) (*pb.UpdateResult, error)
 	Delete(ctx context.Context, req *pb.DeletePoints) (*pb.UpdateResult, error)
+	Count(ctx context.Context, req *pb.CountPoints) (uint64, error)
 	Query(ctx context.Context, req *pb.QueryPoints) ([]*pb.ScoredPoint, error)
 	HealthCheck(ctx context.Context) (*pb.HealthCheckReply, error)
 	Close() error
@@ -203,6 +204,131 @@ func (r *Retriever) DeleteWarehousePoints(ctx context.Context, projectID, wareho
 		return fmt.Errorf("schema_retrieve: delete warehouse %q points: %w", normWarehouseID(warehouseID), err)
 	}
 	return nil
+}
+
+// DeleteUnknownWarehousePoints removes the points of datasources the project no
+// longer has, keeping those of every id in keep.
+//
+// The collection is shared by a project's datasources and the per-datasource
+// delete only ever targets a datasource the run visited — so a datasource that
+// is removed from a project leaves its points behind, searchable, because
+// nothing visits it again. Search already discards hits it cannot place
+// (ask-serve treats the cached schema as the authority), but it discards them
+// AFTER the top-K cut: an orphan that ranks well takes a slot and is then
+// dropped, so a question can come back with fewer results, or none, over an
+// index that is otherwise healthy.
+//
+// Dropping the whole collection used to hide this — every re-index did, so the
+// orphans never survived one. A re-index that keeps an unchanged index cannot
+// drop anything, which is what makes this its own step rather than a side
+// effect.
+//
+// Legacy points, written before datasources had ids, are kept whenever the
+// default id is in keep: they belong to the project's original datasource,
+// which is what that id names. When it is not — the primary is some other
+// datasource now — they are as orphaned as any other and go with the rest.
+//
+// Returns how many points were removed. Counted first so an ordinary run with
+// nothing to clean writes nothing at all, and so the log can say what went.
+func (r *Retriever) DeleteUnknownWarehousePoints(ctx context.Context, projectID string, keep []string) (uint64, error) {
+	if projectID == "" {
+		return 0, fmt.Errorf("schema_retrieve: projectID is required")
+	}
+	if len(keep) == 0 {
+		// Refused rather than treated as "keep nothing". A project always has
+		// at least its primary, so an empty set is a caller that failed to read
+		// the project — and acting on it would delete the whole index.
+		return 0, fmt.Errorf("schema_retrieve: refusing to delete every datasource's points: keep is empty")
+	}
+	name := CollectionName(projectID)
+	exists, err := r.client.CollectionExists(ctx, name)
+	if err != nil {
+		return 0, fmt.Errorf("schema_retrieve: check collection %q: %w", name, err)
+	}
+	if !exists {
+		return 0, nil
+	}
+
+	mustNot := make([]*pb.Condition, 0, len(keep)+1)
+	keptDefault := false
+	for _, id := range keep {
+		wid := normWarehouseID(id)
+		if wid == DefaultWarehouseID {
+			keptDefault = true
+		}
+		mustNot = append(mustNot, pb.NewMatchKeyword("warehouse_id", wid))
+	}
+	if keptDefault {
+		mustNot = append(mustNot, pb.NewIsEmpty("warehouse_id"))
+	}
+	filter := &pb.Filter{MustNot: mustNot}
+
+	count, err := r.client.Count(ctx, &pb.CountPoints{
+		CollectionName: name,
+		Filter:         filter,
+		Exact:          &[]bool{true}[0],
+	})
+	if err != nil {
+		return 0, fmt.Errorf("schema_retrieve: count orphaned points: %w", err)
+	}
+	if count == 0 {
+		return 0, nil
+	}
+
+	wait := true
+	if _, err := r.client.Delete(ctx, &pb.DeletePoints{
+		CollectionName: name,
+		Wait:           &wait,
+		Points:         pb.NewPointsSelectorFilter(filter),
+	}); err != nil {
+		return 0, fmt.Errorf("schema_retrieve: delete orphaned points: %w", err)
+	}
+	return count, nil
+}
+
+// CountWarehousePoints reports how many points this datasource has in the
+// project's collection.
+//
+// It answers "is this datasource actually indexed?", which is not the same
+// question as "was it indexed once": the collection is shared by every
+// warehouse in the project and can be dropped whole, and a datasource whose
+// points are gone has no index to keep however unchanged its structure is.
+//
+// Deliberately the same filter DeleteWarehousePoints uses, including the
+// should-clause that matches points written before warehouse ids existed, so
+// "the points this would delete" and "the points this reports" are the same
+// set. A count that missed legacy points would report an indexed datasource as
+// empty and rebuild it on every run.
+//
+// A missing collection is zero rather than an error: it is the honest answer,
+// and it is the state a dropped collection leaves behind.
+func (r *Retriever) CountWarehousePoints(ctx context.Context, projectID, warehouseID string) (uint64, error) {
+	if projectID == "" {
+		return 0, fmt.Errorf("schema_retrieve: projectID is required")
+	}
+	name := CollectionName(projectID)
+	exists, err := r.client.CollectionExists(ctx, name)
+	if err != nil {
+		return 0, fmt.Errorf("schema_retrieve: check collection %q: %w", name, err)
+	}
+	if !exists {
+		return 0, nil
+	}
+	var must, should []*pb.Condition
+	must, should = appendWarehouseFilter(must, should, normWarehouseID(warehouseID))
+	exact := true
+	count, err := r.client.Count(ctx, &pb.CountPoints{
+		CollectionName: name,
+		Filter:         &pb.Filter{Must: must, Should: should},
+		// Exact, not the estimate: the decision this feeds is "has this
+		// datasource got an index at all", and an approximate count near zero
+		// is the one place an estimate could answer wrongly.
+		Exact: &exact,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("schema_retrieve: count warehouse %q points: %w", normWarehouseID(warehouseID), err)
+	}
+	return count, nil
 }
 
 // TableBlurb is one row of the schema index — a per-table natural-language
