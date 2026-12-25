@@ -194,6 +194,7 @@ A datasource in any of those states never reuses its index until a run covers it
 
 The structure is the warehouse's, so anything that changes the index without changing the warehouse is invisible to it:
 
+- **A change in what the credential may READ.** The identity check compares the credential, not what the warehouse now lets it see. Tightening a row-level security policy, narrowing a view, or changing a role's row filters leaves the credential, the visible columns, the cached table keys and the point count all unchanged — so an unchanged structure keeps the sample rows collected before the change, and those rows reach the model. Every re-index used to re-read them. Detecting it would mean re-reading the rows, which is the work the comparison exists to avoid, so there is no cheap check to add: **after tightening row access, use Re-index anyway** rather than the ordinary action. A credential *swap* is caught, because the fingerprint moves.
 - **A manual schema edit.** Edits live in the cache rows, so a run that keeps the index keeps them too — but any rebuild still discards them, as it always has, and a run that finds a reason to rebuild will. Deleting a table in the schema editor removes its cache row, which is by itself enough to make the next re-index rebuild and restore that table.
 - **A newly added business definition** at the source. It is indexed beside the tables, so a kept index does not pick it up.
 - **A description you want regenerated** because the model wrote a poor one.

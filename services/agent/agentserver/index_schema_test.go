@@ -558,3 +558,75 @@ func TestCredentialFingerprint_IsNotADigestOfTheCredential(t *testing.T) {
 		t.Error("a changed credential must change the identity")
 	}
 }
+
+// --- the withdrawal of a failed secondary -----------------------------------
+
+type fakeRetraction struct {
+	cleared     int
+	savedEmpty  int
+	clearErr    error
+	saveErr     error
+	savedRefs   []string
+	savedHashes []string
+}
+
+func (f *fakeRetraction) Clear(_ context.Context, _, _, hash string) error {
+	f.cleared++
+	f.savedHashes = append(f.savedHashes, hash)
+	return f.clearErr
+}
+
+func (f *fakeRetraction) SaveCatalog(_ context.Context, _, _, _ string, refs, _ []string) error {
+	if len(refs) == 0 {
+		f.savedEmpty++
+	}
+	f.savedRefs = append(f.savedRefs, refs...)
+	return f.saveErr
+}
+
+// A secondary that fails to index has what it cached withdrawn, and a
+// withdrawal that cannot clear the CACHE is an error — not a log line.
+//
+// The project would otherwise finish `ready` while that datasource's previous
+// sample rows stay readable under an unchanged configuration hash, after a
+// credential it can no longer use. Nothing else clears them: an ordinary
+// re-index no longer empties the cache up front.
+func TestRetractDatasource(t *testing.T) {
+	wh := models.WarehouseConfig{ID: "wh_b", Provider: "test-tabular-source", Datasets: []string{"d1"}}
+
+	t.Run("clears the cache and the record", func(t *testing.T) {
+		f := &fakeRetraction{}
+		if err := retractDatasource(context.Background(), f, f, nil, "p1", wh); err != nil {
+			t.Fatalf("retractDatasource: %v", err)
+		}
+		if f.cleared != 1 {
+			t.Errorf("the recorded structure must go with what it describes: %d clears", f.cleared)
+		}
+		if f.savedEmpty != 1 {
+			t.Errorf("an empty save is how this cache is told the datasource offers nothing: %d", f.savedEmpty)
+		}
+	})
+
+	t.Run("a cache that cannot be cleared is an error", func(t *testing.T) {
+		f := &fakeRetraction{saveErr: errors.New("connection reset by peer")}
+		err := retractDatasource(context.Background(), f, f, nil, "p1", wh)
+		if err == nil {
+			t.Fatal("a cache that cannot be cleared must fail the run; the project would otherwise be ready over rows this run could not withdraw")
+		}
+		if !strings.Contains(err.Error(), "sample rows") {
+			t.Errorf("the error must say what stays readable: %v", err)
+		}
+	})
+
+	t.Run("a record that cannot be cleared is not", func(t *testing.T) {
+		// Belt and braces: a datasource with no cache is rebuilt whatever its
+		// record says, so this one stays a warning.
+		f := &fakeRetraction{clearErr: errors.New("connection reset by peer")}
+		if err := retractDatasource(context.Background(), f, f, nil, "p1", wh); err != nil {
+			t.Fatalf("a failed record clear must not fail the run: %v", err)
+		}
+		if f.savedEmpty != 1 {
+			t.Error("the cache must still be cleared when the record could not be")
+		}
+	})
+}

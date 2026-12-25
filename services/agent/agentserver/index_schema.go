@@ -344,7 +344,49 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 		if err := indexWarehouse(ctx, wh, false); err != nil {
 			applog.WithError(err).WithField("warehouse_id", wh.ID).
 				Warn("secondary warehouse schema index failed; ask-serve will lack its catalog until it re-indexes")
-			retractDatasource(ctx, schemaCache, fingerprints, retriever, projectID, wh)
+			// A secondary's failure does not fail the run — but a failure to
+			// WITHDRAW what it cached does. The project would otherwise finish
+			// `ready` while this datasource's previous sample rows stay
+			// readable under an unchanged configuration hash, which is the
+			// state the withdrawal exists to prevent: a re-index no longer
+			// empties the cache up front, so nothing else will clear them.
+			//
+			// Both reasons travel, so the operator sees why the datasource
+			// failed as well as why that could not be cleaned up — the worry
+			// that kept this best-effort, answered without keeping it.
+			if rerr := retractDatasource(ctx, schemaCache, fingerprints, retriever, projectID, wh); rerr != nil {
+				return fmt.Errorf("data source %q failed to index (%w), and what it had cached could not be withdrawn: %w", wh.ID, err, rerr)
+			}
+		}
+	}
+
+	// Sweep the points of datasources this project no longer has.
+	//
+	// The per-datasource delete only ever targets a datasource the run
+	// visited, so one that was removed leaves its points behind — and search
+	// discards hits it cannot place only AFTER the top-K cut, so a
+	// well-ranking orphan takes a slot and is then dropped, leaving a question
+	// short of results over an index that is otherwise healthy.
+	//
+	// Dropping the whole collection used to hide this: every re-index did one,
+	// so no orphan survived a run. Only a forced re-index drops anything now,
+	// which is what makes this its own step.
+	//
+	// Best-effort, and deliberately so: nothing this removes belongs to a
+	// datasource the project still has, so a failure leaves the index exactly
+	// as usable as the run found it — the opposite of the withdrawal above,
+	// which fails the run because what it leaves behind is served as current.
+	if retriever != nil {
+		keep := make([]string, 0, len(whs))
+		for _, wh := range whs {
+			keep = append(keep, warehouseIDOrDefault(wh))
+		}
+		switch removed, err := retriever.DeleteUnknownWarehousePoints(ctx, projectID, keep); {
+		case err != nil:
+			applog.WithError(err).Warn("could not sweep the points of data sources this project no longer has; search may return fewer results than it should until the next forced re-index")
+		case removed > 0:
+			applog.WithFields(applog.Fields{"points": removed, "datasources_kept": len(keep)}).
+				Info("removed the vector points of data sources this project no longer has")
 		}
 	}
 
@@ -448,17 +490,24 @@ func embeddingPreflight(provider goembedding.Provider) discovery.BeforeRebuild {
 // failed. Serving data from a source this run could not read is the worse
 // answer, and the one that cannot be noticed.
 //
-// Best-effort: this runs on a failing path, so an error is logged rather than
-// returned. Replacing the reason the datasource failed with the reason its
-// cleanup failed would hide the problem the operator needs to see.
+// The cached schema is the one part whose failure FAILS the run. The other two
+// are belt and braces — a datasource with no cache is rebuilt whatever its
+// record or its points say — but the cache is what readers serve from, so a
+// project finishing `ready` over rows this run could not withdraw is the exact
+// state this exists to prevent. Nothing else will clear them: a re-index no
+// longer empties the cache up front.
+//
+// The caller carries both reasons, so the reason the datasource failed is not
+// replaced by the reason its cleanup did — which is what kept this best-effort
+// until review pointed out that a run can report both.
 func retractDatasource(
 	ctx context.Context,
-	cache *database.SchemaCacheRepository,
-	fingerprints *database.SchemaFingerprintRepository,
+	cache catalogRetractor,
+	fingerprints fingerprintClearer,
 	retriever *schema_retrieve.Retriever,
 	projectID string,
 	wh models.WarehouseConfig,
-) {
+) error {
 	whID := warehouseIDOrDefault(wh)
 	hash := discovery.WarehouseConfigHash(wh)
 	log := applog.WithFields(applog.Fields{"project_id": projectID, "warehouse_id": whID})
@@ -480,10 +529,26 @@ func retractDatasource(
 	// nothing; there is no narrower delete, and SaveCatalog's own contract says
 	// an empty save is a statement rather than a no-op.
 	if err := cache.SaveCatalog(ctx, projectID, whID, hash, nil, nil); err != nil {
-		log.WithError(err).Warn("could not clear this datasource's cached schema after its index failed; stale schemas and sample data may stay readable until it re-indexes")
-		return
+		return fmt.Errorf("could not clear this datasource's cached schema, so its previous schemas and sample rows would stay readable as current: %w", err)
 	}
 	log.Info("cleared this datasource's cached schema and vector points after its index failed, so nothing it cached is served as current")
+	return nil
+}
+
+// The two Mongo writes the withdrawal needs, as interfaces for the same reason
+// schemaIndexRunRecorder below is one: the withdrawal is the step that decides
+// whether a project may finish `ready` over rows this run could not clear, and
+// that decision should be provable without a live Mongo.
+//
+// The retriever stays concrete. It is legitimately nil on a build with no
+// vector store, and a nil pointer behind an interface is not nil — the check
+// that guards it would pass and the call would panic.
+type catalogRetractor interface {
+	SaveCatalog(ctx context.Context, projectID, warehouseID, warehouseHash string, refs, dimensionRefs []string) error
+}
+
+type fingerprintClearer interface {
+	Clear(ctx context.Context, projectID, warehouseID, warehouseHash string) error
 }
 
 // schemaIndexRunRecorder is the slim write surface stampSchemaIndexRun needs —
