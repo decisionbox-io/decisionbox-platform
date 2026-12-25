@@ -885,7 +885,7 @@ func (h *SearchHandler) Ask(w http.ResponseWriter, r *http.Request) {
 		// provider config does not ask for it — Ollama reads this field to
 		// set `think` — so without this the per-layer control was inert on
 		// the one layer a user is most likely to set it on.
-		ReasoningEffort: askReasoningEffort(askSpec),
+		ReasoningEffort: askSpec.ReasoningEffort(),
 	})
 	if err != nil {
 		status, code, msg, details := classifyLLMError(err)

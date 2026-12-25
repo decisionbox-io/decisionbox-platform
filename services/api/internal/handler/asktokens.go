@@ -38,16 +38,6 @@ func askLayerOutputTokens(spec llmlayer.LayerSpec) int {
 	return askMaxOutputTokens
 }
 
-// askReasoningEffort translates the ask layer's resolved reasoning setting
-// into the per-request field every provider reads. The default ("") is what
-// every provider ignores, so an un-opted layer is byte-identical to before.
-func askReasoningEffort(spec llmlayer.LayerSpec) string {
-	if spec.Reasoning {
-		return gollm.ReasoningEffortOn
-	}
-	return gollm.ReasoningEffortDefault
-}
-
 // askReservedSystemTokens is the flat token estimate the budget
 // reserves for the system prompt and any fixed scaffolding. Set
 // generously so a per-character miscount can't blow the budget — the

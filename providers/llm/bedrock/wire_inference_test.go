@@ -35,8 +35,6 @@ func TestInferBedrockWire(t *testing.T) {
 		{"meta.llama3-3-70b-instruct-v1:0", gollm.WireOpenAICompat},
 		{"us.meta.llama4-70b-v1:0", gollm.WireOpenAICompat},
 		{"global.deepseek.r1-v1:0", gollm.WireOpenAICompat},
-		{"us.xai.grok-9", gollm.WireOpenAICompat},
-		{"xai.grok-9", gollm.WireOpenAICompat},
 
 		// Families with no wire implementation — stay unknown so the
 		// UI can flag them non-dispatchable.
@@ -47,6 +45,10 @@ func TestInferBedrockWire(t *testing.T) {
 		{"cohere.embed-english-v3", gollm.WireUnknown},
 		{"ai21.jamba-1-5-large-v1:0", gollm.WireUnknown},
 		{"ai21.jamba-1-5-mini-v1:0", gollm.WireUnknown},
+		// AWS lists these but bedrock-runtime cannot call them. The callable
+		// Grok profiles are in the catalog.
+		{"xai.grok-4.7", gollm.WireUnknown},
+		{"xai.grok-4.3", gollm.WireUnknown},
 
 		// Garbage / partial strings.
 		{"", gollm.WireUnknown},

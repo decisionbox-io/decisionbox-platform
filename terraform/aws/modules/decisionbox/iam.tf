@@ -337,6 +337,8 @@ locals {
       Resource = [
         "arn:aws:bedrock:*::foundation-model/*",
         "arn:aws:bedrock:*:*:inference-profile/*",
+        # xAI Grok is also authorised against the account's default project.
+        "arn:aws:bedrock:*:*:project/default",
       ]
     }]
   })

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
-	"github.com/decisionbox-io/decisionbox/libs/go-common/llm/openaicompat"
 )
 
 // Default Anthropic model on Bedrock; override with
@@ -207,33 +206,6 @@ func TestIntegration_Grok(t *testing.T) {
 		}
 		if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "get_weather" {
 			t.Errorf("tool calls = %+v", resp.ToolCalls)
-		}
-	})
-
-	// Below Chat, so a refused schema fails here instead of being retried
-	// without it.
-	t.Run("structured output", func(t *testing.T) {
-		meta, _ := gollm.GetProviderMeta(providerName)
-		if !meta.StructuredOutputFor(model) {
-			t.Skipf("%s does not declare structured output", model)
-		}
-		for name, schema := range map[string]map[string]interface{}{
-			"closed object": {"type": "object", "properties": map[string]interface{}{"n": map[string]interface{}{"type": "integer"}}, "required": []string{"n"}, "additionalProperties": false},
-			"open object":   {"type": "object", "properties": map[string]interface{}{"n": map[string]interface{}{"type": "integer"}}},
-		} {
-			t.Run(name, func(t *testing.T) {
-				raw, err := provider.(*BedrockProvider).invokeOpenAICompat(ctx, model, openaicompat.BuildRequestBody(model, gollm.ChatRequest{
-					Messages:        []gollm.Message{{Role: "user", Content: "Return n = 7."}},
-					ResponseFormat:  &gollm.ResponseFormat{Name: "answer", Schema: schema},
-					MaxTokens:       4096,
-					ReasoningEffort: gollm.ReasoningEffortLow,
-				}))
-				maybeSkipOnRateLimit(t, err)
-				if err != nil {
-					t.Fatalf("schema refused: %v", err)
-				}
-				t.Logf("raw response: %s", raw)
-			})
 		}
 	})
 }

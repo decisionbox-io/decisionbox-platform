@@ -3,11 +3,8 @@ package bedrock
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"net/http"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 )
 
@@ -36,15 +33,14 @@ func TestGrok_Catalog(t *testing.T) {
 	us := gollm.TokenPricing{InputPerMillion: 2.20, OutputPerMillion: 6.60, CacheReadPerMillion: 0.55}
 	global := gollm.TokenPricing{InputPerMillion: 2.00, OutputPerMillion: 6.00, CacheReadPerMillion: 0.50}
 	tests := []struct {
-		model            string
-		pricing          gollm.TokenPricing
-		window           int // prompt and answer together
-		structuredOutput bool
+		model   string
+		pricing gollm.TokenPricing
+		window  int // prompt and answer together
 	}{
-		{"us.xai.grok-4.7", us, 524288, true},
-		{"global.xai.grok-4.7", global, 524288, true},
-		{"us.xai.grok-4.6", us, 500000, false},
-		{"global.xai.grok-4.6", global, 500000, false},
+		{"us.xai.grok-4.7", us, 524288},
+		{"global.xai.grok-4.7", global, 524288},
+		{"us.xai.grok-4.6", us, 500000},
+		{"global.xai.grok-4.6", global, 500000},
 	}
 	for _, tt := range tests {
 		t.Run(tt.model, func(t *testing.T) {
@@ -63,9 +59,6 @@ func TestGrok_Catalog(t *testing.T) {
 			}
 			if !e.Reasoning || !gollm.SupportsImages(providerName, tt.model, nil) {
 				t.Errorf("reasoning = %v, images = %v, want both", e.Reasoning, e.ImageInput)
-			}
-			if got := meta.StructuredOutputFor(tt.model); got != tt.structuredOutput {
-				t.Errorf("structured output = %v, want %v", got, tt.structuredOutput)
 			}
 		})
 	}
@@ -98,71 +91,6 @@ func TestOpenAICompat_NoReasoningEffortForOtherModels(t *testing.T) {
 	if got, ok := body["reasoning_effort"]; ok {
 		t.Errorf("reasoning_effort = %v, want it omitted", got)
 	}
-}
-
-func TestGrok_ResponseFormat(t *testing.T) {
-	format := &gollm.ResponseFormat{Name: "answer", Schema: map[string]interface{}{"type": "object"}}
-	for model, want := range map[string]bool{
-		"us.xai.grok-4.7":     true,
-		"global.xai.grok-4.7": true,
-		"us.xai.grok-4.6":     false, // not supported on bedrock-runtime
-	} {
-		t.Run(model, func(t *testing.T) {
-			body := grokRequestBody(t, model, gollm.ChatRequest{ResponseFormat: format})
-			if _, got := body["response_format"]; got != want {
-				t.Errorf("response_format sent = %v, want %v", got, want)
-			}
-		})
-	}
-}
-
-// statusError is an AWS-style error carrying an HTTP status.
-type statusError int
-
-func (e statusError) Error() string       { return http.StatusText(int(e)) }
-func (e statusError) HTTPStatusCode() int { return int(e) }
-
-// schemaRefusingClient fails every request that carries a response_format.
-type schemaRefusingClient struct {
-	status int
-	bodies []map[string]interface{}
-}
-
-func (c *schemaRefusingClient) InvokeModel(_ context.Context, in *bedrockruntime.InvokeModelInput, _ ...func(*bedrockruntime.Options)) (*bedrockruntime.InvokeModelOutput, error) {
-	var body map[string]interface{}
-	if err := json.Unmarshal(in.Body, &body); err != nil {
-		return nil, err
-	}
-	c.bodies = append(c.bodies, body)
-	if _, ok := body["response_format"]; ok {
-		return nil, statusError(c.status)
-	}
-	return &bedrockruntime.InvokeModelOutput{Body: []byte(`{"choices":[{"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}]}`)}, nil
-}
-
-func TestGrok_RefusedSchemaIsRetriedWithoutIt(t *testing.T) {
-	req := gollm.ChatRequest{
-		Model:          "us.xai.grok-4.7",
-		Messages:       []gollm.Message{{Role: "user", Content: "ping"}},
-		ResponseFormat: &gollm.ResponseFormat{Name: "answer", Schema: map[string]interface{}{"type": "object"}},
-	}
-	t.Run("400 is retried once without the schema", func(t *testing.T) {
-		client := &schemaRefusingClient{status: http.StatusBadRequest}
-		resp, err := (&BedrockProvider{client: client}).Chat(context.Background(), req)
-		if err != nil {
-			t.Fatalf("Chat: %v", err)
-		}
-		if resp.Content != "{}" || len(client.bodies) != 2 {
-			t.Errorf("content = %q after %d calls, want {} after 2", resp.Content, len(client.bodies))
-		}
-	})
-	t.Run("a throttle is not", func(t *testing.T) {
-		client := &schemaRefusingClient{status: http.StatusTooManyRequests}
-		_, err := (&BedrockProvider{client: client}).Chat(context.Background(), req)
-		if !errors.Is(err, statusError(http.StatusTooManyRequests)) || len(client.bodies) != 1 {
-			t.Errorf("err = %v after %d calls, want the throttle after 1", err, len(client.bodies))
-		}
-	})
 }
 
 func TestGrok_HiddenReasoningIsCountedAsOutput(t *testing.T) {

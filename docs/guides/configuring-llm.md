@@ -319,8 +319,10 @@ The provider looks up the model in the catalog and routes to the correct wire (A
 Grok 4.7 and 4.6 are called through an inference profile, so the model name starts with `us.` or `global.`; the bare `xai.grok-4.7` is not callable. The US profile keeps processing in the US and costs 10% more than the global one.
 
 - **Reasoning:** Grok always reasons. A layer's **Thinking** setting chooses how much: **Off** sends the lowest level, and **Model default** sends the deployment's level (`LLM_REASONING_EFFORT`, high when unset).
-- **Structured output:** sent to Grok 4.7. If Bedrock refuses a schema, the request is sent again without it. Grok 4.6 does not support it on this endpoint.
-- **Images and tools:** both models take them.
+- **Table descriptions:** Grok is refused for this layer, like every model that always reasons, because it is too slow there. A project whose default model is Grok needs another model for table descriptions.
+- **Images and tools:** both models read images. AWS documents tool calling on this endpoint for Grok 4.7 only, so prefer it for Ask and file ingestion.
+- **Structured output:** not used. Replies are parsed the same way as for the other non-Claude models on Bedrock.
+- **IAM:** besides the inference profile, the identity needs `bedrock:InvokeModel` on `arn:aws:bedrock:<region>:<account-id>:project/default`. The Terraform module's `enable_bedrock_iam` policy includes it.
 - **Grok 4.3** is not supported: AWS serves it on a different endpoint (`bedrock-mantle`).
 
 ## Timeout Configuration

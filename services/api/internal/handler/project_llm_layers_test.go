@@ -1291,13 +1291,19 @@ func TestAskAppliesItsLayersResolvedRequestSettings(t *testing.T) {
 	if got := askLayerOutputTokens(spec); got != 512 {
 		t.Errorf("output tokens = %d, want the layer's own 512", got)
 	}
-	if got := askReasoningEffort(spec); got != gollm.ReasoningEffortDefault {
+	if got := spec.ReasoningEffort(); got != gollm.ReasoningEffortDefault {
 		t.Errorf("reasoning effort = %q, want the default for a layer that did not opt in", got)
 	}
 
 	spec.Reasoning = true
-	if got := askReasoningEffort(spec); got != gollm.ReasoningEffortOn {
+	if got := spec.ReasoningEffort(); got != gollm.ReasoningEffortOn {
 		t.Errorf("reasoning effort = %q, want it requested", got)
+	}
+
+	spec.Reasoning = false
+	spec.Config[gollm.ThinkingKey] = "off"
+	if got := spec.ReasoningEffort(); got != gollm.ReasoningEffortOff {
+		t.Errorf("reasoning effort = %q, want off", got)
 	}
 
 	// A roomier model does not make answers longer: the reservation is a
