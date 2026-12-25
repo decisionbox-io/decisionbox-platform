@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	"time"
 
@@ -142,6 +143,8 @@ func docValidationWarehouseID(discWarehouseID string, project *models.Project) s
 }
 
 func runValidateDocInner(ctx context.Context, cfg *config.Config, db *database.DB, job *validationJobDoc, attempt int) error {
+	// The verifier's and the refuter's model calls are the checked run's.
+	ctx = gollm.WithCallAttribution(ctx, validationAttribution(job))
 	// Mark which agent step we're in so the dashboard's progress card
 	// can render "Verifier running" / "Refuter running". The verifier
 	// + refuter live behind discovery.ValidateSingleDoc; we mark the

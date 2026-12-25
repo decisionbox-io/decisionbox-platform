@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
 	gosecrets "github.com/decisionbox-io/decisionbox/libs/go-common/secrets"
 	gosources "github.com/decisionbox-io/decisionbox/libs/go-common/sources"
@@ -34,6 +35,8 @@ func runIndexSchema(cfg *config.Config, projectID, runID string) (retErr error) 
 	// indexWarehouse call stamps the warehouse id below, so a governed datasource
 	// masks its own sample data in the generated blurbs.
 	ctx := gowarehouse.WithProjectID(context.Background(), projectID)
+	// The table descriptions' model calls are the index build's.
+	ctx = gollm.WithCallAttribution(ctx, indexAttribution(projectID, runID))
 	runStart := time.Now()
 
 	mongoClient, err := initMongoDB(ctx, cfg)

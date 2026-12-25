@@ -862,7 +862,9 @@ func runTestConnection(cfg *config.Config, projectID, target, warehouseID, layer
 // --- Discovery ---
 
 func runDiscovery(cfg *config.Config, projectID string, runID string, selectedAreas []string, maxSteps, minSteps int, includeLog, testMode, enableDebugLogs, resume bool, spawnAttempt int) error {
-	ctx := context.Background()
+	// Every model call of the run is the run's, including those a plugin or
+	// the table descriptions make with a provider of their own.
+	ctx := gollm.WithCallAttribution(context.Background(), discoveryAttribution(runID))
 
 	// Set project ID in context for warehouse middleware (e.g. governance)
 	ctx = gowarehouse.WithProjectID(ctx, projectID)
