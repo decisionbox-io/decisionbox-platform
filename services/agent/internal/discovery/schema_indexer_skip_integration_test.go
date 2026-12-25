@@ -75,6 +75,11 @@ const (
 	skipHash      = "cfg-1"
 	skipBlurb     = "anthropic/haiku"
 	skipEmbed     = "openai/embed"
+	// The identity the seeded index was built under. Both halves of every
+	// reuse check have to be supplied here or the run declines for a reason
+	// that has nothing to do with what the test is about — an identity that
+	// cannot be established is not a match for another that cannot either.
+	skipCred = "cred-1"
 )
 
 func seedIndexedProject(t *testing.T, db *database.DB) *indexedProject {
@@ -106,6 +111,7 @@ func seedIndexedProject(t *testing.T, db *database.DB) *indexedProject {
 		ProjectID: skipProject, WarehouseID: skipWarehouse, WarehouseHash: skipHash,
 		OverallHash: fp.Overall, TableHashes: fp.Tables, Source: fp.Source,
 		BlurbModel: skipBlurb, EmbeddingModel: skipEmbed, RunID: "run-1",
+		CredentialFingerprint: skipCred,
 	}); err != nil {
 		t.Fatalf("seed fingerprint: %v", err)
 	}
@@ -136,6 +142,7 @@ func (p *indexedProject) build(t *testing.T) *Stats {
 	t.Helper()
 	stats, err := p.indexer.BuildIndex(context.Background(), IndexOptions{
 		ProjectID: skipProject, RunID: "run-2", BlurbModelLabel: skipBlurb,
+		CredentialFingerprint: skipCred,
 	})
 	if err != nil {
 		t.Fatalf("BuildIndex: %v", err)
