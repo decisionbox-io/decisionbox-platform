@@ -60,7 +60,13 @@ func TestPGCatalogAccessReport(t *testing.T) {
 }
 
 func TestPGCatalogAccessQueryQuotesTheSchema(t *testing.T) {
-	q := PGCatalogAccessQuery("o'brien")
+	q := PGCatalogAccessQuery("o'brien", true)
+	if !strings.Contains(q, "'TRUNCATE'") {
+		t.Fatalf("PostgreSQL's check leaves out TRUNCATE: %s", q)
+	}
+	if strings.Contains(PGCatalogAccessQuery("public", false), "TRUNCATE") {
+		t.Fatal("Redshift's check asks for TRUNCATE, which it does not know")
+	}
 	if want := "'o''brien'"; !strings.Contains(q, want) {
 		t.Fatalf("schema not quoted as a literal: %s", q)
 	}

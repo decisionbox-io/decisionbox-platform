@@ -1,19 +1,29 @@
 package warehouse
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // PGCatalogAccessQuery reads, for one schema, whether the signed-in account
 // can write to any of its tables, create objects in it, or is a superuser,
-// through the PostgreSQL catalog functions Redshift shares.
-func PGCatalogAccessQuery(schema string) string {
+// through the PostgreSQL catalog functions Redshift shares. withTruncate adds
+// TRUNCATE, which PostgreSQL grants on its own and Redshift's
+// has_table_privilege does not know.
+func PGCatalogAccessQuery(schema string, withTruncate bool) string {
 	s := QuoteLiteral(schema)
+	privileges := []string{"INSERT", "UPDATE", "DELETE"}
+	if withTruncate {
+		privileges = append(privileges, "TRUNCATE")
+	}
+	checks := make([]string, len(privileges))
+	for i, p := range privileges {
+		checks[i] = fmt.Sprintf("has_table_privilege(quote_ident(t.schemaname) || '.' || quote_ident(t.tablename), '%s')", p)
+	}
 	return fmt.Sprintf(`SELECT
-  (SELECT count(*) FROM pg_tables t WHERE t.schemaname = %[1]s AND (
-     has_table_privilege(quote_ident(t.schemaname) || '.' || quote_ident(t.tablename), 'INSERT')
-  OR has_table_privilege(quote_ident(t.schemaname) || '.' || quote_ident(t.tablename), 'UPDATE')
-  OR has_table_privilege(quote_ident(t.schemaname) || '.' || quote_ident(t.tablename), 'DELETE'))) AS writable_tables,
+  (SELECT count(*) FROM pg_tables t WHERE t.schemaname = %[1]s AND (%[2]s)) AS writable_tables,
   has_schema_privilege(%[1]s, 'CREATE') AS schema_create,
-  (SELECT usesuper FROM pg_user WHERE usename = current_user) AS superuser`, s)
+  (SELECT usesuper FROM pg_user WHERE usename = current_user) AS superuser`, s, strings.Join(checks, " OR "))
 }
 
 // PGCatalogAccessReport turns that query's one row into a report.

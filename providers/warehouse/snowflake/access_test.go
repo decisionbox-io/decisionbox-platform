@@ -71,3 +71,16 @@ func TestSnowflakeTooManyRolesIsUnknown(t *testing.T) {
 		t.Fatalf("want unknown, got %+v", got)
 	}
 }
+
+func TestSnowflakeRolesThatCannotBeListedAreUnknown(t *testing.T) {
+	q := func(ctx context.Context, sql string) (*gowarehouse.QueryResult, error) {
+		if strings.HasPrefix(sql, "SHOW GRANTS TO USER") {
+			return nil, errors.New("insufficient privileges")
+		}
+		return fakeGrants(nil, map[string][][3]string{"DECISIONBOX_READ": {{"SELECT", "TABLE", "RETAIL.PUBLIC.SALES"}}})(ctx, sql)
+	}
+	got, _ := sfAccessReport(context.Background(), q)
+	if got.Access != gowarehouse.WriteAccessUnknown {
+		t.Fatalf("want unknown, got %+v", got)
+	}
+}

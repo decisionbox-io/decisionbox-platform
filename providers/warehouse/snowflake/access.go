@@ -36,13 +36,19 @@ func sfAccessReport(ctx context.Context, query sfQuery) (gowarehouse.AccessRepor
 	if current != "" {
 		queue = append(queue, current)
 	}
-	if user != "" {
-		if res, err := query(ctx, "SHOW GRANTS TO USER "+quoteIdent(user)); err == nil && res != nil {
-			for _, row := range res.Rows {
-				if role, _ := gowarehouse.RowValue(row, "role").(string); role != "" {
-					queue = append(queue, role)
-				}
-			}
+	// Every role the user holds: a read-only current role says nothing about
+	// another one it could switch to, so roles that cannot be listed leave
+	// the answer unknown.
+	if user == "" {
+		return unknown, nil
+	}
+	res, err := query(ctx, "SHOW GRANTS TO USER "+quoteIdent(user))
+	if err != nil || res == nil {
+		return unknown, nil
+	}
+	for _, row := range res.Rows {
+		if role, _ := gowarehouse.RowValue(row, "role").(string); role != "" {
+			queue = append(queue, role)
 		}
 	}
 	if len(queue) == 0 {

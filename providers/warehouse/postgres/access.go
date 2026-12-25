@@ -13,7 +13,7 @@ func (p *PostgresProvider) InspectWriteAccess(ctx context.Context) (gowarehouse.
 	if schema == "" {
 		schema = "public"
 	}
-	res, err := p.Query(ctx, gowarehouse.PGCatalogAccessQuery(schema), nil)
+	res, err := p.Query(ctx, gowarehouse.PGCatalogAccessQuery(schema, true), nil)
 	if err != nil {
 		return gowarehouse.AccessReport{Access: gowarehouse.WriteAccessUnknown}, err
 	}
