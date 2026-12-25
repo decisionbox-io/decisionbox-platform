@@ -16,6 +16,11 @@ import (
 // The wire contract is documented in docs (the API and this server live in
 // different modules and share no Go type) — keep the JSON tags stable.
 type TurnRequest struct {
+	// Feature, when the API sets it, is the attribution feature for the
+	// turn's model calls in place of the one ask-serve would choose from
+	// Origin (for work the API counts elsewhere, such as discovery's). Only
+	// a known feature is honoured.
+	Feature   string `json:"feature,omitempty"`
 	ProjectID string `json:"project_id"`
 	SessionID string `json:"session_id"`
 	TurnID    string `json:"turn_id"`

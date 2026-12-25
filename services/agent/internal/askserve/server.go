@@ -11,6 +11,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/mongo"
 
+	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	commonmodels "github.com/decisionbox-io/decisionbox/libs/go-common/models"
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	applog "github.com/decisionbox-io/decisionbox/services/agent/internal/log"
@@ -168,6 +169,9 @@ func (s *Server) runTurn(req TurnRequest) {
 	// (which reads ProjectIDFromContext at query time) scopes per-project
 	// policies correctly — the same wrap discovery/test-connection apply.
 	ctx = gowarehouse.WithProjectID(ctx, req.ProjectID)
+	// Every model call this turn makes is attributed to the person who asked
+	// (or whose bot started it) and to the turn.
+	ctx = gollm.WithCallAttribution(ctx, turnAttribution(req))
 
 	// Ensure the turn record exists (idempotent; the API normally created it).
 	ensureCtx, ensureCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -245,4 +249,20 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// turnAttribution is who and what a turn's model calls are for: the person
+// who asked, and the turn. A turn the person did not type — a bot writing
+// first, a scheduled question, an alert check (Origin set) — is the person's
+// bot at work, so it is attributed to the bot feature, still on that person.
+func turnAttribution(req TurnRequest) gollm.CallAttribution {
+	feature := gollm.FeatureAsk
+	if req.Origin != "" {
+		feature = gollm.FeatureBot
+	}
+	switch req.Feature {
+	case gollm.FeatureAsk, gollm.FeatureAskAssist, gollm.FeatureBot, gollm.FeatureDiscovery:
+		feature = req.Feature
+	}
+	return gollm.CallAttribution{Subject: req.CallerSub, Feature: feature, Ref: "turn:" + req.TurnID}
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import type { ReactNode } from 'react';
-import { Alert, Group, Select, Stack, Text, TextInput, Textarea } from '@mantine/core';
+import { Alert, PasswordInput, Select, Stack, Text, TextInput, Textarea } from '@mantine/core';
 import { ConfigField, ProviderMeta } from '@/lib/api';
 
 export interface WarehouseFormState {
@@ -26,6 +26,20 @@ export function buildDefaults(fields: ConfigField[]): Record<string, string> {
 }
 
 export function DynamicField({ field, value, onChange }: { field: ConfigField; value: string; onChange: (v: string) => void }) {
+  // A field with a fixed set of values (an SSL mode) is chosen, not typed.
+  if (field.options?.length && !field.free_text) {
+    return (
+      <Select
+        label={field.label}
+        required={field.required}
+        description={field.description}
+        data={field.options.map((o) => ({ value: o.value, label: o.label || o.value }))}
+        value={value || null}
+        onChange={(v) => onChange(v || '')}
+        allowDeselect={false}
+      />
+    );
+  }
   if (field.type === 'textarea') {
     return (
       <Textarea
@@ -70,8 +84,10 @@ interface Props {
 }
 
 // WarehouseFormFields renders the warehouse provider selector and all
-// provider-driven fields (config, auth method, auth fields, credential,
-// filter). It is fully controlled — the parent owns `value` and reacts
+// provider-driven fields (config, auth method, auth fields, credential).
+// The row filter (filter_field / filter_value) is no longer offered here: the
+// form keeps whatever a data source already has and saves it back unchanged.
+// It is fully controlled — the parent owns `value` and reacts
 // to `onChange` events. Used by:
 //   - projects/new/page.tsx       (Step 2 of the new-project wizard)
 //   - WarehouseConfigPanel.tsx    (settings tab + plugin-overlaid wizards)
@@ -159,35 +175,61 @@ export function WarehouseFormFields({ providers, value, onChange, hasSavedCreden
       ))}
 
       {!isAuthorizationCode && authCredField && (
-        <Textarea
-          label={hasSavedCredential ? `Update ${authCredField.label}` : authCredField.label}
-          required={authCredField.required && !hasSavedCredential}
-          placeholder={authCredField.placeholder || `Enter ${authCredField.label.toLowerCase()}`}
-          description={(authCredField.description || '') + (hasSavedCredential ? ' Stored encrypted. Leave empty to keep current.' : ' Stored encrypted.')}
+        <CredentialInput
+          field={authCredField}
           value={value.credential}
-          onChange={(e) => onChange({ ...value, credential: e.target.value })}
-          minRows={3}
-          autosize
-          styles={{ input: { fontFamily: 'monospace', fontSize: '13px' } }}
+          onChange={(credential) => onChange({ ...value, credential })}
+          hasSavedCredential={hasSavedCredential}
         />
       )}
-
-      <Text size="sm" fw={600} mt="sm">Filter (optional)</Text>
-      <Text size="xs" c="dimmed">For shared datasets. Leave empty if the entire dataset is yours.</Text>
-      <Group grow>
-        <TextInput
-          label="Filter Field"
-          placeholder="e.g. app_id"
-          value={value.filterField}
-          onChange={(e) => onChange({ ...value, filterField: e.target.value })}
-        />
-        <TextInput
-          label="Filter Value"
-          placeholder="e.g. my-app-123"
-          value={value.filterValue}
-          onChange={(e) => onChange({ ...value, filterValue: e.target.value })}
-        />
-      </Group>
     </Stack>
+  );
+}
+
+/** A credential is one line (a password, a token, a connection string) unless
+ *  it is a key file: a JSON service-account key or a PEM private key. */
+export function isMultilineCredential(field: ConfigField): boolean {
+  return /json|pem|private key|key file|BEGIN/i.test(`${field.label} ${field.placeholder || ''}`);
+}
+
+// CredentialInput is the credential box: a real password field for a one-line
+// secret, a monospace text area for a key file.
+export function CredentialInput({ field, value, onChange, hasSavedCredential, label, description: given }: {
+  field: ConfigField;
+  value: string;
+  onChange: (v: string) => void;
+  hasSavedCredential?: boolean;
+  label?: string;
+  /** Replaces the hint under the label; null shows none (a host that says it elsewhere). */
+  description?: string | null;
+}) {
+  const shown = label ?? (hasSavedCredential ? `Update ${field.label}` : field.label);
+  const description = given === null ? '' : given ?? (field.description || '') + (hasSavedCredential ? ' Stored encrypted. Leave empty to keep current.' : ' Stored encrypted.');
+  const required = field.required && !hasSavedCredential;
+  if (isMultilineCredential(field)) {
+    return (
+      <Textarea
+        label={shown}
+        required={required}
+        placeholder={field.placeholder || `Enter ${field.label.toLowerCase()}`}
+        description={description.trim() || undefined}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        minRows={3}
+        autosize
+        styles={{ input: { fontFamily: 'monospace', fontSize: '13px' } }}
+      />
+    );
+  }
+  return (
+    <PasswordInput
+      label={shown}
+      required={required}
+      placeholder={hasSavedCredential ? 'Saved' : field.placeholder || undefined}
+      description={description.trim() || undefined}
+      value={value}
+      onChange={(e) => onChange(e.currentTarget.value)}
+      autoComplete="new-password"
+    />
   );
 }

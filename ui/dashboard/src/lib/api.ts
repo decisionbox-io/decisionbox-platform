@@ -2047,12 +2047,37 @@ export interface SecretEntryResponse {
   warning?: string;
 }
 
+/** A warehouse connection as typed, tested before it is saved. */
+export interface WarehouseCandidate {
+  warehouse: {
+    provider: string;
+    project_id?: string;
+    datasets: string[];
+    location?: string;
+    config: Record<string, string>;
+  };
+  credential?: string;
+}
+
+export interface WarehouseSchemasResult {
+  success: boolean;
+  supported?: boolean;
+  schemas?: string[];
+  error?: string;
+}
+
 export interface TestConnectionResult {
   success: boolean;
   error?: string;
   provider?: string;
   model?: string;
   datasets?: string[];
+  /**
+   * A warehouse test only: whether the account could change data, read from
+   * its own grants ("none", "write", or "unknown" where the source cannot
+   * tell). Absent from an older agent.
+   */
+  write_access?: { access: 'none' | 'write' | 'unknown'; found?: string[] };
 }
 
 // --- Vector Search Types ---
@@ -2798,6 +2823,19 @@ export const api = {
   // Connection testing
   testWarehouse: (projectId: string) =>
     request<TestConnectionResult>(`/api/v1/projects/${projectId}/test/warehouse`, { method: 'POST' }),
+  // Tests a connection that is not saved yet: the details as typed, and the
+  // credential (empty keeps the saved one). Nothing is saved; the agent reads
+  // the details from a short-lived record the API deletes right after.
+  testWarehouseCandidate: (projectId: string, candidate: WarehouseCandidate) =>
+    request<TestConnectionResult>(`/api/v1/projects/${projectId}/test/warehouse`, {
+      method: 'POST', body: JSON.stringify(candidate),
+    }),
+  // The schemas the account can read, for a connection saved or not.
+  // `supported` is false for a source that cannot list them.
+  listWarehouseSchemas: (projectId: string, candidate?: WarehouseCandidate) =>
+    request<WarehouseSchemasResult>(`/api/v1/projects/${projectId}/warehouse/schemas`, {
+      method: 'POST', ...(candidate ? { body: JSON.stringify(candidate) } : {}),
+    }),
   testLLM: (projectId: string) =>
     request<TestConnectionResult>(`/api/v1/projects/${projectId}/test/llm`, { method: 'POST' }),
   // Tests ONE layer's provider entry and model. The layer is omitted for the
