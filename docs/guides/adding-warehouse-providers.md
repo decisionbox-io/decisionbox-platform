@@ -286,7 +286,7 @@ Same pattern as LLM providers:
 - [ ] System tables filtered from ListTables (e.g., `pg_*`, `information_schema`)
 - [ ] SQLFixPrompt includes warehouse-specific SQL rules
 - [ ] ConfigFields includes all connection config options
-- [ ] AuthMethods declared with `type: "credential"` fields for secrets
+- [ ] AuthMethods declared with `type: "credential"` fields for secrets — **required**, and asserted by a test over every registered provider. The declaration is what tells the agent whether a datasource's stored credential is the identity it connects as: a method with a credential field (or an `authorization_code` flow) authenticates with what was stored, anything else authenticates as whatever the deployment already is. A provider that declares no methods records no identity, so its datasources rebuild their index on every run instead of risking the reuse of one built as somebody else.
 - [ ] Factory uses `switch cfg["auth_method"]` with a `default` error case
 - [ ] ProviderMeta includes DefaultPricing
 - [ ] ProviderMeta declares a short `Dialect` label (e.g. `"Snowflake SQL"`, `"T-SQL"`) — a clean display label, distinct from `SQLDialect()`'s verbose prompt text, available by slug via `GetProviderMeta`

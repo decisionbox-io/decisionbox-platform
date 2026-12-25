@@ -456,6 +456,58 @@ func TestInitWarehouseProviderWithCredential_FollowsASharedSlot(t *testing.T) {
 	}
 }
 
+// A stored credential the provider does not authenticate with is not an
+// identity, even though it is right there in the secret store.
+//
+// Switching a datasource to an ambient method does not delete the previous
+// method's secret — the config panel writes a replacement and never deletes —
+// so the stored value outlives the method that needed it. Hashing it would
+// record an identity that cannot move when the real one does: re-point the
+// deployment at another principal and every later comparison still finds the
+// same hash, so the index goes on serving sample rows as if the new principal
+// had read them.
+func TestInitWarehouseProviderWithCredential_AnIgnoredCredentialIsNotAnIdentity(t *testing.T) {
+	ctx := context.Background()
+	secrets := &fakeSecretProvider{store: map[string]string{
+		"p1/" + gowarehouse.CredentialsKey("wh_1"): "the-previous-methods-dsn",
+	}}
+	proj := func(method string) *models.Project {
+		return &models.Project{ID: "p1", Warehouses: []models.WarehouseConfig{{
+			ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
+			Config: map[string]string{gowarehouse.AuthMethodKey: method},
+		}}}
+	}
+
+	_, ambient, err := initWarehouseProviderWithCredential(ctx, proj("ambient"), "wh_1", secrets, "p1")
+	if err != nil {
+		t.Fatalf("init ambient: %v", err)
+	}
+	if ambient != "" {
+		t.Errorf("a credential the method ignores must leave the identity unestablished, got %q", ambient)
+	}
+
+	// The same datasource, the same stored credential, under the method that
+	// does authenticate with it — so the empty answer above is the method's
+	// doing and not a broken read.
+	_, withCred, err := initWarehouseProviderWithCredential(ctx, proj("password"), "wh_1", secrets, "p1")
+	if err != nil {
+		t.Fatalf("init password: %v", err)
+	}
+	if withCred == "" {
+		t.Error("a credential the method authenticates with must produce a fingerprint")
+	}
+
+	// A method the provider does not declare cannot be reasoned about, so it
+	// answers the same way an ambient one does rather than assuming.
+	_, unknown, err := initWarehouseProviderWithCredential(ctx, proj("invented"), "wh_1", secrets, "p1")
+	if err != nil {
+		t.Fatalf("init unknown: %v", err)
+	}
+	if unknown != "" {
+		t.Errorf("an undeclared method must leave the identity unestablished, got %q", unknown)
+	}
+}
+
 // A deployment whose vector width is not known yields NO identity, which
 // declines reuse.
 //

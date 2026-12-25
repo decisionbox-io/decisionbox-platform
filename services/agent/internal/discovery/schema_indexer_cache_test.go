@@ -51,6 +51,10 @@ type stubCache struct {
 	columns       map[string][]models.ColumnInfo
 	findErr       error
 	saveErr       error
+	// onSave runs at the moment of the replacement, before it is applied, so a
+	// test can observe what the rest of the world looks like while a rebuild
+	// is halfway through: the cache is about to change and the index has not.
+	onSave func()
 	touchErr      error
 	finds         int32
 	saves         int32
@@ -88,6 +92,9 @@ func (c *stubCache) Find(_ context.Context, projectID, warehouseID, hash string)
 
 func (c *stubCache) Save(_ context.Context, projectID, warehouseID, hash string, schemas map[string]models.TableSchema) error {
 	atomic.AddInt32(&c.saves, 1)
+	if c.onSave != nil {
+		c.onSave()
+	}
 	c.savedKey.projectID = projectID
 	c.savedKey.warehouseID = warehouseID
 	c.savedKey.hash = hash

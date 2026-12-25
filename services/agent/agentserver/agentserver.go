@@ -531,8 +531,21 @@ func initWarehouseProviderWithCredential(ctx context.Context, project *models.Pr
 	// identity recorded alongside an index is the one that collected its
 	// samples. Hashed, never carried: a credential is a secret and this value
 	// is stored and logged.
+	//
+	// Only when the provider actually authenticates with it. A stored
+	// credential is not evidence of anything on its own: switching a datasource
+	// to an ambient method — BigQuery to ADC, Redshift to an instance role —
+	// leaves the previous method's secret in the store, because the config
+	// panel writes a replacement and never deletes. Hashing it would record an
+	// identity that CANNOT move when the real one does, so re-pointing the
+	// deployment at a different principal would leave every later comparison
+	// equal, and the index's sample rows would go on being served as if they
+	// had been read as the new one.
+	//
+	// Empty means "cannot be established", which is a refusal to reuse rather
+	// than a match — see discovery.Decide.
 	fingerprint := ""
-	if cred := whCfg["credentials_json"]; cred != "" {
+	if cred := whCfg["credentials_json"]; cred != "" && gowarehouse.CredentialEstablishesIdentity(wh.Provider, whCfg) {
 		sum := sha256.Sum256([]byte(cred))
 		fingerprint = hex.EncodeToString(sum[:])
 	}

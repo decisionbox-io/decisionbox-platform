@@ -1396,9 +1396,41 @@ func (si *SchemaIndexer) previousColumns(ctx context.Context, opts IndexOptions,
 	return previous
 }
 
-// beforeRebuild runs the caller's pre-rebuild hook, recording a failure on the
-// run's progress so the dashboard reports it rather than only the exit code.
+// beforeRebuild retires the previous structure record, then runs the caller's
+// pre-rebuild hook — recording a failure of either on the run's progress so the
+// dashboard reports it rather than only the exit code.
+//
+// # Why the record goes first
+//
+// It describes the cache and the index this rebuild is about to replace, and
+// the replacement is not atomic: discovery rewrites the cached schemas, and the
+// descriptions and vectors follow minutes or hours later. A run interrupted in
+// that window — an evicted pod, an OOM — leaves a record vouching for an index
+// that is gone and a cache that has been replaced.
+//
+// That combination reads as healthy. The structure matches, the previous run's
+// points are all still there, and the cache is complete, so the next run
+// reuses — over sample rows the interrupted run read, which is the one thing
+// the record exists to rule out. Enough for a leak: a credential swapped for a
+// wider one, a run killed mid-rebuild, the credential swapped back, and every
+// check passes while the cache holds rows the restored credential may not read.
+//
+// Retiring it first costs one delete and makes the invariant unconditional: a
+// baseline exists only when a completed run vouched for it. Nothing is lost by
+// going early — everything the change record needs was read when the decision
+// was taken and is carried in memory.
+//
+// A delete that fails FAILS the run, before anything has been mutated. The
+// alternative is to rebuild with the stale record standing, which is the state
+// this exists to prevent.
 func (si *SchemaIndexer) beforeRebuild(ctx context.Context, opts IndexOptions) error {
+	if si.Fingerprints != nil && si.WarehouseHash != "" {
+		if err := si.Fingerprints.Clear(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash); err != nil {
+			msg := fmt.Sprintf("could not retire the previous structure record before rebuilding, so a run interrupted mid-rebuild would leave it vouching for an index this one replaces: %v", err)
+			si.recordErr(ctx, opts.ProjectID, msg)
+			return fmt.Errorf("schema_indexer: %s", msg)
+		}
+	}
 	if si.BeforeRebuild == nil {
 		return nil
 	}
@@ -1546,6 +1578,17 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 	// No record is the honest answer to all three. Such a datasource never
 	// reuses its index, which is exactly what it did before any of this existed,
 	// and the re-index is how its missing tables get another attempt.
+	// Recorded before the index is judged, because a change that was DETECTED
+	// happened whether or not the rebuild it triggered came out complete. It
+	// used to sit at the end, after the branch below returns, so a structural
+	// change plus one table that would not describe lost the change for good:
+	// no record is written, so the next run has no baseline, compares nothing,
+	// and the history is permanently missing the one entry that explains why
+	// the warehouse looks different.
+	if pass.Decision.Reason == ReasonStructureChanged && pass.Decision.Delta.Any() {
+		si.recordChange(ctx, opts, pass)
+	}
+
 	missing := missingFromIndex(read, indexed)
 	if pass.Current.Empty() || !complete || len(missing) > 0 {
 		why := "the structure could not be read"
@@ -1561,9 +1604,9 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 			"warehouse_id": si.WarehouseID,
 			"why":          why,
 		}).Info("schema_indexer: not recording a structure for this index; the next re-index will rebuild rather than compare")
-		if err := si.Fingerprints.Clear(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash); err != nil {
-			applog.WithError(err).Warn("schema_indexer: could not clear the previous structure record; a later run could reuse an index this one replaced")
-		}
+		// Nothing to clear: beforeRebuild retired the previous record before
+		// this run mutated anything, so leaving without writing one is what
+		// leaves none.
 		return
 	}
 
@@ -1584,10 +1627,6 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 	}
 	if err := si.Fingerprints.Save(ctx, entry); err != nil {
 		applog.WithError(err).Warn("schema_indexer: could not record this datasource's structure; the next index run will rebuild rather than compare")
-	}
-
-	if pass.Decision.Reason == ReasonStructureChanged && pass.Decision.Delta.Any() {
-		si.recordChange(ctx, opts, pass)
 	}
 }
 

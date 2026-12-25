@@ -131,6 +131,7 @@ type stubFingerprints struct {
 	saved     []*models.SchemaFingerprintEntry
 	validated int
 	cleared   int
+	clearErr  error
 }
 
 func (s *stubFingerprints) Find(context.Context, string, string, string) (*models.SchemaFingerprintEntry, error) {
@@ -150,6 +151,9 @@ func (s *stubFingerprints) Validate(context.Context, string, string, string, str
 
 func (s *stubFingerprints) Clear(context.Context, string, string, string) error {
 	s.cleared++
+	if s.clearErr != nil {
+		return s.clearErr
+	}
 	s.entry = nil
 	return nil
 }
@@ -983,5 +987,129 @@ func TestBuildIndex_ARebuildRunsThePreflightFirst(t *testing.T) {
 	}
 	if h.qdrant.deletes != 0 || h.qdrant.upserts != 0 {
 		t.Error("the pre-flight must run before anything is cleared or written")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The order a rebuild does things in
+// ---------------------------------------------------------------------------
+
+// The previous record is retired BEFORE the cache it describes is replaced.
+//
+// The replacement is not atomic — discovery rewrites the cached schemas and the
+// descriptions and vectors follow minutes later — so a run interrupted in that
+// window must not leave a record vouching for an index that is gone over a
+// cache that has been replaced. That combination reads as healthy to every
+// check: the structure matches, the previous points are all still there, and
+// the cache is complete. The next run would then reuse, over sample rows the
+// interrupted run read as whatever identity it was running as.
+func TestBuildIndex_TheBaselineIsRetiredBeforeTheCacheIsReplaced(t *testing.T) {
+	h := newSkipHarness(t)
+	h.fingerprinter.read = StructureRead{Source: FingerprintSourceBulk, Tables: []TableStructure{
+		tbl("sales.orders", col("id", "INT64")),
+	}}
+	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
+		"sales.orders": {TableName: "sales.orders"},
+	}}
+	h.indexer.Blurber = workingBlurber(t)
+	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+
+	var recordStoodAtSave bool
+	h.cache.onSave = func() { recordStoodAtSave = h.fingerprints.entry != nil }
+
+	if _, err := h.build(t); err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	if h.cache.saves == 0 {
+		t.Fatal("the test proves nothing unless the rebuild replaced the cache")
+	}
+	if recordStoodAtSave {
+		t.Error("the previous record was still standing while the cache was replaced; a run killed there leaves it vouching for an index that is gone")
+	}
+}
+
+// A record that cannot be retired fails the run, and fails it before anything
+// has been touched.
+//
+// Rebuilding with the stale record standing is the state the retirement exists
+// to prevent, so carrying on would be the bug with an extra step. Nothing has
+// been mutated at that point, which is what makes failing the cheap answer: the
+// next re-index starts from exactly where this one found things.
+func TestBuildIndex_ARecordThatCannotBeRetiredFailsTheRun(t *testing.T) {
+	h := newSkipHarness(t)
+	h.fingerprints.clearErr = errors.New("connection reset by peer")
+	h.fingerprinter.read = StructureRead{Source: FingerprintSourceBulk, Tables: []TableStructure{
+		tbl("sales.orders", col("id", "INT64")),
+	}}
+	discovery := &stubSchemaSource{result: map[string]models.TableSchema{
+		"sales.orders": {TableName: "sales.orders"},
+	}}
+	h.indexer.Discovery = discovery
+	h.indexer.Blurber = workingBlurber(t)
+	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+
+	_, err := h.build(t)
+	if err == nil {
+		t.Fatal("a rebuild that cannot retire the previous record must fail")
+	}
+	if !strings.Contains(err.Error(), "retire") {
+		t.Errorf("the error must say what could not be done: %v", err)
+	}
+	if discovery.calls() != 0 {
+		t.Error("the run must fail before it reads the source")
+	}
+	if h.cache.saves != 0 {
+		t.Error("the run must fail before it replaces the cache")
+	}
+	if h.qdrant.upserts != 0 || h.qdrant.deletes != 0 {
+		t.Error("the run must fail before it touches the index")
+	}
+}
+
+// A change that was DETECTED is recorded even when the rebuild it triggered
+// comes out incomplete.
+//
+// The two answers are independent: the index cannot be vouched for, so no
+// baseline is written — but the warehouse did change, and that is the only
+// record of it. Writing it at the end, after the no-baseline branch returns,
+// lost it for good: with no baseline the next run compares nothing, so the
+// history was permanently missing the entry explaining why the warehouse looks
+// different.
+func TestBuildIndex_ADetectedChangeIsRecordedEvenWhenTheRebuildIsIncomplete(t *testing.T) {
+	h := newSkipHarness(t)
+	h.fingerprinter.read = StructureRead{Source: FingerprintSourceBulk, Tables: []TableStructure{
+		tbl("sales.orders", col("id", "INT64"), col("total", "STRING")),
+		tbl("sales.shipments", col("id", "INT64")),
+	}}
+	h.cache.columns = map[string][]models.ColumnInfo{
+		"sales.orders": {{Name: "id", Type: "INT64"}, {Name: "total", Type: "FLOAT64"}},
+	}
+	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
+		"sales.orders":    {TableName: "sales.orders"},
+		"sales.shipments": {TableName: "sales.shipments"},
+	}}
+	// One of the two tables will not describe, so the index this run leaves is
+	// missing it.
+	h.indexer.Blurber = partiallyFailingBlurber(t, "sales.shipments")
+	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+
+	if _, err := h.build(t); err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	if len(h.fingerprints.saved) != 0 {
+		t.Fatalf("an index missing a described table must not be recorded as reusable: %+v", h.fingerprints.saved)
+	}
+	if len(h.changes.records) != 1 {
+		t.Fatalf("the detected change must be recorded whatever the index came out like, got %d records", len(h.changes.records))
+	}
+	rec := h.changes.records[0]
+	if len(rec.AddedTables) != 1 || rec.AddedTables[0] != "sales.shipments" {
+		t.Errorf("added = %v, want [sales.shipments]", rec.AddedTables)
+	}
+	if len(rec.RetypedTables) != 1 || rec.RetypedTables[0].Table != "sales.orders" {
+		t.Fatalf("retyped = %+v, want sales.orders", rec.RetypedTables)
+	}
+	if c := rec.RetypedTables[0].RetypedColumns; len(c) != 1 || c[0].From != "FLOAT64" || c[0].To != "STRING" {
+		t.Errorf("retyped columns = %+v, want total FLOAT64 -> STRING", c)
 	}
 }

@@ -95,3 +95,74 @@ func SharedCredentialKey(consumer, id string) (string, bool) {
 	sum := sha256.Sum256([]byte(consumer + "\x00" + id))
 	return sharedCredentialPrefix + "-" + hex.EncodeToString(sum[:16]), true
 }
+
+// SelectedAuthMethod returns the auth method a datasource's configuration
+// selects, and whether it could be established.
+//
+// The method named by AuthMethodKey, or — when the config names none — the
+// provider's FIRST declared method. First is what the selector defaults to,
+// and every credential library here defaults the same way, so a datasource
+// configured before the selector existed resolves to what it has been using
+// all along.
+//
+// Reports false when the provider is not registered, declares no methods at
+// all, or the config names one it does not declare. Callers decide what to do
+// with "cannot tell" — it is not the same as "no credential".
+func SelectedAuthMethod(provider string, cfg ProviderConfig) (AuthMethod, bool) {
+	meta, ok := GetProviderMeta(provider)
+	if !ok || len(meta.AuthMethods) == 0 {
+		return AuthMethod{}, false
+	}
+	id := cfg[AuthMethodKey]
+	if id == "" {
+		return meta.AuthMethods[0], true
+	}
+	for _, m := range meta.AuthMethods {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	return AuthMethod{}, false
+}
+
+// UsesStoredCredential reports whether this method authenticates with the
+// credential stored for the datasource, rather than with an ambient identity
+// the deployment supplies.
+//
+// Two shapes count. A method with a FieldTypeCredential field is a form whose
+// value IS the credential. A FlowAuthorizationCode method renders no form at
+// all — its credential is the durable token a consent produced — so testing
+// the fields alone would read it as ambient.
+//
+// Everything else authenticates as whatever the process already is: an
+// instance profile, a workload identity, an ADC chain. A credential may well
+// be stored for such a datasource — switching a method does not delete what
+// the previous one needed — and it plays no part in the connection.
+func (m AuthMethod) UsesStoredCredential() bool {
+	if m.Flow == FlowAuthorizationCode {
+		return true
+	}
+	for _, f := range m.Fields {
+		if f.Type == FieldTypeCredential {
+			return true
+		}
+	}
+	return false
+}
+
+// CredentialEstablishesIdentity reports whether the credential stored for a
+// datasource identifies who the provider will connect as.
+//
+// Asked before recording a credential's fingerprint alongside an index, where
+// the question is not "is there a credential?" but "is this credential what
+// the connection is made with?". For an ambient method it is not: the stored
+// value is ignored, so hashing it would record an identity that cannot change
+// when the real one does — and a later run comparing the two would find them
+// equal and reuse sample rows collected as somebody else.
+//
+// False when the method cannot be established, which is the same answer for
+// the same reason: an identity that cannot be shown is not an identity.
+func CredentialEstablishesIdentity(provider string, cfg ProviderConfig) bool {
+	m, ok := SelectedAuthMethod(provider, cfg)
+	return ok && m.UsesStoredCredential()
+}
