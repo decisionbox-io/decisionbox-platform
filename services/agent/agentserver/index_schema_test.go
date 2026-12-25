@@ -2,6 +2,8 @@ package agentserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -362,6 +364,18 @@ func TestEmbeddingDeploymentIdentity_SeparatesDeployments(t *testing.T) {
 	}
 }
 
+// identityOf builds the provider and asks for the identity of the credential it
+// was built with, which is what the index path does. The identity is a function
+// because computing it is deliberately slow and only an index run wants it.
+func identityOf(t *testing.T, label string, p *models.Project, whID string, secrets *fakeSecretProvider) string {
+	t.Helper()
+	_, identity, err := initWarehouseProviderWithCredential(context.Background(), p, whID, secrets, "p1")
+	if err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+	return identity()
+}
+
 // The credential fingerprint identifies which identity collected an index's
 // sample rows, and is taken from the credential the provider was ACTUALLY
 // built with.
@@ -372,7 +386,6 @@ func TestEmbeddingDeploymentIdentity_SeparatesDeployments(t *testing.T) {
 // then compare equal and go on reusing rows the current, more restricted
 // credential was never authorised to read.
 func TestInitWarehouseProviderWithCredential_Fingerprint(t *testing.T) {
-	ctx := context.Background()
 	key := gowarehouse.CredentialsKey("wh_1")
 	proj := func() *models.Project {
 		return &models.Project{
@@ -384,10 +397,7 @@ func TestInitWarehouseProviderWithCredential_Fingerprint(t *testing.T) {
 	}
 
 	secrets := &fakeSecretProvider{store: map[string]string{"p1/" + key: "super-secret-dsn"}}
-	_, got, err := initWarehouseProviderWithCredential(ctx, proj(), "wh_1", secrets, "p1")
-	if err != nil {
-		t.Fatalf("init: %v", err)
-	}
+	got := identityOf(t, "init", proj(), "wh_1", secrets)
 	if got == "" {
 		t.Fatal("a readable credential must produce a fingerprint")
 	}
@@ -396,28 +406,19 @@ func TestInitWarehouseProviderWithCredential_Fingerprint(t *testing.T) {
 	}
 
 	// Stable for the same credential, different for another.
-	_, again, err := initWarehouseProviderWithCredential(ctx, proj(), "wh_1", secrets, "p1")
-	if err != nil {
-		t.Fatalf("init: %v", err)
-	}
+	again := identityOf(t, "init again", proj(), "wh_1", secrets)
 	if again != got {
 		t.Error("the fingerprint must be stable for an unchanged credential")
 	}
 	secrets.store["p1/"+key] = "a-more-restricted-dsn"
-	_, swapped, err := initWarehouseProviderWithCredential(ctx, proj(), "wh_1", secrets, "p1")
-	if err != nil {
-		t.Fatalf("init: %v", err)
-	}
+	swapped := identityOf(t, "init swapped", proj(), "wh_1", secrets)
 	if swapped == got {
 		t.Fatal("a swapped credential must change the fingerprint; otherwise the index keeps serving rows the previous identity read")
 	}
 
 	// A datasource with no stored credential runs on the ambient identity, and
 	// answers empty rather than failing — an ordinary shape, not a gap.
-	_, ambient, err := initWarehouseProviderWithCredential(ctx, proj(), "wh_1", &fakeSecretProvider{store: map[string]string{}}, "p1")
-	if err != nil {
-		t.Fatalf("init: %v", err)
-	}
+	ambient := identityOf(t, "init with no credential", proj(), "wh_1", &fakeSecretProvider{store: map[string]string{}})
 	if ambient != "" {
 		t.Errorf("an ambient-credential datasource must answer empty, got %q", ambient)
 	}
@@ -426,7 +427,6 @@ func TestInitWarehouseProviderWithCredential_Fingerprint(t *testing.T) {
 // A datasource that NAMES a shared credential is fingerprinted from that slot,
 // because that is the credential the provider is built with.
 func TestInitWarehouseProviderWithCredential_FollowsASharedSlot(t *testing.T) {
-	ctx := context.Background()
 	shared, ok := gowarehouse.SharedCredentialKey("test-tabular-source", "team-warehouse")
 	if !ok {
 		t.Fatal("expected a legal shared key")
@@ -443,14 +443,8 @@ func TestInitWarehouseProviderWithCredential_FollowsASharedSlot(t *testing.T) {
 		ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
 	}}}
 
-	_, fromShared, err := initWarehouseProviderWithCredential(ctx, withRef, "wh_1", secrets, "p1")
-	if err != nil {
-		t.Fatalf("init with ref: %v", err)
-	}
-	_, fromDerived, err := initWarehouseProviderWithCredential(ctx, plain, "wh_1", secrets, "p1")
-	if err != nil {
-		t.Fatalf("init plain: %v", err)
-	}
+	fromShared := identityOf(t, "init with ref", withRef, "wh_1", secrets)
+	fromDerived := identityOf(t, "init plain", plain, "wh_1", secrets)
 	if fromShared == fromDerived {
 		t.Fatal("a datasource naming a shared credential must be fingerprinted from that slot, not its own")
 	}
@@ -467,7 +461,6 @@ func TestInitWarehouseProviderWithCredential_FollowsASharedSlot(t *testing.T) {
 // same hash, so the index goes on serving sample rows as if the new principal
 // had read them.
 func TestInitWarehouseProviderWithCredential_AnIgnoredCredentialIsNotAnIdentity(t *testing.T) {
-	ctx := context.Background()
 	secrets := &fakeSecretProvider{store: map[string]string{
 		"p1/" + gowarehouse.CredentialsKey("wh_1"): "the-previous-methods-dsn",
 	}}
@@ -478,10 +471,7 @@ func TestInitWarehouseProviderWithCredential_AnIgnoredCredentialIsNotAnIdentity(
 		}}}
 	}
 
-	_, ambient, err := initWarehouseProviderWithCredential(ctx, proj("ambient"), "wh_1", secrets, "p1")
-	if err != nil {
-		t.Fatalf("init ambient: %v", err)
-	}
+	ambient := identityOf(t, "init ambient", proj("ambient"), "wh_1", secrets)
 	if ambient != "" {
 		t.Errorf("a credential the method ignores must leave the identity unestablished, got %q", ambient)
 	}
@@ -489,20 +479,14 @@ func TestInitWarehouseProviderWithCredential_AnIgnoredCredentialIsNotAnIdentity(
 	// The same datasource, the same stored credential, under the method that
 	// does authenticate with it — so the empty answer above is the method's
 	// doing and not a broken read.
-	_, withCred, err := initWarehouseProviderWithCredential(ctx, proj("password"), "wh_1", secrets, "p1")
-	if err != nil {
-		t.Fatalf("init password: %v", err)
-	}
+	withCred := identityOf(t, "init password", proj("password"), "wh_1", secrets)
 	if withCred == "" {
 		t.Error("a credential the method authenticates with must produce a fingerprint")
 	}
 
 	// A method the provider does not declare cannot be reasoned about, so it
 	// answers the same way an ambient one does rather than assuming.
-	_, unknown, err := initWarehouseProviderWithCredential(ctx, proj("invented"), "wh_1", secrets, "p1")
-	if err != nil {
-		t.Fatalf("init unknown: %v", err)
-	}
+	unknown := identityOf(t, "init undeclared", proj("invented"), "wh_1", secrets)
 	if unknown != "" {
 		t.Errorf("an undeclared method must leave the identity unestablished, got %q", unknown)
 	}
@@ -527,5 +511,50 @@ func TestEmbeddingDeploymentIdentity_UnknownWidthHasNoIdentity(t *testing.T) {
 	}
 	if got := embeddingDeploymentIdentity(cfg, &stubEmbedProvider{model: "text-embedding-3-large", dims: 3072}); got == "" {
 		t.Fatal("a known width must yield an identity")
+	}
+}
+
+// The recorded identity is a password hash, not a digest of the credential.
+//
+// For the password auth methods the stored credential IS the password, and a
+// deployment keeping its secrets in a provider-backed store deliberately keeps
+// them out of MongoDB. A plain SHA-256 put a verifier there: offline,
+// wordlist-speed, and — being deterministic and unsalted — equal across every
+// project that shares a password.
+func TestCredentialFingerprint_IsNotADigestOfTheCredential(t *testing.T) {
+	const password = "hunter2"
+	got := credentialFingerprint("p1", "wh_1", "postgres", password)
+
+	if got == "" {
+		t.Fatal("a credential must produce an identity")
+	}
+	if strings.Contains(got, password) {
+		t.Fatalf("the identity must never carry the credential: %s", got)
+	}
+	digest := sha256.Sum256([]byte(password))
+	if strings.Contains(got, hex.EncodeToString(digest[:])) {
+		t.Error("the identity must not be a digest of the credential; a database dump would then be a password verifier")
+	}
+	if !strings.HasPrefix(got, "a2:") {
+		t.Errorf("the identity must name the function that produced it, so a change of parameters is explicable: %s", got)
+	}
+
+	// Salted per datasource: the same password in two projects, or on two
+	// datasources, must not compare equal — equal fingerprints would say "these
+	// share a credential" to anyone reading the collection, and one
+	// precomputation would cover every row.
+	if credentialFingerprint("p2", "wh_1", "postgres", password) == got {
+		t.Error("the same credential in another project must not produce the same identity")
+	}
+	if credentialFingerprint("p1", "wh_2", "postgres", password) == got {
+		t.Error("the same credential on another datasource must not produce the same identity")
+	}
+
+	// And it still answers the question it exists for.
+	if credentialFingerprint("p1", "wh_1", "postgres", password) != got {
+		t.Error("the identity must be stable for an unchanged credential")
+	}
+	if credentialFingerprint("p1", "wh_1", "postgres", "hunter3") == got {
+		t.Error("a changed credential must change the identity")
 	}
 }

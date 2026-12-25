@@ -18,6 +18,7 @@ import (
 	"time"
 
 	pb "github.com/qdrant/go-client/qdrant"
+	"golang.org/x/crypto/argon2"
 
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
@@ -429,15 +430,16 @@ func warehouseCredentialKey(wh models.WarehouseConfig) (key, sharedRef string, e
 //
 // Callers that must know WHICH credential it was built with use
 // initWarehouseProviderWithCredential instead; this one is the plain form every
-// other caller wants.
+// other caller wants — and it never pays for the identity, which is deliberately
+// expensive to compute.
 func initWarehouseProvider(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, error) {
 	provider, _, err := initWarehouseProviderWithCredential(ctx, project, warehouseID, secretProvider, projectID)
 	return provider, err
 }
 
-// initWarehouseProviderWithCredential builds the provider and returns a
-// fingerprint of the credential it was actually built with — a hash, never the
-// credential.
+// initWarehouseProviderWithCredential builds the provider and returns a way to
+// ask for a fingerprint of the credential it was actually built with — a
+// one-way function of it, never the credential.
 //
 // A second, independent read of the secret is NOT equivalent, and the
 // difference is the wrong way round: a credential rotating between the two
@@ -447,13 +449,14 @@ func initWarehouseProvider(ctx context.Context, project *models.Project, warehou
 // was never authorised to read — the exact failure the fingerprint exists to
 // prevent, introduced by the way it was taken.
 //
-// Empty when the datasource has no readable credential, which is an ordinary
-// shape: a source running on the ambient identity of whatever the agent is
-// deployed as.
-func initWarehouseProviderWithCredential(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, string, error) {
+// Returned as a function and not a value because computing it is deliberately
+// slow (see credentialFingerprint) and almost no caller wants it: a provider is
+// built for every Ask turn, and only an index run records an identity. Always
+// non-nil; it answers "" when there is no identity to establish.
+func initWarehouseProviderWithCredential(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, func() string, error) {
 	wh, ok := project.WarehouseByID(warehouseID)
 	if !ok || wh.Provider == "" {
-		return nil, "", fmt.Errorf("no warehouse provider configured")
+		return nil, nil, fmt.Errorf("no warehouse provider configured")
 	}
 
 	// A dataset is required only of a source that has datasets. A
@@ -463,7 +466,7 @@ func initWarehouseProviderWithCredential(ctx context.Context, project *models.Pr
 	// registration, so this needs no connection and no credentials.
 	datasets := wh.Datasets
 	if len(datasets) == 0 && gowarehouse.RequiresDataset(wh.Provider) {
-		return nil, "", fmt.Errorf("no datasets configured in project")
+		return nil, nil, fmt.Errorf("no datasets configured in project")
 	}
 
 	whCfg := gowarehouse.ProviderConfig{
@@ -485,7 +488,7 @@ func initWarehouseProviderWithCredential(ctx context.Context, project *models.Pr
 	// found, which is no more a provider's business than the key it replaces.
 	credentialKey, sharedRef, err := warehouseCredentialKey(wh)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	delete(whCfg, gowarehouse.CredentialRefKey)
 
@@ -503,21 +506,21 @@ func initWarehouseProviderWithCredential(ctx context.Context, project *models.Pr
 		// service account, against a project the customer chose. Refuse instead,
 		// whether the slot is empty, absent, or unreadable.
 		if err == nil {
-			return nil, "", fmt.Errorf("data source %q reads a shared credential that is stored but empty", wh.ID)
+			return nil, nil, fmt.Errorf("data source %q reads a shared credential that is stored but empty", wh.ID)
 		}
-		return nil, "", fmt.Errorf("data source %q reads a shared credential that is not available: %w", wh.ID, err)
+		return nil, nil, fmt.Errorf("data source %q reads a shared credential that is not available: %w", wh.ID, err)
 
 	case err != nil && !errors.Is(err, gosecrets.ErrNotFound):
 		applog.WithError(err).Warn("Failed to read warehouse credentials from secret provider")
 	}
 
 	if err := applyOAuthAppRegistration(ctx, secretProvider, wh.Provider, whCfg); err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 
 	provider, err := gowarehouse.NewProvider(wh.Provider, whCfg)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to create warehouse provider (%s): %w", wh.Provider, err)
+		return nil, nil, fmt.Errorf("failed to create warehouse provider (%s): %w", wh.Provider, err)
 	}
 	provider = gowarehouse.ApplyMiddleware(provider)
 
@@ -544,12 +547,62 @@ func initWarehouseProviderWithCredential(ctx context.Context, project *models.Pr
 	//
 	// Empty means "cannot be established", which is a refusal to reuse rather
 	// than a match — see discovery.Decide.
-	fingerprint := ""
-	if cred := whCfg["credentials_json"]; cred != "" && gowarehouse.CredentialEstablishesIdentity(wh.Provider, whCfg) {
-		sum := sha256.Sum256([]byte(cred))
-		fingerprint = hex.EncodeToString(sum[:])
+	cred := whCfg["credentials_json"]
+	identity := func() string {
+		if cred == "" || !gowarehouse.CredentialEstablishesIdentity(wh.Provider, whCfg) {
+			return ""
+		}
+		return credentialFingerprint(projectID, wh.ID, wh.Provider, cred)
 	}
-	return provider, fingerprint, nil
+	return provider, identity, nil
+}
+
+// credentialFingerprint is the value recorded alongside an index to say which
+// credential its sample rows were read under.
+//
+// # Why this is not a SHA-256 of the credential
+//
+// It was, and that put a password verifier in MongoDB. For the password auth
+// methods — PostgreSQL, SQL Server, Snowflake and others — the stored
+// credential IS the password, and a deployment that keeps its secrets in a
+// provider-backed store (GCP Secret Manager, Azure Key Vault) deliberately
+// keeps them OUT of MongoDB. A plain digest hands anyone with a database dump
+// an offline, wordlist-speed check against every candidate password, and —
+// being deterministic and unsalted — tells them which projects share one.
+//
+// So the fingerprint is a password hash, and is built like one:
+//
+//   - argon2id, which is memory-hard, so the dump is worth roughly nothing: a
+//     wordlist runs at tens of guesses per second per core instead of billions.
+//   - Salted per datasource, derived from its identity rather than stored. A
+//     per-document random salt would be better still, but the comparison
+//     happens where only the recorded value is in hand, and deriving it keeps
+//     this a plain string equality. Distinctness is what a salt is for here —
+//     it stops one precomputation covering every row, and stops equal
+//     fingerprints revealing a shared password.
+//
+// The cost is paid once per index run, against a pass that reads a warehouse's
+// whole structure, so it does not show up. It is why this is computed on
+// demand rather than for every provider the agent builds.
+//
+// # Why not an HMAC
+//
+// Better, and it needs a key that is not in MongoDB — which means either new
+// deployment configuration or the agent writing to the secret store, a
+// permission deployments do not grant it today. A key would make this
+// unattackable rather than expensive to attack; it is the right next step, not
+// a reason to keep a bare digest in the meantime.
+func credentialFingerprint(projectID, warehouseID, provider, credential string) string {
+	// Domain-separated so this salt cannot collide with any other use of the
+	// same identifiers, and versioned so a future change of parameters is a
+	// distinguishable value rather than a silent mismatch. A mismatch is the
+	// harmless direction — one rebuild — but it should be explicable.
+	salt := sha256.Sum256([]byte("decisionbox/schema-index/credential-fingerprint/v1\x00" +
+		projectID + "\x00" + warehouseID + "\x00" + provider))
+	// time=2, memory=32 MiB, threads=2: the interactive end of argon2id, chosen
+	// so a run pays tens of milliseconds and a cracker pays everything.
+	sum := argon2.IDKey([]byte(credential), salt[:], 2, 32*1024, 2, 32)
+	return "a2:" + hex.EncodeToString(sum)
 }
 
 func initQdrant(ctx context.Context, cfg *config.Config) (vectorstore.Provider, func(), error) {

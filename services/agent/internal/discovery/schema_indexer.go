@@ -283,7 +283,7 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 	if pass.Decision.Skip {
 		return si.reuseIndex(ctx, opts, pass, start), nil
 	}
-	if err := si.beforeRebuild(ctx, opts); err != nil {
+	if err := si.beforeRebuild(ctx, opts, pass); err != nil {
 		return nil, err
 	}
 
@@ -874,7 +874,7 @@ func (si *SchemaIndexer) buildCatalogIndex(ctx context.Context, opts IndexOption
 	if pass.Decision.Skip {
 		return si.reuseIndex(ctx, opts, pass, start), nil
 	}
-	if err := si.beforeRebuild(ctx, opts); err != nil {
+	if err := si.beforeRebuild(ctx, opts, pass); err != nil {
 		return nil, err
 	}
 
@@ -972,16 +972,31 @@ func (si *SchemaIndexer) buildCatalogIndex(ctx context.Context, opts IndexOption
 	// only clears the warehouses it still indexes. The cache entry, keyed by
 	// the current config hash, is that authority.
 	//
-	// Best-effort, and deliberately after the upsert: a failure here leaves a
-	// usable index that consumers will treat as unindexed until the next run,
-	// which is the safe direction. Losing the points would not be.
-	catalogSaved := si.saveCatalogCache(ctx, opts.ProjectID, items, indexable)
+	// After the upsert, deliberately: this entry is what makes the points
+	// findable, so writing it first and then failing to upsert would advertise
+	// an index that is not there.
+	//
+	// A failure FAILS the run, for the reason the table path fails: the save
+	// clears the previous entry before writing the new one, so a failure in the
+	// clear leaves the PREVIOUS catalog's refs standing — under the same
+	// configuration hash, beside points that have just been replaced. A
+	// consumer would then read an item this source no longer offers as current,
+	// or reject one it does. (A failure after the clear leaves no entry at all,
+	// which reads as unindexed and is the safe direction — but nothing here can
+	// tell the two apart, and only one of them is safe.) Re-indexing no longer
+	// empties the cache up front, so there is no longer a wipe making this
+	// harmless.
+	if !si.saveCatalogCache(ctx, opts.ProjectID, items, indexable) {
+		msg := "could not replace this datasource's cached catalog, so the previous one may still be standing beside an index that has been replaced"
+		si.recordErr(ctx, opts.ProjectID, msg)
+		return nil, fmt.Errorf("schema_indexer: %s", msg)
+	}
 
 	// And what it was built from. A catalog source has one cache row rather
 	// than one per table, so nothing here can be undescribed: the items either
 	// reached the index or were dropped as unusable, and a dropped item is
 	// recorded in the structure exactly as the source reported it.
-	si.recordStructure(ctx, opts, pass, pass.Read.Keys(), catalogSaved)
+	si.recordStructure(ctx, opts, pass, pass.Read.Keys(), true)
 
 	// Close out progress. The catalog path has no per-item leg to report
 	// against — one metadata read, one embedding batch, one upsert — so the
@@ -1423,13 +1438,30 @@ func (si *SchemaIndexer) previousColumns(ctx context.Context, opts IndexOptions,
 // A delete that fails FAILS the run, before anything has been mutated. The
 // alternative is to rebuild with the stale record standing, which is the state
 // this exists to prevent.
-func (si *SchemaIndexer) beforeRebuild(ctx context.Context, opts IndexOptions) error {
+//
+// # Why the change record is written here too
+//
+// A detected change is a fact about the WAREHOUSE, not about the rebuild it
+// triggered, and the rebuild can fail: a dataset that will not list, a model
+// that will not answer, an embedding endpoint that is down. Written at the end
+// of a successful run, the fact was lost whenever the run did not reach the
+// end — and since the baseline has just been retired, the retry compares
+// nothing and records nothing either, so the history was permanently missing
+// the entry explaining why the warehouse looks different.
+//
+// After the retirement rather than before it, so the two cannot combine into a
+// duplicate: a retirement that fails stops the run with the baseline intact,
+// and the retry then detects the same change and records it exactly once.
+func (si *SchemaIndexer) beforeRebuild(ctx context.Context, opts IndexOptions, pass structurePass) error {
 	if si.Fingerprints != nil && si.WarehouseHash != "" {
 		if err := si.Fingerprints.Clear(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash); err != nil {
 			msg := fmt.Sprintf("could not retire the previous structure record before rebuilding, so a run interrupted mid-rebuild would leave it vouching for an index this one replaces: %v", err)
 			si.recordErr(ctx, opts.ProjectID, msg)
 			return fmt.Errorf("schema_indexer: %s", msg)
 		}
+	}
+	if pass.Decision.Reason == ReasonStructureChanged && pass.Decision.Delta.Any() {
+		si.recordChange(ctx, opts, pass)
 	}
 	if si.BeforeRebuild == nil {
 		return nil
@@ -1578,17 +1610,6 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 	// No record is the honest answer to all three. Such a datasource never
 	// reuses its index, which is exactly what it did before any of this existed,
 	// and the re-index is how its missing tables get another attempt.
-	// Recorded before the index is judged, because a change that was DETECTED
-	// happened whether or not the rebuild it triggered came out complete. It
-	// used to sit at the end, after the branch below returns, so a structural
-	// change plus one table that would not describe lost the change for good:
-	// no record is written, so the next run has no baseline, compares nothing,
-	// and the history is permanently missing the one entry that explains why
-	// the warehouse looks different.
-	if pass.Decision.Reason == ReasonStructureChanged && pass.Decision.Delta.Any() {
-		si.recordChange(ctx, opts, pass)
-	}
-
 	missing := missingFromIndex(read, indexed)
 	if pass.Current.Empty() || !complete || len(missing) > 0 {
 		why := "the structure could not be read"

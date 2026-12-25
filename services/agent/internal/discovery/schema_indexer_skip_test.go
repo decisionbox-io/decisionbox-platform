@@ -1113,3 +1113,97 @@ func TestBuildIndex_ADetectedChangeIsRecordedEvenWhenTheRebuildIsIncomplete(t *t
 		t.Errorf("retyped columns = %+v, want total FLOAT64 -> STRING", c)
 	}
 }
+
+// catalogSaveFailsCache is a cache whose catalog row is there and cannot be
+// replaced.
+type catalogSaveFailsCache struct{ catalogPresentCache }
+
+func (c *catalogSaveFailsCache) SaveCatalog(context.Context, string, string, string, []string, []string) error {
+	return errors.New("connection reset by peer")
+}
+
+// A catalog rebuild that cannot replace the cached catalog FAILS, as the table
+// path does for the same reason.
+//
+// The save clears the previous entry before writing the new one, so a failure
+// in the clear leaves the PREVIOUS catalog's refs standing under the same
+// configuration hash, beside points that have just been replaced — a consumer
+// then reads an item this source no longer offers as current, or rejects one it
+// does. Declining to record the structure only stops a later run reusing it.
+func TestBuildIndex_ACatalogCacheThatCannotBeReplacedFailsTheRun(t *testing.T) {
+	items := []gowarehouse.CatalogItem{
+		{Ref: "activeUsers", Kind: gowarehouse.ItemKindMetric, Text: "Active users"},
+	}
+	q := &fakeQdrant{points: 1, existing: true}
+	fps := &stubFingerprints{}
+	si := &SchemaIndexer{
+		Catalog:       &stubCatalog{items: items},
+		Embedder:      &stubEmbedder{dim: 3, model: "openai/embed"},
+		Retriever:     schema_retrieve.NewWithClient(q),
+		Cache:         &catalogSaveFailsCache{},
+		Fingerprints:  fps,
+		WarehouseHash: "cfg1",
+		WarehouseID:   "wh_cat",
+	}
+	_, err := si.BuildIndex(context.Background(), IndexOptions{
+		ProjectID: "p1", RunID: "run-2", BlurbModelLabel: "anthropic/haiku",
+		EmbeddingIdentity: skipEmbedID, EmbeddingIdentityKnown: true,
+		CredentialFingerprint: skipCredential,
+	})
+	if err == nil {
+		t.Fatal("a catalog rebuild that cannot replace the cached catalog must fail")
+	}
+	if !strings.Contains(err.Error(), "cached catalog") {
+		t.Errorf("the error must say what could not be replaced: %v", err)
+	}
+	if len(fps.saved) != 0 {
+		t.Error("nothing may be recorded as reusable over a catalog that could not be replaced")
+	}
+}
+
+// A detected change is recorded even when the rebuild it triggered FAILS.
+//
+// The change is a fact about the warehouse, not about the rebuild, and the
+// rebuild can fail for reasons that have nothing to do with it — a dataset that
+// will not list, a model that will not answer. Recorded at the end of a
+// successful run, the fact was lost whenever the run did not reach the end: the
+// baseline has already been retired, so the retry compares nothing and records
+// nothing either.
+func TestBuildIndex_ADetectedChangeIsRecordedEvenWhenTheRebuildFails(t *testing.T) {
+	h := newSkipHarness(t)
+	h.fingerprinter.read = StructureRead{Source: FingerprintSourceBulk, Tables: []TableStructure{
+		tbl("sales.orders", col("id", "INT64"), col("total", "STRING")),
+		tbl("sales.shipments", col("id", "INT64")),
+	}}
+	h.cache.columns = map[string][]models.ColumnInfo{
+		"sales.orders": {{Name: "id", Type: "INT64"}, {Name: "total", Type: "FLOAT64"}},
+	}
+	// The rebuild never gets past discovery.
+	h.indexer.Discovery = &stubSchemaSource{err: errors.New("pq: canceling statement due to statement timeout")}
+	h.indexer.Blurber = workingBlurber(t)
+	h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+
+	if _, err := h.build(t); err == nil {
+		t.Fatal("the rebuild must fail; the test proves nothing otherwise")
+	}
+	if len(h.changes.records) != 1 {
+		t.Fatalf("the detected change must survive a failed rebuild, got %d records", len(h.changes.records))
+	}
+	rec := h.changes.records[0]
+	if len(rec.AddedTables) != 1 || len(rec.RemovedTables) != 1 || len(rec.RetypedTables) != 1 {
+		t.Errorf("the record must carry the whole delta: %+v", rec)
+	}
+	// And the retry records no second copy of the same change, because the
+	// baseline it would compare against is gone.
+	h.changes.records = nil
+	h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
+		"sales.orders":    {TableName: "sales.orders"},
+		"sales.shipments": {TableName: "sales.shipments"},
+	}}
+	if _, err := h.build(t); err != nil {
+		t.Fatalf("the retry: %v", err)
+	}
+	if len(h.changes.records) != 0 {
+		t.Errorf("the retry has no baseline to compare, so it must record no second change: %+v", h.changes.records)
+	}
+}

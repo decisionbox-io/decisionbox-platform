@@ -223,7 +223,7 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 		// Scope per-warehouse governance to this datasource so its sample queries
 		// (and thus the blurbs) are masked under its own policies.
 		ctx = gowarehouse.WithWarehouseID(ctx, whID)
-		provider, credentialFingerprint, err := initWarehouseProviderWithCredential(ctx, project, whID, secretProvider, projectID)
+		provider, credentialIdentity, err := initWarehouseProviderWithCredential(ctx, project, whID, secretProvider, projectID)
 		if err != nil {
 			return err
 		}
@@ -297,7 +297,7 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 			DomainBlurb:            firstNonEmpty(project.Description, ""),
 			EmbeddingIdentity:      embeddingIdentity,
 			EmbeddingIdentityKnown: true,
-			CredentialFingerprint:  credentialFingerprint,
+			CredentialFingerprint:  credentialIdentity(),
 		})
 		if err != nil {
 			return fmt.Errorf("build index: %w", err)
