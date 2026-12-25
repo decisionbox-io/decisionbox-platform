@@ -175,12 +175,18 @@ func indexedStructure() StructureRead {
 }
 
 // storedFor records a structure as a completed index would have.
+const (
+	skipCredential = "cred-1"
+	skipEmbedID    = "openai/text-embedding-3-large#aaaaaaaaaaaa/3072"
+)
+
 func storedFor(read StructureRead, blurbModel, embedModel string) *models.SchemaFingerprintEntry {
 	fp := read.Fingerprint()
 	return &models.SchemaFingerprintEntry{
 		ProjectID: "p1", WarehouseID: "wh_a", WarehouseHash: "cfg1",
 		OverallHash: fp.Overall, TableHashes: fp.Tables, Source: fp.Source,
 		BlurbModel: blurbModel, EmbeddingModel: embedModel,
+		CredentialFingerprint: skipCredential,
 	}
 }
 
@@ -204,7 +210,7 @@ func newSkipHarness(t *testing.T) *skipHarness {
 		"sales.orders": {TableName: "sales.orders"},
 		"sales.items":  {TableName: "sales.items"},
 	}}
-	fp := &stubFingerprints{entry: storedFor(read, "anthropic/haiku", "openai/embed")}
+	fp := &stubFingerprints{entry: storedFor(read, "anthropic/haiku", skipEmbedID)}
 	ch := &stubChanges{}
 	src := &refusingSource{t: t}
 	fpr := &stubFingerprinter{read: read}
@@ -231,6 +237,8 @@ func (h *skipHarness) build(t *testing.T) (*Stats, error) {
 	t.Helper()
 	return h.indexer.BuildIndex(context.Background(), IndexOptions{
 		ProjectID: "p1", RunID: "run-2", BlurbModelLabel: "anthropic/haiku",
+		EmbeddingIdentity: skipEmbedID, EmbeddingIdentityKnown: true,
+		CredentialFingerprint: skipCredential,
 	})
 }
 
@@ -308,9 +316,12 @@ func TestBuildIndex_RebuildsDespiteAMatchingFingerprint(t *testing.T) {
 		{"the description model changed", func(h *skipHarness) {
 			h.fingerprints.entry.BlurbModel = "anthropic/opus"
 		}, ReasonBlurbModelChanged},
-		{"the embedding model changed", func(h *skipHarness) {
-			h.fingerprints.entry.EmbeddingModel = "voyage/voyage-3"
+		{"the embedding deployment changed", func(h *skipHarness) {
+			h.fingerprints.entry.EmbeddingModel = "voyage/voyage-3#bbbbbbbbbbbb/1024"
 		}, ReasonEmbeddingModelChanged},
+		{"the credential changed", func(h *skipHarness) {
+			h.fingerprints.entry.CredentialFingerprint = "cred-2"
+		}, ReasonCredentialChanged},
 		{"the datasource has no points", func(h *skipHarness) {
 			h.qdrant.points = 0
 		}, ReasonNoPoints},
@@ -521,7 +532,8 @@ func TestBuildIndex_ReusesAnUnchangedCatalog(t *testing.T) {
 	fps := &stubFingerprints{entry: &models.SchemaFingerprintEntry{
 		ProjectID: "p1", WarehouseID: "wh_cat", WarehouseHash: "cfg1",
 		OverallHash: fp.Overall, TableHashes: fp.Tables, Source: fp.Source,
-		BlurbModel: "anthropic/haiku", EmbeddingModel: "openai/embed",
+		BlurbModel: "anthropic/haiku", EmbeddingModel: skipEmbedID,
+		CredentialFingerprint: skipCredential,
 	}}
 
 	si := &SchemaIndexer{
@@ -535,6 +547,8 @@ func TestBuildIndex_ReusesAnUnchangedCatalog(t *testing.T) {
 	}
 	stats, err := si.BuildIndex(context.Background(), IndexOptions{
 		ProjectID: "p1", RunID: "run-2", BlurbModelLabel: "anthropic/haiku",
+		EmbeddingIdentity: skipEmbedID, EmbeddingIdentityKnown: true,
+		CredentialFingerprint: skipCredential,
 	})
 	if err != nil {
 		t.Fatalf("BuildIndex: %v", err)
@@ -565,7 +579,8 @@ func TestBuildIndex_RebuildsACatalogWhoseRowIsGone(t *testing.T) {
 	fps := &stubFingerprints{entry: &models.SchemaFingerprintEntry{
 		ProjectID: "p1", WarehouseID: "wh_cat", WarehouseHash: "cfg1",
 		OverallHash: fp.Overall, TableHashes: fp.Tables, Source: fp.Source,
-		BlurbModel: "anthropic/haiku", EmbeddingModel: "openai/embed",
+		BlurbModel: "anthropic/haiku", EmbeddingModel: skipEmbedID,
+		CredentialFingerprint: skipCredential,
 	}}
 	si := &SchemaIndexer{
 		Catalog:       &stubCatalog{items: items},
@@ -578,6 +593,8 @@ func TestBuildIndex_RebuildsACatalogWhoseRowIsGone(t *testing.T) {
 	}
 	stats, err := si.BuildIndex(context.Background(), IndexOptions{
 		ProjectID: "p1", RunID: "run-2", BlurbModelLabel: "anthropic/haiku",
+		EmbeddingIdentity: skipEmbedID, EmbeddingIdentityKnown: true,
+		CredentialFingerprint: skipCredential,
 	})
 	if err != nil {
 		t.Fatalf("BuildIndex: %v", err)

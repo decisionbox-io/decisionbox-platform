@@ -159,8 +159,14 @@ type IndexOptions struct {
 	// EnsureCollection, a deployment of a different width would not even be
 	// caught: the collection keeps its old dimension and search fails at query
 	// time. Empty falls back to the model name, which is what a caller that has
-	// not been taught this gets.
+	// not been taught this gets, which EmbeddingIdentityKnown tells apart from a
+	// caller that supplies one and cannot establish it.
 	EmbeddingIdentity string
+	// EmbeddingIdentityKnown says the caller supplies EmbeddingIdentity, so an
+	// empty value is "cannot be established" rather than "not supplied". An
+	// identity that cannot be established declines reuse, which a fallback to
+	// the model name would quietly not do.
+	EmbeddingIdentityKnown bool
 
 	// CredentialFingerprint identifies the warehouse credential this run would
 	// sample under — a hash, never the credential. Empty means the caller does
@@ -169,9 +175,16 @@ type IndexOptions struct {
 	CredentialFingerprint string
 }
 
-// embeddingIdentity is what this run's vectors would be produced by.
+// embeddingIdentity is what this run's vectors would be produced by, and "" when
+// that cannot be established.
+//
+// The caller passing nothing is a caller that has not been taught this, and
+// falls back to the model name. The caller passing EMPTY deliberately — because
+// the deployment's vector width is only known by probing — is saying the
+// identity is unknown, and that must not be read as the fallback: see
+// embeddingDeploymentIdentity.
 func (si *SchemaIndexer) embeddingIdentity(opts IndexOptions) string {
-	if opts.EmbeddingIdentity != "" {
+	if opts.EmbeddingIdentityKnown {
 		return opts.EmbeddingIdentity
 	}
 	return si.Embedder.ModelName()
@@ -1123,26 +1136,28 @@ func (si *SchemaIndexer) resolveSchemas(ctx context.Context, opts IndexOptions, 
 	if err != nil {
 		return nil, false, false, err
 	}
-	// Whether the cache now HOLDS what was discovered, which is a different
-	// question from whether the run can carry on.
+	// A rebuild that cannot replace the cache FAILS. It used to be
+	// best-effort — "the index is built from the schemas in hand and the next
+	// run rediscovers" — and that was safe only because the re-index wiped the
+	// cache before the run: a failed save then left NO rows.
 	//
-	// A failed save is still not fatal — the index is built from the schemas in
-	// hand and the next run rediscovers — but it must not be certified. The
-	// save clears the previous rows before writing the new ones, so a failure
-	// can leave the OLD rows in place; recording a structure against them would
-	// describe an index built from columns the cache does not hold, and because
-	// a column-only change leaves every table key intact, the next comparison
-	// would pass and go on serving the stale columns and sample rows
-	// indefinitely.
-	saved := !cacheActive || len(discovered) == 0
+	// It no longer wipes, so a failed save leaves the PREVIOUS rows in place,
+	// and the save clears them before writing. Finishing the run would publish
+	// fresh vectors over stale samples under an unchanged configuration hash,
+	// which the cache's readers serve immediately — so a credential replaced
+	// with a more restricted one would go on handing the model rows the new one
+	// may not read, with the project reporting ready. Declining to certify the
+	// index is not enough: that only stops a FUTURE run reusing it.
+	//
+	// Failing is the restoration of the property the wipe used to provide, not
+	// a new strictness. The next re-index rediscovers from nothing.
 	if cacheActive && len(discovered) > 0 {
 		if err := si.Cache.Save(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash, discovered); err != nil {
-			applog.WithError(err).Warn("schema_indexer: schema-cache save failed; this index will not be recorded as reusable and the next run will rediscover")
-		} else {
-			saved = true
+			return nil, false, false, fmt.Errorf(
+				"could not replace this datasource's cached schema, so the previous one — including its sample rows — would have been left in place under a rebuilt index: %w", err)
 		}
 	}
-	return discovered, false, saved, nil
+	return discovered, false, true, nil
 }
 
 func (si *SchemaIndexer) recordErr(ctx context.Context, projectID, msg string) {

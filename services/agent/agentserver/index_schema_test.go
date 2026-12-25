@@ -455,3 +455,25 @@ func TestInitWarehouseProviderWithCredential_FollowsASharedSlot(t *testing.T) {
 		t.Fatal("a datasource naming a shared credential must be fingerprinted from that slot, not its own")
 	}
 }
+
+// A deployment whose vector width is not known yields NO identity, which
+// declines reuse.
+//
+// A provider reports 0 when the deployment leaves dimensions blank for
+// automatic detection — LiteLLM does — and the real width is only learned by
+// probing, which happens after the reuse decision and which a run that keeps its
+// index deliberately does not do. So repointing a proxy alias at a model of a
+// different width would leave every part of an identity built from labels
+// unchanged, and search would then fail against a collection of the old width.
+func TestEmbeddingDeploymentIdentity_UnknownWidthHasNoIdentity(t *testing.T) {
+	cfg := goembedding.ProjectConfig{
+		Provider: "litellm", Model: "text-embedding-3-large",
+		Config: map[string]string{"base_url": "https://gateway.example"},
+	}
+	if got := embeddingDeploymentIdentity(cfg, &stubEmbedProvider{model: "text-embedding-3-large", dims: 0}); got != "" {
+		t.Fatalf("an unknown width must yield no identity, got %q", got)
+	}
+	if got := embeddingDeploymentIdentity(cfg, &stubEmbedProvider{model: "text-embedding-3-large", dims: 3072}); got == "" {
+		t.Fatal("a known width must yield an identity")
+	}
+}

@@ -23,15 +23,17 @@ func healthy() DecisionInputs {
 	}, FingerprintSourceBulk)
 	return DecisionInputs{
 		Stored: &Baseline{
-			Fingerprint:    fp,
-			BlurbModel:     "anthropic/claude-haiku-5-5",
-			EmbeddingModel: "openai/text-embedding-3-large",
+			Fingerprint:           fp,
+			BlurbModel:            "anthropic/claude-haiku-5-5",
+			EmbeddingModel:        "openai/text-embedding-3-large",
+			CredentialFingerprint: "cred-1",
 		},
-		Current:        fp,
-		BlurbModel:     "anthropic/claude-haiku-5-5",
-		EmbeddingModel: "openai/text-embedding-3-large",
-		PointCount:     2,
-		CachedKeys:     keys("s.orders", "s.items"),
+		Current:               fp,
+		BlurbModel:            "anthropic/claude-haiku-5-5",
+		EmbeddingModel:        "openai/text-embedding-3-large",
+		CredentialFingerprint: "cred-1",
+		PointCount:            2,
+		CachedKeys:            keys("s.orders", "s.items"),
 	}
 }
 
@@ -201,12 +203,16 @@ func TestDecide_AnyMissingTableStopsTheSkip(t *testing.T) {
 		tbl("s.locked", col("id", "INT64")),
 	}, FingerprintSourceBulk)
 	in := DecisionInputs{
-		Stored:         &Baseline{Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e"},
-		Current:        fp,
-		BlurbModel:     "m",
-		EmbeddingModel: "e",
-		PointCount:     1,
-		CachedKeys:     keys("s.orders"),
+		Stored: &Baseline{
+			Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e",
+			CredentialFingerprint: "cred-1",
+		},
+		Current:               fp,
+		BlurbModel:            "m",
+		EmbeddingModel:        "e",
+		CredentialFingerprint: "cred-1",
+		PointCount:            1,
+		CachedKeys:            keys("s.orders"),
 	}
 	got := Decide(in)
 	if got.Skip || got.Reason != ReasonCacheIncomplete {
@@ -225,12 +231,16 @@ func TestDecide_MissingKeysAreNamedAndCounted(t *testing.T) {
 	}
 	fp := FingerprintTables(tables, FingerprintSourceBulk)
 	in := DecisionInputs{
-		Stored:         &Baseline{Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e"},
-		Current:        fp,
-		BlurbModel:     "m",
-		EmbeddingModel: "e",
-		PointCount:     6,
-		CachedKeys:     keys("s.a", "s.b"),
+		Stored: &Baseline{
+			Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e",
+			CredentialFingerprint: "cred-1",
+		},
+		Current:               fp,
+		BlurbModel:            "m",
+		EmbeddingModel:        "e",
+		CredentialFingerprint: "cred-1",
+		PointCount:            6,
+		CachedKeys:            keys("s.a", "s.b"),
 	}
 	got := Decide(in)
 	if got.Skip || got.Reason != ReasonCacheIncomplete {
@@ -253,12 +263,16 @@ func TestDecide_MissingKeysAreCapped(t *testing.T) {
 	}
 	fp := FingerprintTables(tables, FingerprintSourceBulk)
 	in := DecisionInputs{
-		Stored:         &Baseline{Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e"},
-		Current:        fp,
-		BlurbModel:     "m",
-		EmbeddingModel: "e",
-		PointCount:     100,
-		CachedKeys:     keys("aa.t"),
+		Stored: &Baseline{
+			Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e",
+			CredentialFingerprint: "cred-1",
+		},
+		Current:               fp,
+		BlurbModel:            "m",
+		EmbeddingModel:        "e",
+		CredentialFingerprint: "cred-1",
+		PointCount:            100,
+		CachedKeys:            keys("aa.t"),
 	}
 	got := Decide(in)
 	if got.Reason != ReasonCacheIncomplete {
@@ -292,13 +306,17 @@ func TestDecide_ExtraCachedRowsAreADivergence(t *testing.T) {
 func TestDecide_CatalogShaped(t *testing.T) {
 	fp := FingerprintTables([]TableStructure{tbl("activeUsers", col("kind", "metric"))}, FingerprintSourceCatalog)
 	base := DecisionInputs{
-		Stored:            &Baseline{Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e"},
-		Current:           fp,
-		BlurbModel:        "m",
-		EmbeddingModel:    "e",
-		PointCount:        1,
-		CatalogShaped:     true,
-		CatalogRowPresent: true,
+		Stored: &Baseline{
+			Fingerprint: fp, BlurbModel: "m", EmbeddingModel: "e",
+			CredentialFingerprint: "cred-1",
+		},
+		Current:               fp,
+		BlurbModel:            "m",
+		EmbeddingModel:        "e",
+		CredentialFingerprint: "cred-1",
+		PointCount:            1,
+		CatalogShaped:         true,
+		CatalogRowPresent:     true,
 		// Deliberately no CachedKeys: a catalog source has none, and the
 		// table-shaped set comparison must not be applied to it.
 	}
@@ -345,13 +363,17 @@ func TestDecide_ACredentialSwapRebuilds(t *testing.T) {
 // being populated let exactly that datasource be given an explicit, more
 // restricted service account and go on reusing sample rows collected under the
 // ambient identity.
-func TestDecide_ACredentialBecomingKnownOrUnknownIsAChange(t *testing.T) {
+func TestDecide_AnIdentityThatCannotBeEstablishedIsNotAMatch(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		stored, current string
 		wantSkip        bool
 	}{
-		{"ambient all along", "", "", true},
+		// Two UNKNOWN identities are not the same identity: a datasource on
+		// ambient credentials fingerprints as empty every time, so repointing
+		// the agent's service account at one with narrower ROW access leaves
+		// both sides empty and nothing else in the configuration moves.
+		{"ambient all along", "", "", false},
 		{"ambient, then an explicit credential", "", "def456", false},
 		{"explicit, then unreadable", "abc123", "", false},
 		{"the same explicit credential", "abc123", "abc123", true},
@@ -410,4 +432,46 @@ func TestDecide_AnEmbeddingDeploymentSwapRebuilds(t *testing.T) {
 	if got.Skip || got.Reason != ReasonEmbeddingModelChanged {
 		t.Fatalf("a changed deployment must rebuild even on an unchanged model name: %+v", got)
 	}
+}
+
+// An identity that cannot be ESTABLISHED is not a match, for either of the two
+// that a reuse depends on.
+//
+// Both have the same shape: a label that cannot distinguish two different
+// things. A datasource on ambient credentials fingerprints as empty every time,
+// so repointing the agent's service account at one with narrower row access
+// leaves both sides equal while the samples it may read change. An embedding
+// deployment whose width is only known by probing — LiteLLM with dimensions left
+// blank — can be repointed at a model of a different width with every label
+// unchanged, and a reused index keeps the collection it has, so search then
+// fails against the old width.
+//
+// Declining is not new strictness: before this mechanism every re-index
+// rebuilt, so both changes were always picked up.
+func TestDecide_AnUnestablishedIdentityDeclinesReuse(t *testing.T) {
+	t.Run("an unknown credential", func(t *testing.T) {
+		in := healthy()
+		in.Stored.CredentialFingerprint = ""
+		in.CredentialFingerprint = ""
+		got := Decide(in)
+		if got.Skip || got.Reason != ReasonCredentialUnknown {
+			t.Fatalf("two unknown identities are not one identity: %+v", got)
+		}
+	})
+
+	t.Run("an unknown embedding width", func(t *testing.T) {
+		in := healthy()
+		in.Stored.EmbeddingModel = ""
+		in.EmbeddingModel = ""
+		got := Decide(in)
+		if got.Skip || got.Reason != ReasonEmbeddingModelUnknown {
+			t.Fatalf("an embedding identity that cannot be established is not a match: %+v", got)
+		}
+	})
+
+	t.Run("both established", func(t *testing.T) {
+		if got := Decide(healthy()); !got.Skip {
+			t.Fatalf("established identities must still skip: %+v", got)
+		}
+	})
 }

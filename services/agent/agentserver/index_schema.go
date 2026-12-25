@@ -291,12 +291,13 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 		}
 
 		stats, err = indexer.BuildIndex(ctx, discovery.IndexOptions{
-			ProjectID:             projectID,
-			RunID:                 runID,
-			BlurbModelLabel:       blurbLabel,
-			DomainBlurb:           firstNonEmpty(project.Description, ""),
-			EmbeddingIdentity:     embeddingIdentity,
-			CredentialFingerprint: credentialFingerprint,
+			ProjectID:              projectID,
+			RunID:                  runID,
+			BlurbModelLabel:        blurbLabel,
+			DomainBlurb:            firstNonEmpty(project.Description, ""),
+			EmbeddingIdentity:      embeddingIdentity,
+			EmbeddingIdentityKnown: true,
+			CredentialFingerprint:  credentialFingerprint,
 		})
 		if err != nil {
 			return fmt.Errorf("build index: %w", err)
@@ -373,6 +374,21 @@ func embeddingDeploymentIdentity(cfg goembedding.ProjectConfig, provider goembed
 	h := sha256.New()
 	for _, k := range keys {
 		fmt.Fprintf(h, "%d:%s=%d:%s\n", len(k), k, len(cfg.Config[k]), cfg.Config[k])
+	}
+	// An UNKNOWN width makes the identity unestablishable, and empty is how
+	// this says so.
+	//
+	// A provider reports 0 when the deployment leaves dimensions blank for
+	// automatic detection — LiteLLM does — and the real width is only learned by
+	// probing, which happens after the reuse decision and which a run that keeps
+	// its index deliberately does not do. So repointing a proxy alias at a model
+	// of a different width would leave every part of this identity unchanged,
+	// the run would report no change, and search would then fail against a
+	// collection of the old width with nothing pointing at the cause. An empty
+	// identity declines reuse instead, which is the same answer the credential
+	// check gives when an identity cannot be established.
+	if provider.Dimensions() <= 0 {
+		return ""
 	}
 	return fmt.Sprintf("%s/%s#%s/%d",
 		cfg.Provider, provider.ModelName(),

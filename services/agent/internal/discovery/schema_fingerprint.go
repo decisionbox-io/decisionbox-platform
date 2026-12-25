@@ -276,6 +276,17 @@ const (
 	// ReasonEmbeddingModelChanged: the vectors would be produced by a
 	// different model than the ones in the index.
 	ReasonEmbeddingModelChanged = "embedding_model_changed"
+	// ReasonEmbeddingModelUnknown: the embedding deployment's identity cannot be
+	// established, so it cannot be shown to be the one that produced the
+	// index's vectors.
+	ReasonEmbeddingModelUnknown = "embedding_model_unknown"
+	// ReasonCredentialUnknown: the datasource's identity cannot be established,
+	// so it cannot be shown to be the one the index's sample rows were
+	// collected under. Two unknowns are not a match.
+	//
+	//nolint:gosec // G101 matches the NAME; the value is a reason word stamped
+	// on a run record, and no credential appears anywhere in this package.
+	ReasonCredentialUnknown = "credential_unknown"
 	// ReasonCredentialChanged: the datasource's credential is not the one the
 	// index's sample rows were collected under.
 	//
@@ -419,23 +430,45 @@ func Decide(in DecisionInputs) Decision {
 	if in.Stored.EmbeddingModel != in.EmbeddingModel {
 		return Decision{Reason: ReasonEmbeddingModelChanged}
 	}
+	// An embedding identity that cannot be established is not a match either,
+	// for the same reason an unknown credential is not: a deployment whose
+	// vector width is only known by probing can be repointed at a model of a
+	// different width with every label unchanged, and a reused index keeps the
+	// collection it has.
+	if in.EmbeddingModel == "" {
+		return Decision{Reason: ReasonEmbeddingModelUnknown}
+	}
 	// A credential swap can leave every table and column visible while changing
 	// which ROWS the identity may read, and a cached table carries sample rows
 	// that reach the model. Reusing the index across one would go on serving
 	// rows collected under the previous identity.
 	//
-	// Compared whenever they DIFFER, including when one side is empty.
-	//
-	// An empty fingerprint is a fact, not a gap: the structure and the
-	// fingerprint are written by the same save, so a record that has one has
-	// the other, and an empty one means the credential was genuinely unreadable
-	// when the index was built — a datasource running on ambient credentials,
-	// which is an ordinary BigQuery shape. Giving such a datasource an explicit,
-	// more restricted service account therefore moves it from "" to a hash, and
-	// guarding the comparison on both being populated let exactly that case
-	// reuse sample rows collected under the ambient identity.
+	// Compared whenever they DIFFER, including when one side is empty: an empty
+	// fingerprint is a fact rather than a gap, since the structure and the
+	// fingerprint are written by the same save. So a datasource moving from
+	// ambient credentials to an explicit service account is a change.
 	if in.Stored.CredentialFingerprint != in.CredentialFingerprint {
 		return Decision{Reason: ReasonCredentialChanged}
+	}
+	// But two UNKNOWN identities are not the same identity, and must not be
+	// treated as one.
+	//
+	// A datasource on ambient credentials — BigQuery on a workload identity,
+	// which is an ordinary production shape — fingerprints as empty every time.
+	// Repointing the agent's service account at one with the same visible
+	// tables and narrower ROW access therefore leaves both sides empty, and
+	// reuse would go on serving samples the previous principal collected and the
+	// current one may not read. Nothing in the datasource's configuration moves
+	// either, so no other check sees it.
+	//
+	// Declining is the safe answer and is not new strictness: before this
+	// mechanism every re-index rebuilt, so such a change was always picked up.
+	// Reuse for this class costs that, which is a worse trade than losing the
+	// saving. The cost is real — such a datasource never reuses its index — and
+	// closing it properly means resolving who the ambient principal actually is
+	// (the cloud's own identity endpoint), which is a larger change than this.
+	if in.CredentialFingerprint == "" {
+		return Decision{Reason: ReasonCredentialUnknown}
 	}
 	// The index must hold what it held when it was built — not merely
 	// something. A record written before the count existed carries 0, and is

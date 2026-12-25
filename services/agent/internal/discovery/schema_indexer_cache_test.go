@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -279,22 +280,29 @@ func TestResolveSchemas_FindError_FallsThroughToDiscovery(t *testing.T) {
 	}
 }
 
-func TestResolveSchemas_SaveError_RunContinues(t *testing.T) {
-	// Save errors are best-effort — next run just rediscovers. The
-	// current run MUST complete successfully.
+// A save that FAILS now fails the run, where it used to be best-effort.
+//
+// That was safe only because the re-index wiped the cache before the run, so a
+// failed save left NO rows. It no longer wipes, and the save clears the
+// previous rows before writing — so finishing would publish fresh vectors over
+// stale samples under an unchanged configuration hash, which the cache's
+// readers serve immediately. A credential replaced with a more restricted one
+// would then go on handing the model rows the new one may not read, with the
+// project reporting ready.
+//
+// Declining to CERTIFY the index is not enough: that only stops a future run
+// reusing it. Failing restores the property the wipe used to provide.
+func TestResolveSchemas_SaveError_FailsTheRun(t *testing.T) {
 	src := &stubSchemaSource{result: fakeSchemas()}
 	cache := &stubCache{saveErr: errors.New("disk full")}
 	si := &SchemaIndexer{Discovery: src, Cache: cache, WarehouseHash: "hash-d"}
 
-	got, fromCache, _, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
-	if err != nil {
-		t.Fatalf("err = %v (Save error must not surface)", err)
+	_, _, _, err := si.resolveSchemas(context.Background(), IndexOptions{ProjectID: "p"}, true)
+	if err == nil {
+		t.Fatal("a rebuild that cannot replace the cache must fail, not finish over the rows it was meant to replace")
 	}
-	if fromCache {
-		t.Error("fromCache should be false on a miss")
-	}
-	if len(got) != 1 {
-		t.Errorf("got %d schemas, want 1", len(got))
+	if !strings.Contains(err.Error(), "could not replace") {
+		t.Fatalf("the error must say what was left in place: %v", err)
 	}
 }
 
