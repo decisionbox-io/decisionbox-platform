@@ -3,6 +3,7 @@
  */
 import '@testing-library/jest-dom';
 import { render, screen, waitFor, act, within } from '@testing-library/react';
+import { runLabels } from '@/lib/run-labels';
 import userEvent from '@testing-library/user-event';
 import { MantineProvider } from '@mantine/core';
 import ProjectPage from '@/app/projects/[id]/page';
@@ -347,7 +348,7 @@ describe('Resume affordance on a failed run (#438)', () => {
     expect(resumeRun).toHaveBeenCalledWith('r1');
     // The 2s poll is gated on the run being live, so the optimistic flip is
     // what stops the panel looking dead for a beat after the click.
-    await waitFor(() => expect(screen.getByText('Discovery running')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(runLabels.running)).toBeInTheDocument());
   });
 
   it('surfaces the server message when a resume is refused', async () => {
@@ -371,7 +372,7 @@ describe('Resume affordance on a failed run (#438)', () => {
       }),
     ));
     // And the run stays failed, so the operator can try again.
-    expect(screen.getByText('Discovery failed')).toBeInTheDocument();
+    expect(screen.getByText(runLabels.failed)).toBeInTheDocument();
   });
 
   it('keeps the elapsed label advancing on a resumed run that is still going', async () => {
@@ -450,7 +451,7 @@ describe('Resume affordance on a failed run (#438)', () => {
     // run does not poll, so without the re-read this tab would offer Resume
     // for an active run until someone reloaded.
     expect(getRun).toHaveBeenCalledWith('r1');
-    await waitFor(() => expect(screen.getByText('Discovery running')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(runLabels.running)).toBeInTheDocument());
     expect(screen.queryByText(/Resume from step/)).not.toBeInTheDocument();
   });
 
@@ -480,7 +481,7 @@ describe('Resume affordance on a failed run (#438)', () => {
       await act(async () => { dismiss.click(); });
       getProjectStatus.mockResolvedValue(status(makeRun({ id: 'run-b', status: 'running' })));
       await act(async () => { await jest.advanceTimersByTimeAsync(15000); });
-      await waitFor(() => expect(screen.getByText('Discovery running')).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByText(runLabels.running)).toBeInTheDocument());
 
       // Only now is A's resume refused, and its handler re-reads A.
       await act(async () => {
@@ -495,7 +496,7 @@ describe('Resume affordance on a failed run (#438)', () => {
       // ...and B stays on screen. Installing failed A here would stop the
       // polling B depends on, so its progress and its Cancel button would be
       // gone until somebody reloaded.
-      expect(screen.getByText('Discovery running')).toBeInTheDocument();
+      expect(screen.getByText(runLabels.running)).toBeInTheDocument();
       expect(screen.queryByText(/Resume from step/)).not.toBeInTheDocument();
     } finally {
       jest.useRealTimers();
@@ -523,7 +524,7 @@ describe('Resume affordance on a failed run (#438)', () => {
         message: 'no checkpoint to resume from — it expired',
       }),
     ));
-    expect(screen.getByText('Discovery failed')).toBeInTheDocument();
+    expect(screen.getByText(runLabels.failed)).toBeInTheDocument();
   });
 
   it('reports cumulative active time rather than wall-clock across attempts', async () => {
@@ -852,12 +853,12 @@ it('ignores a status response that was issued before run state changed', async (
       within(cancelDialog).getByRole('button', { name: 'Cancel run' }).click();
       await jest.advanceTimersByTimeAsync(0);
     });
-    await waitFor(() => expect(screen.getByText('Discovery cancelled')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(runLabels.cancelled)).toBeInTheDocument());
 
     // Now the stale answer lands. It must not take the cancelled run away.
     await act(async () => { release(); await jest.advanceTimersByTimeAsync(0); });
 
-    expect(screen.getByText('Discovery cancelled')).toBeInTheDocument();
+    expect(screen.getByText(runLabels.cancelled)).toBeInTheDocument();
   } finally {
     jest.useRealTimers();
   }
@@ -1394,7 +1395,7 @@ describe('Operator pause (#508)', () => {
     );
     renderPage();
 
-    await waitFor(() => expect(screen.getByText('Discovery paused')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(runLabels.paused)).toBeInTheDocument());
     expect(screen.getByText('Resume from step 12')).toBeInTheDocument();
     expect(screen.getByText('Cancel')).toBeInTheDocument();
     // Not finished, so neither of the finished-run affordances is offered.
@@ -1506,7 +1507,7 @@ describe('Operator pause (#508)', () => {
     })));
     renderPage();
 
-    await waitFor(() => expect(screen.getByText('Discovery complete')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(runLabels.complete)).toBeInTheDocument());
     expect(screen.queryByText(/Pausing/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Pause request timed out/)).not.toBeInTheDocument();
   });
@@ -1560,7 +1561,7 @@ describe('Operator pause (#508)', () => {
 
     expect(cancelRun).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.queryByText('Discovery complete')).not.toBeInTheDocument();
+    expect(screen.queryByText(runLabels.complete)).not.toBeInTheDocument();
   });
 
   it('keeps watching a paused run, so a resume elsewhere is noticed', async () => {
@@ -1621,7 +1622,7 @@ describe('Operator pause (#508)', () => {
     })));
     renderPage();
 
-    await waitFor(() => expect(screen.getByText('Discovery paused')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(runLabels.paused)).toBeInTheDocument());
     // 120s of booked compute, not 120s + the two hours since the resume.
     expect(screen.getByText('2m 0s elapsed')).toBeInTheDocument();
   });
@@ -1638,7 +1639,7 @@ it('refreshes discoveries when a watched paused run completes elsewhere', async 
     getProjectStatus.mockResolvedValueOnce(status(makeRun({ status: 'paused', last_checkpoint_step: 12 })));
     renderPage();
     await act(async () => { await jest.advanceTimersByTimeAsync(0); });
-    await waitFor(() => expect(screen.getByText('Discovery paused')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(runLabels.paused)).toBeInTheDocument());
     const before = listDiscoveries.mock.calls.length;
 
     // Another tab resumes it and it finishes before the next 15s poll, so
@@ -1674,8 +1675,8 @@ describe('Run discovery area picker (#573)', () => {
     getProjectStatus.mockResolvedValue({ project_id: 'p1' } as ProjectStatus);
     getPrompts.mockResolvedValue(playbook());
     renderPage();
-    await waitFor(() => expect(screen.getByRole('button', { name: /Run discovery/ })).toBeInTheDocument());
-    await user.click(screen.getByRole('button', { name: /Run discovery/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: runLabels.pickerTrigger })).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: runLabels.pickerTrigger }));
     return user;
   }
 
@@ -1721,7 +1722,7 @@ describe('Run discovery menu with a long list of areas', () => {
     triggerDiscovery.mockResolvedValue({ run_id: 'r9' });
     renderPage();
 
-    await userEvent.click(await screen.findByRole('button', { name: /Run discovery/ }));
+    await userEvent.click(await screen.findByRole('button', { name: runLabels.pickerTrigger }));
     const list = await screen.findByTestId('run-discovery-area-list');
     expect(list).toHaveStyle({ overflowY: 'auto' });
     expect(within(list).getAllByRole('checkbox')).toHaveLength(40);
