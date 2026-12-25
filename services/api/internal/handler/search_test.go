@@ -1042,6 +1042,41 @@ func TestAsk_SystemPromptIncludesLanguageDirective(t *testing.T) {
 	}
 }
 
+// The layer's Thinking: Off has to reach the request. Ask used to translate
+// the setting itself and drop it, so a model that thinks ran at full effort.
+func TestAsk_ThinkingOffReachesTheRequest(t *testing.T) {
+	insightID := "11111111-1111-4111-8111-111111111111"
+	projectRepo := &mockProjectRepoForSearch{project: &models.Project{
+		ID: "proj-1", Name: "Test",
+		Embedding:        goembedding.ProjectConfig{Provider: "test-embedding", Model: "test-model"},
+		LLM:              models.LLMConfig{Provider: "test-llm", Model: "test-llm-model", Config: map[string]string{gollm.ThinkingKey: "off"}},
+		LLMConfigVersion: llmlayer.ConfigVersion,
+	}}
+	vs := &mockVectorStoreForSearch{results: []vectorstore.SearchResult{
+		{ID: insightID, Score: 0.9, Payload: map[string]interface{}{"type": "insight"}},
+	}}
+	insightRepo := &mockInsightRepo{insights: []*commonmodels.StandaloneInsight{
+		{ID: insightID, ProjectID: "proj-1", DiscoveryID: "disc-1", Name: "n", Description: "d", Severity: "high", DiscoveredAt: time.Now()},
+	}}
+	h := NewSearchHandler(projectRepo, insightRepo, &mockRecommendationRepo{}, &mockSearchHistoryRepo{}, &mockAskSessionRepo{}, &mockSecretProviderForSearch{}, vs)
+
+	body, _ := json.Marshal(askRequest{Question: "why?"})
+	req := asCaller(httptest.NewRequest("POST", "/api/v1/projects/proj-1/ask", bytes.NewReader(body)), goauth.AnonymousSubject)
+	req.SetPathValue("id", "proj-1")
+	w := httptest.NewRecorder()
+	h.Ask(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+
+	lastTestLLMMu.Lock()
+	provider := lastTestLLM
+	lastTestLLMMu.Unlock()
+	if got := provider.LastChatRequest().ReasoningEffort; got != gollm.ReasoningEffortOff {
+		t.Errorf("reasoning effort = %q, want %q", got, gollm.ReasoningEffortOff)
+	}
+}
+
 // --- Conversation ownership -------------------------------------------------
 //
 // A conversation is per-user data, like a bookmark list, so these mirror

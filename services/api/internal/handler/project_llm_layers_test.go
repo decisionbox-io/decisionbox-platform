@@ -1288,16 +1288,22 @@ func TestAskAppliesItsLayersResolvedRequestSettings(t *testing.T) {
 		Provider: "openai", Model: "gpt-4o",
 		Config: map[string]string{"max_output_tokens": "512"},
 	}
-	if got := askLayerOutputTokens(spec); got != 512 {
+	if got := askLayerOutputTokens(spec, 128_000); got != 512 {
 		t.Errorf("output tokens = %d, want the layer's own 512", got)
 	}
-	if got := askReasoningEffort(spec); got != gollm.ReasoningEffortDefault {
+	if got := spec.ReasoningEffort(); got != gollm.ReasoningEffortDefault {
 		t.Errorf("reasoning effort = %q, want the default for a layer that did not opt in", got)
 	}
 
 	spec.Reasoning = true
-	if got := askReasoningEffort(spec); got != gollm.ReasoningEffortOn {
+	if got := spec.ReasoningEffort(); got != gollm.ReasoningEffortOn {
 		t.Errorf("reasoning effort = %q, want it requested", got)
+	}
+
+	spec.Reasoning = false
+	spec.Config[gollm.ThinkingKey] = "off"
+	if got := spec.ReasoningEffort(); got != gollm.ReasoningEffortOff {
+		t.Errorf("reasoning effort = %q, want off", got)
 	}
 
 	// A roomier model does not make answers longer: the reservation is a
@@ -1307,8 +1313,18 @@ func TestAskAppliesItsLayersResolvedRequestSettings(t *testing.T) {
 		Provider: "openai", Model: "gpt-4o",
 		Config: map[string]string{"max_output_tokens": "32000"},
 	}
-	if got := askLayerOutputTokens(roomy); got != askMaxOutputTokens {
+	if got := askLayerOutputTokens(roomy, 128_000); got != askMaxOutputTokens {
 		t.Errorf("output tokens = %d, want Ask's own %d", got, askMaxOutputTokens)
+	}
+
+	// A model that thinks spends the same cap on thinking, so it gets room for
+	// that on top, unless the window is too small to spare it.
+	roomy.Reasoning = true
+	if got, want := askLayerOutputTokens(roomy, 128_000), askMaxOutputTokens+llmlayer.ThinkingHeadroom; got != want {
+		t.Errorf("output tokens = %d, want %d for a model that thinks", got, want)
+	}
+	if got := askLayerOutputTokens(roomy, 16_000); got != askMaxOutputTokens {
+		t.Errorf("output tokens = %d, want %d on a small window", got, askMaxOutputTokens)
 	}
 }
 

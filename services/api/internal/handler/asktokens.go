@@ -21,31 +21,20 @@ const askMaxOutputTokens = 2048
 
 // askLayerOutputTokens is the generation cap for one request: Ask's own
 // reservation, lowered to the ask layer's resolved ceiling when that is
-// smaller.
+// smaller, plus room to think when the layer's model thinks.
 //
-// Only lowered. A layer whose model accepts more does not make Ask's answers
-// longer — the reservation is a product decision about answer length, not a
-// model limit — but a layer whose model accepts LESS makes the reservation
-// impossible, and the provider rejects the whole call.
-func askLayerOutputTokens(spec llmlayer.LayerSpec) int {
-	cap := gollm.MaxOutputOverride(gollm.ProviderConfig(spec.Config))
-	if cap <= 0 {
-		cap = gollm.GetMaxOutputTokens(spec.Provider, spec.Model)
+// A layer whose model accepts more does not make Ask's answers longer — the
+// reservation is a product decision about answer length, not a model limit —
+// but a layer whose model accepts LESS makes the reservation impossible, and
+// the provider rejects the whole call. Thinking is billed inside the same cap,
+// so without the extra room it can use up the reservation and leave no answer.
+// The extra room comes out of the prompt's share of window, so a model with a
+// small window does not get it.
+func askLayerOutputTokens(spec llmlayer.LayerSpec, window int) int {
+	if withThinking := spec.AnswerBudget(askMaxOutputTokens); withThinking <= window/4 {
+		return withThinking
 	}
-	if cap > 0 && cap < askMaxOutputTokens {
-		return cap
-	}
-	return askMaxOutputTokens
-}
-
-// askReasoningEffort translates the ask layer's resolved reasoning setting
-// into the per-request field every provider reads. The default ("") is what
-// every provider ignores, so an un-opted layer is byte-identical to before.
-func askReasoningEffort(spec llmlayer.LayerSpec) string {
-	if spec.Reasoning {
-		return gollm.ReasoningEffortOn
-	}
-	return gollm.ReasoningEffortDefault
+	return spec.ClampOutput(askMaxOutputTokens)
 }
 
 // askReservedSystemTokens is the flat token estimate the budget
@@ -300,6 +289,7 @@ func classifyLLMError(err error) (status int, code, msg, details string) {
 		strings.Contains(low, "context_length_exceeded"),
 		strings.Contains(low, "maximum context length"),
 		strings.Contains(low, "input too long"),
+		strings.Contains(low, "exceeds the context window"), // Grok on Bedrock
 		strings.Contains(low, "too many tokens"):
 		return http.StatusRequestEntityTooLarge, ErrCodeContextOverflow,
 			"this conversation has grown past the model's context window",

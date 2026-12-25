@@ -12,7 +12,7 @@ import (
 )
 
 // chatOpenAICompat sends a request to a model on Bedrock that speaks the
-// OpenAI /chat/completions wire (Qwen, DeepSeek, Mistral, Llama variants).
+// OpenAI /chat/completions wire (Qwen, DeepSeek, Mistral, Llama variants, Grok).
 // Unlike Claude-on-Bedrock — which exposes the Anthropic Messages body
 // directly on InvokeModel — these models accept the plain OpenAI body.
 // The response, served by the same InvokeModel endpoint, comes back in
@@ -23,15 +23,17 @@ import (
 // outright if "model" is missing, so we leave the shared helper's default
 // in place.
 func (p *BedrockProvider) chatOpenAICompat(ctx context.Context, req gollm.ChatRequest) (*gollm.ChatResponse, error) {
-	// Do NOT forward response_format on this wire. Bedrock's OpenAI-compat
-	// open models (Qwen, GLM, DeepSeek, …) corrupt their output when a
-	// json_schema response_format is set — verified: the same prompt returns
-	// clean JSON without it and garbage (broken quotes / truncated fields)
-	// with it. Callers gate on ProviderMeta.SupportsStructuredOutput (true for
-	// the Anthropic wire, where a forced tool works); dropping it here makes
-	// structured output a safe no-op for these models rather than a
-	// response-mangling one. Mirrors vertex-ai / azure-foundry.
-	req.ResponseFormat = nil
+	// Forward response_format to Grok only. Bedrock's OpenAI-compat open models
+	// (Qwen, GLM, DeepSeek, …) corrupt their output when a json_schema
+	// response_format is set — verified: the same prompt returns clean JSON
+	// without it and garbage (broken quotes / truncated fields) with it.
+	// Callers gate on ProviderMeta.SupportsStructuredOutput, which is per
+	// provider; dropping the field here makes structured output a safe no-op
+	// for these models rather than a response-mangling one. Mirrors
+	// vertex-ai / azure-foundry.
+	if !bedrockHonoursResponseFormat(req.Model) {
+		req.ResponseFormat = nil
+	}
 	// reasoning_effort survives only for a model the catalog positively
 	// identifies as a reasoning model. Everything else is dropped: a
 	// catalogued non-reasoning model rejects the field outright, and an
@@ -47,6 +49,13 @@ func (p *BedrockProvider) chatOpenAICompat(ctx context.Context, req gollm.ChatRe
 	// rounds of trying it the other way.
 	req = gollm.NormalizeReasoningEffort(providerName, req.Model, req)
 	body := openaicompat.BuildRequestBody(req.Model, req)
+	// A catalogued reasoning model always gets an explicit effort, resolved as
+	// on the Anthropic wire: "off" becomes the lowest level, and no preference
+	// becomes the deployment default. The shared helper sends neither, which
+	// would leave "off" running at Grok 4.7's own default, high.
+	if gollm.IsReasoningModel(providerName, req.Model) {
+		body.ReasoningEffort = gollm.ResolveReasoningEffort(req.ReasoningEffort)
+	}
 	// The shared helper picks the token-limit field from bare OpenAI model
 	// IDs and never matches a Bedrock profile ("us.openai.gpt-5.6-sol"), so
 	// the choice is made here — see bedrockUsesMaxCompletionTokens.

@@ -779,7 +779,7 @@ func (h *SearchHandler) Ask(w http.ResponseWriter, r *http.Request) {
 	// still asked for 2,048 — the control did nothing, and a model that
 	// really is capped there rejects the request. The same number budgets
 	// the prompt, so the two cannot disagree.
-	askOutput := askLayerOutputTokens(askSpec)
+	askOutput := askLayerOutputTokens(askSpec, modelMaxInput)
 	budget := gollm.NewBudget(modelMaxInput, askOutput, askReservedSystemTokens, false)
 
 	questionTokens, _ := counter.Count(ctx, req.Question)
@@ -885,7 +885,7 @@ func (h *SearchHandler) Ask(w http.ResponseWriter, r *http.Request) {
 		// provider config does not ask for it — Ollama reads this field to
 		// set `think` — so without this the per-layer control was inert on
 		// the one layer a user is most likely to set it on.
-		ReasoningEffort: askReasoningEffort(askSpec),
+		ReasoningEffort: askSpec.ReasoningEffort(),
 	})
 	if err != nil {
 		status, code, msg, details := classifyLLMError(err)

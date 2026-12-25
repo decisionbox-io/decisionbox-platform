@@ -47,7 +47,7 @@ const bedrockDefaultTimeout = 300 * time.Second
 func init() {
 	gollm.RegisterWithMeta(providerName, factory, gollm.ProviderMeta{
 		Name:        "AWS Bedrock",
-		Description: "AWS-managed AI platform — Claude, Qwen, DeepSeek, Mistral, Llama with IAM auth",
+		Description: "AWS-managed AI platform — Claude, Grok, Qwen, DeepSeek, Mistral, Llama with IAM auth",
 		ConfigFields: append([]gollm.ConfigField{
 			{Key: "region", Label: "AWS Region", Type: "string", Default: "us-east-1"},
 			{

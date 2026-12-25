@@ -51,6 +51,7 @@ export INTEGRATION_TEST_ANTHROPIC_API_KEY=sk-ant-...
 export INTEGRATION_TEST_OPENAI_API_KEY=sk-...
 export INTEGRATION_TEST_VERTEX_PROJECT_ID=my-gcp-project
 export INTEGRATION_TEST_BEDROCK_REGION=us-east-1
+export INTEGRATION_TEST_BEDROCK_GROK_MODEL=us.xai.grok-4.7   # optional, adds the Grok checks
 
 make test-llm
 ```
