@@ -233,6 +233,13 @@ type ModelEntry struct {
 	// it on its own (the OpenAI-compatible wire, where a text-only model
 	// rejects image parts). Default false: unknown means no.
 	ImageInput bool
+
+	// StructuredOutput declares that the model honours a json_schema
+	// response_format on a provider's OpenAI-compatible wire where other
+	// models do not. Read by Bedrock, which drops the field for every model
+	// that does not declare it: its open-weight models return corrupted
+	// output when it is set. Default false: unknown means no.
+	StructuredOutput bool
 }
 
 // matches reports whether id resolves to this entry. Exact,
@@ -512,6 +519,13 @@ func (m ProviderMeta) EncodingFor(model string) string {
 func (m ProviderMeta) ImageInputFor(model string) bool {
 	e, ok := m.FindModel(model)
 	return ok && e.ImageInput
+}
+
+// StructuredOutputFor reports the catalog's StructuredOutput for the given
+// model; false when the model is not catalogued.
+func (m ProviderMeta) StructuredOutputFor(model string) bool {
+	e, ok := m.FindModel(model)
+	return ok && e.StructuredOutput
 }
 
 // PricingFor returns the entry's pricing and ok=true when the model

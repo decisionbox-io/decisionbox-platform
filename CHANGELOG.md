@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Grok 4.7 and Grok 4.6 on AWS Bedrock.** Both are in the model list under their US and global inference profiles (`us.xai.grok-4.7`, `global.xai.grok-4.7`, and the same for 4.6), with each profile's own prices, the context window, image input and reasoning. A layer's Thinking setting reaches Grok as `reasoning_effort`; Off sends the lowest level, because Grok cannot stop reasoning. Grok 4.7 receives the JSON schema of a structured-output call, which other OpenAI-compatible models on Bedrock still do not; a request Bedrock refuses with a 400 is sent once more without the schema. Reasoning tokens that Grok's response shows only in its total are counted as output. [Details](docs/guides/configuring-llm.md#grok-on-bedrock).
+
 ### Fixed
 
 - **A failed query in a text language that is not SQL can be repaired.** When a query failed, the model's corrected query was kept only if it contained `SELECT` (or was a structured request), so on a source whose query language is text but not SQL every repair was thrown away as "does not appear to be SQL" and the step failed on its first error. When the source names its own query language, the query the repair reply names is now handed to the source, which judges it. SQL warehouses are unchanged.

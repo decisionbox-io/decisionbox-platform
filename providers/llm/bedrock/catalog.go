@@ -95,6 +95,32 @@ const (
 	llama4InputWindow       = 1000000 // Meta Llama 4 Maverick 17B (long-context)
 )
 
+// xAI Grok on Bedrock. Price depends on the inference profile: the US profile
+// ("us.") costs 10% more than the global one, so each profile is its own
+// catalog entry. AWS publishes no long-prompt surcharge, unlike xAI's own API.
+//
+// The context window is shared between prompt and answer, so the input window
+// is what remains after the output allowance. AWS states no separate output
+// limit; grokMax is our allowance, the same as Claude 5.
+//
+// Grok 4.3 is absent: AWS serves it only on the bedrock-mantle endpoint, and
+// this provider calls bedrock-runtime.
+//
+// Sources: https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-xai-grok-4-7.html
+// and https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-xai-grok-4-6.html
+const (
+	grokUSIn            = 2.20
+	grokUSOut           = 6.60
+	grokUSCacheRead     = 0.55
+	grokGlobalIn        = 2.00
+	grokGlobalOut       = 6.00
+	grokGlobalCacheRead = 0.50
+
+	grokMax           = 128000
+	grok47InputWindow = 524288 - grokMax
+	grok46InputWindow = 500000 - grokMax
+)
+
 // buildBedrockCatalog returns every Bedrock model DecisionBox ships
 // support for, with comprehensive aliases covering every cross-region
 // inference profile (us. / eu. / apac. / jp. / au. / global.), every
@@ -318,6 +344,54 @@ func buildBedrockCatalog() []gollm.ModelEntry {
 			MaxOutputTokens: 8192,
 			MaxInputTokens:  llama4InputWindow,
 			Pricing:         gollm.TokenPricing{InputPerMillion: 0.35, OutputPerMillion: 1.40},
+		},
+
+		// --- OpenAI-compat wire — xAI Grok on Bedrock ---
+		// Grok is callable only through an inference profile, so the profile
+		// ids are the catalog ids and the bare "xai.grok-4.7" has no entry.
+		// Grok always reasons.
+		// Grok 4.6 has no structured output on bedrock-runtime.
+		{
+			ID:               "us.xai.grok-4.7",
+			DisplayName:      "Grok 4.7 (Bedrock, US)",
+			Wire:             gollm.WireOpenAICompat,
+			MaxOutputTokens:  grokMax,
+			MaxInputTokens:   grok47InputWindow,
+			Pricing:          gollm.TokenPricing{InputPerMillion: grokUSIn, OutputPerMillion: grokUSOut, CacheReadPerMillion: grokUSCacheRead},
+			Reasoning:        true,
+			ImageInput:       true,
+			StructuredOutput: true,
+		},
+		{
+			ID:               "global.xai.grok-4.7",
+			DisplayName:      "Grok 4.7 (Bedrock, global)",
+			Wire:             gollm.WireOpenAICompat,
+			MaxOutputTokens:  grokMax,
+			MaxInputTokens:   grok47InputWindow,
+			Pricing:          gollm.TokenPricing{InputPerMillion: grokGlobalIn, OutputPerMillion: grokGlobalOut, CacheReadPerMillion: grokGlobalCacheRead},
+			Reasoning:        true,
+			ImageInput:       true,
+			StructuredOutput: true,
+		},
+		{
+			ID:               "us.xai.grok-4.6",
+			DisplayName:      "Grok 4.6 (Bedrock, US)",
+			Wire:             gollm.WireOpenAICompat,
+			MaxOutputTokens:  grokMax,
+			MaxInputTokens:   grok46InputWindow,
+			Pricing:          gollm.TokenPricing{InputPerMillion: grokUSIn, OutputPerMillion: grokUSOut, CacheReadPerMillion: grokUSCacheRead},
+			Reasoning:        true,
+			ImageInput:       true,
+		},
+		{
+			ID:               "global.xai.grok-4.6",
+			DisplayName:      "Grok 4.6 (Bedrock, global)",
+			Wire:             gollm.WireOpenAICompat,
+			MaxOutputTokens:  grokMax,
+			MaxInputTokens:   grok46InputWindow,
+			Pricing:          gollm.TokenPricing{InputPerMillion: grokGlobalIn, OutputPerMillion: grokGlobalOut, CacheReadPerMillion: grokGlobalCacheRead},
+			Reasoning:        true,
+			ImageInput:       true,
 		},
 	}
 	// Claude 4.x entries on Bedrock share the same standard 200K

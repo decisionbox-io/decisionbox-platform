@@ -20,7 +20,7 @@ Any HTTPS LLM endpoint fronted by a private / internal CA can be trusted without
 | **OpenAI** | GPT-5, GPT-4.1, GPT-4o, o3, o4-mini | API key | Widely used. Good alternative. |
 | **Ollama** | Llama 3.1, Qwen 2.5, Mistral, any GGUF | None (local) | Free, private, no API key needed. |
 | **Vertex AI** | Gemini 4 / 2.x, Claude, Llama MaaS, Qwen MaaS, DeepSeek MaaS, Mistral MaaS | GCP ADC or service-account key | GCP users. Managed billing, IAM auth. |
-| **AWS Bedrock** | Claude, Qwen, DeepSeek, Mistral, Llama | AWS credentials | AWS users. Managed billing, IAM auth. |
+| **AWS Bedrock** | Claude, Grok, Qwen, DeepSeek, Mistral, Llama | AWS credentials | AWS users. Managed billing, IAM auth. |
 | **Azure AI Foundry** | Claude, GPT-5 / GPT-4.1 / GPT-4o, Mistral | API key | Azure users. Managed billing, Azure RBAC. |
 | **LiteLLM** | Any model the proxy routes | API key (optional) | Self-hosted OpenAI-compatible gateway; one endpoint for many upstreams. |
 
@@ -278,7 +278,7 @@ DecisionBox resolves the endpoint's serving host and posts the chat request to `
 
 ## AWS Bedrock
 
-Access Claude, Qwen, DeepSeek, Mistral, and Llama through AWS's managed platform. Uses AWS IAM for authentication.
+Access Claude, Grok, Qwen, DeepSeek, Mistral, and Llama through AWS's managed platform. Uses AWS IAM for authentication.
 
 ### 1. Prerequisites
 
@@ -296,6 +296,7 @@ aws configure
 1. Select **AWS Bedrock** as LLM provider
 2. Enter model name — examples from the shipped catalog:
    - Claude: `anthropic.claude-sonnet-4-6-v1:0`, `global.anthropic.claude-opus-4-6-v1`
+   - Grok: `us.xai.grok-4.7`, `global.xai.grok-4.7`
    - Qwen: `qwen.qwen3-next-80b-a3b`
    - DeepSeek: `deepseek.r1-v1:0`
    - Mistral: `mistral.mixtral-8x22b-v1:0`
@@ -312,6 +313,15 @@ Bedrock uses AWS credentials (IAM role, env vars, or `~/.aws/credentials`). No L
 Bedrock model IDs typically follow `<vendor>.<model>-v<n>`. Some newer regional-inference models use a `us.` or `global.` prefix — use the exact string AWS gives you.
 
 The provider looks up the model in the catalog and routes to the correct wire (Anthropic Messages for Claude, OpenAI /chat/completions for everyone else).
+
+### Grok on Bedrock
+
+Grok 4.7 and 4.6 are called through an inference profile, so the model name starts with `us.` or `global.`; the bare `xai.grok-4.7` is not callable. The US profile keeps processing in the US and costs 10% more than the global one.
+
+- **Reasoning:** Grok always reasons. A layer's **Thinking** setting chooses how much: **Off** sends the lowest level, and **Model default** sends the deployment's level (`LLM_REASONING_EFFORT`, high when unset).
+- **Structured output:** sent to Grok 4.7. If Bedrock refuses a schema, the request is sent again without it. Grok 4.6 does not support it on this endpoint.
+- **Images and tools:** both models take them.
+- **Grok 4.3** is not supported: AWS serves it on a different endpoint (`bedrock-mantle`).
 
 ## Timeout Configuration
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
+	"github.com/decisionbox-io/decisionbox/libs/go-common/llm/openaicompat"
 )
 
 // Default Anthropic model on Bedrock; override with
@@ -150,6 +151,91 @@ func TestIntegration_OpenAICompat_BasicChat(t *testing.T) {
 	}
 	t.Logf("Bedrock OpenAICompat: %q (model=%s, tokens: in=%d out=%d)",
 		resp.Content, resp.Model, resp.Usage.InputTokens, resp.Usage.OutputTokens)
+}
+
+// TestIntegration_Grok checks what AWS does not document for Grok on
+// InvokeModel: the request fields it takes and how it counts reasoning.
+// Set INTEGRATION_TEST_BEDROCK_GROK_MODEL, e.g. to us.xai.grok-4.7.
+func TestIntegration_Grok(t *testing.T) {
+	region := skipIfNoRegion(t)
+	model := os.Getenv("INTEGRATION_TEST_BEDROCK_GROK_MODEL")
+	if model == "" {
+		t.Skip("INTEGRATION_TEST_BEDROCK_GROK_MODEL not set")
+	}
+	provider, err := gollm.NewProvider("bedrock", gollm.ProviderConfig{"region": region, "model": model})
+	if err != nil {
+		t.Fatalf("Failed to create provider: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	t.Run("chat", func(t *testing.T) {
+		resp, err := provider.Chat(ctx, gollm.ChatRequest{
+			Messages:        []gollm.Message{{Role: "user", Content: "What is 17 * 23? Reply with the number."}},
+			MaxTokens:       4096,
+			ReasoningEffort: gollm.ReasoningEffortLow,
+		})
+		maybeSkipOnRateLimit(t, err)
+		if err != nil {
+			t.Fatalf("Chat error: %v", err)
+		}
+		if resp.Content == "" || resp.Usage.InputTokens == 0 || resp.Usage.OutputTokens == 0 {
+			t.Errorf("content = %q, usage = %+v", resp.Content, resp.Usage)
+		}
+		t.Logf("Grok usage (compare with CloudWatch OutputTokenCount): %+v", resp.Usage)
+	})
+
+	t.Run("forced tool call", func(t *testing.T) {
+		resp, err := provider.Chat(ctx, gollm.ChatRequest{
+			Messages: []gollm.Message{{Role: "user", Content: "What is the weather in Izmir?"}},
+			Tools: []gollm.ToolDefinition{{
+				Name:        "get_weather",
+				Description: "Current weather for a city",
+				InputSchema: map[string]interface{}{
+					"type":       "object",
+					"properties": map[string]interface{}{"city": map[string]interface{}{"type": "string"}},
+					"required":   []string{"city"},
+				},
+			}},
+			ToolChoice:      "get_weather",
+			MaxTokens:       4096,
+			ReasoningEffort: gollm.ReasoningEffortLow,
+		})
+		maybeSkipOnRateLimit(t, err)
+		if err != nil {
+			t.Fatalf("Chat error: %v", err)
+		}
+		if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "get_weather" {
+			t.Errorf("tool calls = %+v", resp.ToolCalls)
+		}
+	})
+
+	// Below Chat, so a refused schema fails here instead of being retried
+	// without it.
+	t.Run("structured output", func(t *testing.T) {
+		meta, _ := gollm.GetProviderMeta(providerName)
+		if !meta.StructuredOutputFor(model) {
+			t.Skipf("%s does not declare structured output", model)
+		}
+		for name, schema := range map[string]map[string]interface{}{
+			"closed object": {"type": "object", "properties": map[string]interface{}{"n": map[string]interface{}{"type": "integer"}}, "required": []string{"n"}, "additionalProperties": false},
+			"open object":   {"type": "object", "properties": map[string]interface{}{"n": map[string]interface{}{"type": "integer"}}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				raw, err := provider.(*BedrockProvider).invokeOpenAICompat(ctx, model, openaicompat.BuildRequestBody(model, gollm.ChatRequest{
+					Messages:        []gollm.Message{{Role: "user", Content: "Return n = 7."}},
+					ResponseFormat:  &gollm.ResponseFormat{Name: "answer", Schema: schema},
+					MaxTokens:       4096,
+					ReasoningEffort: gollm.ReasoningEffortLow,
+				}))
+				maybeSkipOnRateLimit(t, err)
+				if err != nil {
+					t.Fatalf("schema refused: %v", err)
+				}
+				t.Logf("raw response: %s", raw)
+			})
+		}
+	})
 }
 
 // --- Error paths ---

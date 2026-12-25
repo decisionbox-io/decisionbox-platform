@@ -45,7 +45,7 @@ func inferBedrockWire(model string) gollm.Wire {
 // for non-Anthropic foundation models that speak the OpenAI Chat
 // Completions wire today. Matches what AWS exposes via
 // ListFoundationModels.
-var bedrockOpenSourcePrefixes = []string{"qwen.", "deepseek.", "mistral.", "meta."}
+var bedrockOpenSourcePrefixes = []string{"qwen.", "deepseek.", "mistral.", "meta.", "xai."}
 
 // bedrockUsesMaxCompletionTokens reports whether a Bedrock model should get
 // `max_completion_tokens` instead of `max_tokens`. Every OpenAI model on

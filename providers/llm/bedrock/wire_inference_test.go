@@ -35,6 +35,8 @@ func TestInferBedrockWire(t *testing.T) {
 		{"meta.llama3-3-70b-instruct-v1:0", gollm.WireOpenAICompat},
 		{"us.meta.llama4-70b-v1:0", gollm.WireOpenAICompat},
 		{"global.deepseek.r1-v1:0", gollm.WireOpenAICompat},
+		{"us.xai.grok-9", gollm.WireOpenAICompat},
+		{"xai.grok-9", gollm.WireOpenAICompat},
 
 		// Families with no wire implementation — stay unknown so the
 		// UI can flag them non-dispatchable.

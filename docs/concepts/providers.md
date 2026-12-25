@@ -117,7 +117,7 @@ Used by the "Test Connection" button in the dashboard.
 | OpenAI | `openai` | API key | gpt-5, gpt-4.1, gpt-4o, o3, o4-mini |
 | Ollama | `ollama` | None (local) | Any model: llama3.1, qwen2.5, mistral, etc. |
 | Google Vertex AI | `vertex-ai` | GCP ADC | Gemini, Claude, Llama/Qwen/DeepSeek/Mistral MaaS |
-| AWS Bedrock | `bedrock` | AWS credentials | Claude, Qwen, DeepSeek, Mistral, Llama |
+| AWS Bedrock | `bedrock` | AWS credentials | Claude, Grok, Qwen, DeepSeek, Mistral, Llama |
 | Azure AI Foundry | `azure-foundry` | API key | Claude, GPT-5/4.1/4o, Mistral |
 | LiteLLM | `litellm` | API key (optional) | Any model the proxy routes (OpenAI-compatible; live `/v1/models` listing) |
 
