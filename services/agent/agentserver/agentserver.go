@@ -89,12 +89,19 @@ func Run() {
 		testConnection  = flag.String("test-connection", "", "Test provider connection: 'warehouse', 'llm', 'embedding', or 'blurb-llm'")
 		listTables      = flag.Bool("list-tables", false, "List the warehouse's qualified table names as JSON and exit (cheap, no schema/blurb/embed) — powers the pre-index discovery-scope picker.")
 		testWarehouseID = flag.String("warehouse-id", "", "For --test-connection / --list-tables: the specific datasource id to target. Empty = the project's primary (back-compat).")
+		listSchemas     = flag.Bool("list-schemas", false, "List the schemas the warehouse account can read as JSON and exit — powers the schema picker of a connection that may not be saved yet.")
+		candidateID     = flag.String("candidate", "", "For --test-connection warehouse / --list-schemas: the id of an unsaved warehouse connection the API stored (warehouse_candidates), used in place of the saved one. Its credential, when set, replaces the saved credential.")
 		testLayer       = flag.String("layer", "", "For --test-connection llm: the LLM layer whose provider entry and model to test (e.g. exploration, table_descriptions). Empty = the project's default layer (back-compat).")
 		mode            = flag.String("mode", "", "Alternate run mode: 'index-schema' to build the project's schema retrieval index and exit; 'validate-doc' to run the LLM-native verifier+refuter against one insight or recommendation for the job named by --job-id and exit; 'validate-sql' to compile-check a batch of SQL statements against the project's warehouse for the job named by --job-id and exit; 'ask-serve' to run the always-up ad-hoc data Q&A service (a long-lived multi-project HTTP server; does not take --project-id). Default: run discovery.")
 		jobID           = flag.String("job-id", "", "Job _id when --mode=validate-doc (ValidationJob) or --mode=validate-sql (SQLValidationJob). Ignored in other modes.")
 	)
 
 	flag.Parse()
+
+	if *candidateID != "" && *testConnection == "" && !*listSchemas {
+		fmt.Fprintf(os.Stderr, "Error: --candidate applies only to --test-connection warehouse and --list-schemas\n")
+		os.Exit(1)
+	}
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -181,7 +188,7 @@ func Run() {
 	// Test connection mode runs before logger init — its own logging is minimal
 	if *testConnection != "" {
 		applog.Init(cfg.Service.Name, cfg.Service.LogLevel)
-		if err := runTestConnection(cfg, *projectID, *testConnection, *testWarehouseID, *testLayer); err != nil {
+		if err := runTestConnection(cfg, *projectID, *testConnection, *testWarehouseID, *testLayer, *candidateID); err != nil {
 			applog.WithError(err).Error("Test connection failed")
 			applog.Sync()
 			result, _ := json.Marshal(map[string]interface{}{
@@ -202,6 +209,24 @@ func Run() {
 		applog.Init(cfg.Service.Name, cfg.Service.LogLevel)
 		if err := runListTables(cfg, *projectID, *testWarehouseID); err != nil {
 			applog.WithError(err).Error("List tables failed")
+			applog.Sync()
+			result, _ := json.Marshal(map[string]interface{}{
+				"success": false,
+				"error":   err.Error(),
+			})
+			fmt.Println(string(result))
+			os.Exit(1)
+		}
+		applog.Sync()
+		return
+	}
+
+	// List-schemas mode: the schemas the account can read, for picking a
+	// connection's datasets. Same single-JSON-object contract as list-tables.
+	if *listSchemas {
+		applog.Init(cfg.Service.Name, cfg.Service.LogLevel)
+		if err := runListSchemas(cfg, *projectID, *testWarehouseID, *candidateID); err != nil {
+			applog.WithError(err).Error("List schemas failed")
 			applog.Sync()
 			result, _ := json.Marshal(map[string]interface{}{
 				"success": false,
@@ -395,7 +420,32 @@ func applyOAuthAppRegistration(ctx context.Context, secretProvider gosecrets.Pro
 	return nil
 }
 
+// warehouseCredentialKey names the secret slot a datasource's credential is
+// read from. Derived from the datasource id unless the datasource names one —
+// which is how a credential obtained once can be used by several datasources,
+// since a derived key belongs to exactly one. sharedRef is the name it gave,
+// empty when it gave none; ok is false for one that cannot exist.
+func warehouseCredentialKey(wh models.WarehouseConfig) (key, sharedRef string, ok bool) {
+	sharedRef = strings.TrimSpace(wh.Config[gowarehouse.CredentialRefKey])
+	if sharedRef == "" {
+		return gowarehouse.CredentialsKey(wh.ID), "", true
+	}
+	// Composed with THIS datasource's provider, so a reference can only ever
+	// address a credential obtained for it. A datasource naming another
+	// provider's slot gets a key that does not exist, which is refused by the
+	// read rather than handed a credential it was not issued.
+	key, ok = gowarehouse.SharedCredentialKey(wh.Provider, sharedRef)
+	return key, sharedRef, ok
+}
+
 func initWarehouseProvider(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, error) {
+	return buildWarehouseProvider(ctx, project, warehouseID, secretProvider, projectID, true)
+}
+
+// buildWarehouseProvider is initWarehouseProvider with the dataset requirement
+// made optional. Only a connection still being set up passes false: it has no
+// datasets chosen yet, and listing its schemas is how they get chosen.
+func buildWarehouseProvider(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string, requireDataset bool) (gowarehouse.Provider, error) {
 	wh, ok := project.WarehouseByID(warehouseID)
 	if !ok || wh.Provider == "" {
 		return nil, fmt.Errorf("no warehouse provider configured")
@@ -407,7 +457,7 @@ func initWarehouseProvider(ctx context.Context, project *models.Project, warehou
 	// invent a value that means nothing. The shape is declared at provider
 	// registration, so this needs no connection and no credentials.
 	datasets := wh.Datasets
-	if len(datasets) == 0 && gowarehouse.RequiresDataset(wh.Provider) {
+	if requireDataset && len(datasets) == 0 && gowarehouse.RequiresDataset(wh.Provider) {
 		return nil, fmt.Errorf("no datasets configured in project")
 	}
 
@@ -422,24 +472,11 @@ func initWarehouseProvider(ctx context.Context, project *models.Project, warehou
 		whCfg[k] = v
 	}
 
-	// Which slot the credential lives in. Derived from the datasource id unless
-	// the datasource names one — which is how a credential obtained once can be
-	// used by several datasources, since a derived key belongs to exactly one.
-	//
 	// The ref is not passed on to the provider: it says where the credential was
 	// found, which is no more a provider's business than the key it replaces.
-	credentialKey := gowarehouse.CredentialsKey(wh.ID)
-	sharedRef := strings.TrimSpace(whCfg[gowarehouse.CredentialRefKey])
-	if sharedRef != "" {
-		// Composed with THIS datasource's provider, so a reference can only ever
-		// address a credential obtained for it. A datasource naming another
-		// provider's slot gets a key that does not exist, which is refused below
-		// rather than handed a credential it was not issued.
-		shared, ok := gowarehouse.SharedCredentialKey(wh.Provider, sharedRef)
-		if !ok {
-			return nil, fmt.Errorf("data source %q names a shared credential that cannot exist", wh.ID)
-		}
-		credentialKey = shared
+	credentialKey, sharedRef, ok := warehouseCredentialKey(wh)
+	if !ok {
+		return nil, fmt.Errorf("data source %q names a shared credential that cannot exist", wh.ID)
 	}
 	delete(whCfg, gowarehouse.CredentialRefKey)
 
@@ -630,11 +667,14 @@ func initLayerLLMProvider(ctx context.Context, cfg *config.Config, project *mode
 
 // --- Test connection ---
 
-func runTestConnection(cfg *config.Config, projectID, target, warehouseID, layer string) error {
+func runTestConnection(cfg *config.Config, projectID, target, warehouseID, layer, candidateID string) error {
 	switch target {
 	case "warehouse", "llm", "embedding", "blurb-llm":
 	default:
 		return fmt.Errorf("invalid test target %q: must be 'warehouse', 'llm', 'embedding', or 'blurb-llm'", target)
+	}
+	if candidateID != "" && target != "warehouse" {
+		return fmt.Errorf("--candidate applies only to --test-connection warehouse")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -667,20 +707,20 @@ func runTestConnection(cfg *config.Config, projectID, target, warehouseID, layer
 		// through the accessor (not the raw id) so a stale / removed
 		// primary_warehouse_id falls back to the first configured warehouse
 		// instead of failing the test outright. This is what lets the Data
-		// Sources UI test a specific secondary, not just the primary.
-		testWHID := warehouseID
-		if testWHID == "" {
-			testWHID = warehouseIDOrDefault(project.PrimaryWarehouse())
+		// Sources UI test a specific secondary, not just the primary. With
+		// --candidate, that datasource is tested with the unsaved connection
+		// instead, which may not have its datasets chosen yet.
+		prepared, err := prepareWarehouse(ctx, db, project, warehouseID, candidateID, secretProvider, projectID)
+		if err != nil {
+			return err
 		}
-		testWH, ok := project.WarehouseByID(testWHID)
-		if !ok || testWH.Provider == "" {
-			return fmt.Errorf("no warehouse %q configured", testWHID)
-		}
+		testWHID := prepared.warehouseID
+		testWH, _ := prepared.project.WarehouseByID(testWHID)
 		// Scope per-warehouse governance to the datasource under test so its
 		// HealthCheck runs under that warehouse's policies (mirrors discovery /
 		// ask-serve / validation). Project id was stamped above.
 		whCtx := gowarehouse.WithWarehouseID(ctx, testWHID)
-		provider, err := initWarehouseProvider(whCtx, project, testWHID, secretProvider, projectID)
+		provider, err := buildWarehouseProvider(whCtx, prepared.project, testWHID, prepared.secrets, projectID, candidateID == "")
 		if err != nil {
 			return err
 		}
@@ -703,10 +743,14 @@ func runTestConnection(cfg *config.Config, projectID, target, warehouseID, layer
 		// Report the datasource we actually health-checked (the one under
 		// test), not the legacy singular Warehouse field — the two diverge on a
 		// real multi-warehouse project where Warehouse is empty/stale.
+		datasets := testWH.GetDatasets()
+		if datasets == nil {
+			datasets = []string{}
+		}
 		out, err := json.Marshal(map[string]interface{}{
 			"success":      true,
 			"provider":     testWH.Provider,
-			"datasets":     testWH.GetDatasets(),
+			"datasets":     datasets,
 			"write_access": access,
 		})
 		if err != nil {

@@ -155,3 +155,10 @@ const (
 // Shared here rather than in either module, because two modules agreeing on a
 // field name by copying it is how they come to disagree on it.
 const ReflectingKey = "reflecting"
+
+// CollectionWarehouseCandidates holds unsaved warehouse connections: the
+// config and credential a person is still filling in, stored by the api for
+// the length of one agent run that tests the connection or lists its schemas,
+// and deleted as soon as that run ends. A TTL on expires_at is the backstop.
+// The api writes and deletes; the agent reads one row by id and project.
+const CollectionWarehouseCandidates = "warehouse_candidates"

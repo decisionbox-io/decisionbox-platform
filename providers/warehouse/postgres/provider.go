@@ -124,7 +124,7 @@ func init() {
 			{Key: "database", Label: "Database", Required: true, Type: "string"},
 			{Key: "user", Label: "Username", Required: true, Type: "string"},
 			{Key: "dataset", Label: "Schema", Required: true, Type: "string", Default: "public", Description: "PostgreSQL schema to explore."},
-			{Key: "sslmode", Label: "SSL Mode", Type: "string", Default: "require", Description: "disable, require, verify-ca, verify-full"},
+			{Key: "sslmode", Label: "SSL Mode", Type: "string", Default: "require", Description: "disable, require, verify-ca, verify-full", Options: gowarehouse.Choices("disable", "require", "verify-ca", "verify-full")},
 		},
 		AuthMethods: []gowarehouse.AuthMethod{
 			{

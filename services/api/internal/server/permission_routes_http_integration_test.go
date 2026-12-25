@@ -98,6 +98,7 @@ var permissionRoutes = []permissionRoute{
 	{"DELETE", "/api/v1/domain-packs/no-such-pack", "admin", auth.PermSettingsManage},
 	{"PUT", "/api/v1/pricing", "admin", auth.PermSettingsManage},
 	{"POST", "/api/v1/projects/p-1/test/warehouse", "admin", auth.PermSettingsManage},
+	{"POST", "/api/v1/projects/p-1/warehouse/schemas", "admin", auth.PermSettingsManage},
 	{"POST", "/api/v1/projects/p-1/test/llm", "admin", auth.PermSettingsManage},
 	{"POST", "/api/v1/projects/p-1/test/embedding", "admin", auth.PermSettingsManage},
 	{"POST", "/api/v1/projects/p-1/test/blurb-llm", "admin", auth.PermSettingsManage},
