@@ -194,15 +194,17 @@ export function isMultilineCredential(field: ConfigField): boolean {
 
 // CredentialInput is the credential box: a real password field for a one-line
 // secret, a monospace text area for a key file.
-export function CredentialInput({ field, value, onChange, hasSavedCredential, label }: {
+export function CredentialInput({ field, value, onChange, hasSavedCredential, label, description: given }: {
   field: ConfigField;
   value: string;
   onChange: (v: string) => void;
   hasSavedCredential?: boolean;
   label?: string;
+  /** Replaces the hint under the label; null shows none (a host that says it elsewhere). */
+  description?: string | null;
 }) {
   const shown = label ?? (hasSavedCredential ? `Update ${field.label}` : field.label);
-  const description = (field.description || '') + (hasSavedCredential ? ' Stored encrypted. Leave empty to keep current.' : ' Stored encrypted.');
+  const description = given === null ? '' : given ?? (field.description || '') + (hasSavedCredential ? ' Stored encrypted. Leave empty to keep current.' : ' Stored encrypted.');
   const required = field.required && !hasSavedCredential;
   if (isMultilineCredential(field)) {
     return (
@@ -210,7 +212,7 @@ export function CredentialInput({ field, value, onChange, hasSavedCredential, la
         label={shown}
         required={required}
         placeholder={field.placeholder || `Enter ${field.label.toLowerCase()}`}
-        description={description.trim()}
+        description={description.trim() || undefined}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         minRows={3}
@@ -224,7 +226,7 @@ export function CredentialInput({ field, value, onChange, hasSavedCredential, la
       label={shown}
       required={required}
       placeholder={hasSavedCredential ? 'Saved' : field.placeholder || undefined}
-      description={description.trim()}
+      description={description.trim() || undefined}
       value={value}
       onChange={(e) => onChange(e.currentTarget.value)}
       autoComplete="new-password"
