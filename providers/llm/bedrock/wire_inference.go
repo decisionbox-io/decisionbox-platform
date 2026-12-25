@@ -63,3 +63,12 @@ func bedrockUsesMaxCompletionTokens(model string) bool {
 	}
 	return strings.HasPrefix(m, "openai.")
 }
+
+// bedrockHonoursResponseFormat reports whether a model on the OpenAI-compatible
+// wire returns well-formed output under a json_schema response_format. Verified
+// on Grok 4.7 and 4.6 (2026-12-25) with the discovery schemas, open-ended
+// objects included, although AWS documents both as unsupported: open objects
+// for every model, and structured output on this endpoint for Grok 4.6.
+func bedrockHonoursResponseFormat(model string) bool {
+	return strings.Contains(model, "xai.grok-")
+}

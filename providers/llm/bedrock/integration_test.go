@@ -181,7 +181,7 @@ func TestIntegration_Grok(t *testing.T) {
 		if resp.Content == "" || resp.Usage.InputTokens == 0 || resp.Usage.OutputTokens == 0 {
 			t.Errorf("content = %q, usage = %+v", resp.Content, resp.Usage)
 		}
-		t.Logf("Grok usage (compare with CloudWatch OutputTokenCount): %+v", resp.Usage)
+		t.Logf("Grok usage (reasoning is part of output): %+v", resp.Usage)
 	})
 
 	t.Run("forced tool call", func(t *testing.T) {
@@ -206,6 +206,31 @@ func TestIntegration_Grok(t *testing.T) {
 		}
 		if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "get_weather" {
 			t.Errorf("tool calls = %+v", resp.ToolCalls)
+		}
+	})
+
+	t.Run("open-ended schema", func(t *testing.T) {
+		resp, err := provider.Chat(ctx, gollm.ChatRequest{
+			Messages: []gollm.Message{{Role: "user", Content: "Seven apples, two pears."}},
+			ResponseFormat: &gollm.ResponseFormat{Name: "stock", Schema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"counts_by_fruit": map[string]interface{}{"type": "object", "additionalProperties": map[string]interface{}{"type": "integer"}},
+				},
+				"required": []string{"counts_by_fruit"},
+			}},
+			MaxTokens:       4096,
+			ReasoningEffort: gollm.ReasoningEffortLow,
+		})
+		maybeSkipOnRateLimit(t, err)
+		if err != nil {
+			t.Fatalf("Chat error: %v", err)
+		}
+		var got struct {
+			Counts map[string]int `json:"counts_by_fruit"`
+		}
+		if err := json.Unmarshal([]byte(resp.Content), &got); err != nil || len(got.Counts) != 2 {
+			t.Errorf("content = %q (%v), want two counts under counts_by_fruit", resp.Content, err)
 		}
 	})
 }

@@ -1288,7 +1288,7 @@ func TestAskAppliesItsLayersResolvedRequestSettings(t *testing.T) {
 		Provider: "openai", Model: "gpt-4o",
 		Config: map[string]string{"max_output_tokens": "512"},
 	}
-	if got := askLayerOutputTokens(spec); got != 512 {
+	if got := askLayerOutputTokens(spec, 128_000); got != 512 {
 		t.Errorf("output tokens = %d, want the layer's own 512", got)
 	}
 	if got := spec.ReasoningEffort(); got != gollm.ReasoningEffortDefault {
@@ -1313,8 +1313,18 @@ func TestAskAppliesItsLayersResolvedRequestSettings(t *testing.T) {
 		Provider: "openai", Model: "gpt-4o",
 		Config: map[string]string{"max_output_tokens": "32000"},
 	}
-	if got := askLayerOutputTokens(roomy); got != askMaxOutputTokens {
+	if got := askLayerOutputTokens(roomy, 128_000); got != askMaxOutputTokens {
 		t.Errorf("output tokens = %d, want Ask's own %d", got, askMaxOutputTokens)
+	}
+
+	// A model that thinks spends the same cap on thinking, so it gets room for
+	// that on top, unless the window is too small to spare it.
+	roomy.Reasoning = true
+	if got, want := askLayerOutputTokens(roomy, 128_000), askMaxOutputTokens+llmlayer.ThinkingHeadroom; got != want {
+		t.Errorf("output tokens = %d, want %d for a model that thinks", got, want)
+	}
+	if got := askLayerOutputTokens(roomy, 16_000); got != askMaxOutputTokens {
+		t.Errorf("output tokens = %d, want %d on a small window", got, askMaxOutputTokens)
 	}
 }
 

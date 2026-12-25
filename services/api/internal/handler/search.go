@@ -779,7 +779,7 @@ func (h *SearchHandler) Ask(w http.ResponseWriter, r *http.Request) {
 	// still asked for 2,048 — the control did nothing, and a model that
 	// really is capped there rejects the request. The same number budgets
 	// the prompt, so the two cannot disagree.
-	askOutput := askLayerOutputTokens(askSpec)
+	askOutput := askLayerOutputTokens(askSpec, modelMaxInput)
 	budget := gollm.NewBudget(modelMaxInput, askOutput, askReservedSystemTokens, false)
 
 	questionTokens, _ := counter.Count(ctx, req.Question)

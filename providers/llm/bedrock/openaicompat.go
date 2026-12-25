@@ -23,19 +23,17 @@ import (
 // outright if "model" is missing, so we leave the shared helper's default
 // in place.
 func (p *BedrockProvider) chatOpenAICompat(ctx context.Context, req gollm.ChatRequest) (*gollm.ChatResponse, error) {
-	// Do NOT forward response_format on this wire. Bedrock's OpenAI-compat
-	// open models (Qwen, GLM, DeepSeek, …) corrupt their output when a
-	// json_schema response_format is set — verified: the same prompt returns
-	// clean JSON without it and garbage (broken quotes / truncated fields)
-	// with it. Callers gate on ProviderMeta.SupportsStructuredOutput (true for
-	// the Anthropic wire, where a forced tool works); dropping it here makes
-	// structured output a safe no-op for these models rather than a
-	// response-mangling one. Mirrors vertex-ai / azure-foundry.
-	//
-	// Grok 4.7 does take it, but AWS documents a 400 for a schema with any
-	// object that lacks additionalProperties:false, and every discovery
-	// schema has some, so sending it would fail those calls.
-	req.ResponseFormat = nil
+	// Forward response_format to Grok only. Bedrock's OpenAI-compat open models
+	// (Qwen, GLM, DeepSeek, …) corrupt their output when a json_schema
+	// response_format is set — verified: the same prompt returns clean JSON
+	// without it and garbage (broken quotes / truncated fields) with it.
+	// Callers gate on ProviderMeta.SupportsStructuredOutput, which is per
+	// provider; dropping the field here makes structured output a safe no-op
+	// for these models rather than a response-mangling one. Mirrors
+	// vertex-ai / azure-foundry.
+	if !bedrockHonoursResponseFormat(req.Model) {
+		req.ResponseFormat = nil
+	}
 	// reasoning_effort survives only for a model the catalog positively
 	// identifies as a reasoning model. Everything else is dropped: a
 	// catalogued non-reasoning model rejects the field outright, and an
@@ -93,29 +91,5 @@ func (p *BedrockProvider) chatOpenAICompat(ctx context.Context, req gollm.ChatRe
 	if err != nil {
 		return nil, fmt.Errorf("bedrock/openai-compat: %w", err)
 	}
-	if gollm.IsReasoningModel(providerName, req.Model) {
-		addHiddenReasoning(output.Body, &resp.Usage)
-	}
 	return resp, nil
-}
-
-// addHiddenReasoning adds reasoning tokens that the response bills but does
-// not count as output. xAI leaves them out of completion_tokens and includes
-// them in total_tokens (prompt 32 + completion 9 + reasoning 110 = total 151),
-// and AWS documents that Chat Completions on Grok does not report them
-// separately, so the total is the only place they show. When the total adds
-// up, as it does for OpenAI, nothing changes.
-func addHiddenReasoning(raw []byte, usage *gollm.Usage) {
-	var body openaicompat.ResponseBody
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return
-	}
-	hidden := body.Usage.TotalTokens - body.Usage.PromptTokens - body.Usage.CompletionTokens
-	if hidden <= 0 {
-		return
-	}
-	usage.OutputTokens += hidden
-	if usage.ReasoningTokens == 0 {
-		usage.ReasoningTokens = hidden
-	}
 }

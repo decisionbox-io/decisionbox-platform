@@ -357,6 +357,7 @@ func TestClassifyLLMError_ContextOverflowMessages(t *testing.T) {
 		"input too long for the model",
 		"too many tokens in your request",
 		"maximum context length is 200000 tokens",
+		"ValidationException: Your input exceeds the context window of this model. Please adjust your input and try again.",
 	} {
 		t.Run(msg[:20], func(t *testing.T) {
 			status, code, _, _ := classifyLLMError(errors.New(msg))

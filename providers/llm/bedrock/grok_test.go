@@ -93,27 +93,16 @@ func TestOpenAICompat_NoReasoningEffortForOtherModels(t *testing.T) {
 	}
 }
 
-func TestGrok_HiddenReasoningIsCountedAsOutput(t *testing.T) {
-	tests := []struct {
-		name, model, usage        string
-		wantOutput, wantReasoning int
-	}{
-		{"only the total shows it", "us.xai.grok-4.7", `{"prompt_tokens":32,"completion_tokens":9,"total_tokens":151}`, 119, 110},
-		{"reported beside the completion", "us.xai.grok-4.7", `{"prompt_tokens":32,"completion_tokens":9,"total_tokens":151,"completion_tokens_details":{"reasoning_tokens":110}}`, 119, 110},
-		{"already inside the completion", "us.xai.grok-4.7", `{"prompt_tokens":32,"completion_tokens":119,"total_tokens":151,"completion_tokens_details":{"reasoning_tokens":110}}`, 119, 110},
-		{"no total", "us.xai.grok-4.7", `{"prompt_tokens":32,"completion_tokens":9}`, 9, 0},
-		{"other models are left alone", "qwen.qwen3-32b-v1:0", `{"prompt_tokens":32,"completion_tokens":9,"total_tokens":151}`, 9, 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, p := capturingClient([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":` + tt.usage + `}`))
-			resp, err := p.Chat(context.Background(), gollm.ChatRequest{Model: tt.model, Messages: []gollm.Message{{Role: "user", Content: "ping"}}})
-			if err != nil {
-				t.Fatalf("Chat: %v", err)
-			}
-			if resp.Usage.InputTokens != 32 || resp.Usage.OutputTokens != tt.wantOutput || resp.Usage.ReasoningTokens != tt.wantReasoning {
-				t.Errorf("usage = %+v, want input 32, output %d, reasoning %d", resp.Usage, tt.wantOutput, tt.wantReasoning)
-			}
-		})
+func TestGrok_GetsTheResponseFormat(t *testing.T) {
+	format := &gollm.ResponseFormat{Name: "answer", Schema: map[string]interface{}{"type": "object"}}
+	for model, want := range map[string]bool{
+		"us.xai.grok-4.7":     true,
+		"global.xai.grok-4.6": true,
+		"qwen.qwen3-32b-v1:0": false,
+	} {
+		body := grokRequestBody(t, model, gollm.ChatRequest{ResponseFormat: format})
+		if _, got := body["response_format"]; got != want {
+			t.Errorf("%s: response_format sent = %v, want %v", model, got, want)
+		}
 	}
 }
