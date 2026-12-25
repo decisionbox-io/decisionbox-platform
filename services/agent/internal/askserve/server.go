@@ -260,5 +260,9 @@ func turnAttribution(req TurnRequest) gollm.CallAttribution {
 	if req.Origin != "" {
 		feature = gollm.FeatureBot
 	}
+	switch req.Feature {
+	case gollm.FeatureAsk, gollm.FeatureAskAssist, gollm.FeatureBot, gollm.FeatureDiscovery:
+		feature = req.Feature
+	}
 	return gollm.CallAttribution{Subject: req.CallerSub, Feature: feature, Ref: "turn:" + req.TurnID}
 }

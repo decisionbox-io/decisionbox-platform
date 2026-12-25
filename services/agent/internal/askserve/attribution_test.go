@@ -19,3 +19,16 @@ func TestTurnAttribution(t *testing.T) {
 		}
 	}
 }
+
+// The API may name the feature for work it counts elsewhere (a Team Bot's own
+// turn is discovery's); an unknown value is ignored.
+func TestTurnAttributionTakesTheAPIsFeature(t *testing.T) {
+	got := turnAttribution(TurnRequest{TurnID: "t3", CallerSub: "user-1", Origin: commonmodels.AskOriginSchedule, Feature: gollm.FeatureDiscovery})
+	if got.Feature != gollm.FeatureDiscovery || got.Subject != "user-1" {
+		t.Errorf("named feature = %+v, want discovery on user-1", got)
+	}
+	got = turnAttribution(TurnRequest{TurnID: "t4", CallerSub: "user-1", Feature: "free"})
+	if got.Feature != gollm.FeatureAsk {
+		t.Errorf("unknown feature = %+v, want ask", got)
+	}
+}
