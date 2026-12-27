@@ -366,3 +366,26 @@ func TestForwardedEnv_WebTools(t *testing.T) {
 		}
 	}
 }
+
+// TestForwardedEnv_OperatorEmail pins that the operator's email settings reach
+// the agent, which is what sends the end-of-discovery email.
+func TestForwardedEnv_OperatorEmail(t *testing.T) {
+	want := map[string]string{
+		"EMAIL_MANAGED_PROVIDER":      "ses",
+		"EMAIL_MANAGED_FROM":          "no-reply@example.com",
+		"EMAIL_MANAGED_SES_REGION":    "us-east-1",
+		"EMAIL_MANAGED_DASHBOARD_URL": "https://workspace.example.com",
+	}
+	for k, v := range want {
+		t.Setenv(k, v)
+	}
+	found := map[string]string{}
+	for _, kv := range collectForwardedEnv(agentForwardedEnvKeys) {
+		found[kv.Key] = kv.Value
+	}
+	for k, v := range want {
+		if found[k] != v {
+			t.Errorf("%s not forwarded: got %q, want %q", k, found[k], v)
+		}
+	}
+}
