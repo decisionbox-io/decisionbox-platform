@@ -240,6 +240,15 @@ var agentForwardedEnvKeys = []string{
 	// the api deployment is required for governance to apply to agent queries;
 	// the checker forwarding above is necessary but not sufficient on its own.
 	"GOVERNANCE_ENABLED",
+	// Operator-sent email (the enterprise email plugin). The agent is what
+	// emails at the end of a discovery, so the operator's sender settings
+	// have to reach it, or it falls back to the workspace's own settings,
+	// which an operator-managed workspace does not have. Unset ⇒ nothing
+	// forwarded.
+	"EMAIL_MANAGED_PROVIDER",
+	"EMAIL_MANAGED_FROM",
+	"EMAIL_MANAGED_SES_REGION",
+	"EMAIL_MANAGED_DASHBOARD_URL",
 }
 
 // dockerAgentExtraEnvKeys are forwarded only by the Docker runner. The
