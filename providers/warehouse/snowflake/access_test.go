@@ -84,3 +84,30 @@ func TestSnowflakeRolesThatCannotBeListedAreUnknown(t *testing.T) {
 		t.Fatalf("want unknown, got %+v", got)
 	}
 }
+
+func TestSnowflakeUnreadableIdentityIsUnknown(t *testing.T) {
+	for name, q := range map[string]sfQuery{
+		"the identity query fails": func(context.Context, string) (*gowarehouse.QueryResult, error) {
+			return nil, errors.New("not connected")
+		},
+		"no user comes back": func(_ context.Context, sql string) (*gowarehouse.QueryResult, error) {
+			return &gowarehouse.QueryResult{Rows: []map[string]interface{}{{"U": "", "R": "DECISIONBOX_READ"}}}, nil
+		},
+		"the user holds no role": func(_ context.Context, sql string) (*gowarehouse.QueryResult, error) {
+			if strings.HasPrefix(sql, "SELECT CURRENT_USER()") {
+				return &gowarehouse.QueryResult{Rows: []map[string]interface{}{{"U": "DECISIONBOX", "R": ""}}}, nil
+			}
+			return &gowarehouse.QueryResult{}, nil
+		},
+		"a role's grants cannot be read": func(_ context.Context, sql string) (*gowarehouse.QueryResult, error) {
+			if strings.HasPrefix(sql, "SHOW GRANTS TO ROLE") {
+				return nil, errors.New("insufficient privileges")
+			}
+			return fakeGrants([]string{"DECISIONBOX_READ"}, nil)(context.Background(), sql)
+		},
+	} {
+		if got, _ := sfAccessReport(context.Background(), q); got.Access != gowarehouse.WriteAccessUnknown {
+			t.Errorf("%s: want unknown, got %+v", name, got)
+		}
+	}
+}
