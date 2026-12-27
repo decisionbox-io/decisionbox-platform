@@ -9,7 +9,7 @@
 import http from 'node:http';
 import { Agent, fetch as undiciFetch } from 'undici';
 
-// Match middleware.ts. If middleware.ts changes the value, this test
+// Match lib/apiProxy.ts. If the proxy changes the value, this test
 // is the canary that catches an accidental drop back to the undici
 // 5-minute default — any regression on that constant breaks the
 // short-Agent assertion below.
@@ -71,7 +71,7 @@ describe('dashboard API proxy timeout', () => {
     expect(elapsed).toBeLessThan(1500);
   });
 
-  it('honours dispatcher.headersTimeout — 20-minute Agent (the value middleware ships) waits for a 3-second response', async () => {
+  it('honours dispatcher.headersTimeout — 20-minute Agent (the value the proxy ships) waits for a 3-second response', async () => {
     const srv = await startSlowServer(3000);
     const longAgent = new Agent({
       headersTimeout: PROXY_TIMEOUT_MS,
@@ -89,7 +89,7 @@ describe('dashboard API proxy timeout', () => {
     expect(elapsed).toBeGreaterThanOrEqual(2900);
   }, 30_000);
 
-  it('proxy timeout constant matches middleware.ts contract', () => {
+  it('proxy timeout constant matches lib/apiProxy.ts contract', () => {
     // Guard against accidental edits that drop the timeout back below
     // a multi-minute LLM call. The lower bound here (15 min) leaves
     // headroom for a future revision, while still catching a
@@ -97,8 +97,8 @@ describe('dashboard API proxy timeout', () => {
     expect(PROXY_TIMEOUT_MS).toBeGreaterThanOrEqual(15 * 60_000);
   });
 
-  // Regression: middleware.ts must forward POST/PUT/PATCH bodies to
-  // the upstream API verbatim. An earlier revision cast the body to
+  // Regression: the proxy must forward POST/PUT/PATCH bodies to the
+  // upstream API verbatim. An earlier revision cast the body to
   // `undefined`, which silently dropped JSON payloads.
   it('forwards a POST body through undici fetch + dispatcher', async () => {
     type EchoBody = {

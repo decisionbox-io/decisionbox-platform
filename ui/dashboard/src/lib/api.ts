@@ -29,6 +29,23 @@ export class ApiError extends Error {
 }
 
 /**
+ * The body the API sends with every non-2xx response
+ * (`services/api/internal/handler/response.go`), and the only fields
+ * `request()` reads off one. `data` rides along because a 2xx and a non-2xx
+ * come back through the same decode.
+ *
+ * Exported so anything else that has to produce this shape — the `/api/*`
+ * proxy answers a failure of its own in it, see `lib/proxyError.ts` — is held
+ * to the same declaration the decoder below reads, rather than its own copy.
+ */
+export interface ApiResponseBody {
+  data?: unknown;
+  error?: string;
+  code?: string;
+  details?: string;
+}
+
+/**
  * Machine-readable error codes the API returns on /ask. Keep this
  * union in sync with the constants exported from
  * services/api/internal/handler/response.go — the two pieces of code
@@ -40,7 +57,11 @@ export type AskErrorCode =
   | 'llm_not_configured'
   | 'context_overflow'
   | 'llm_upstream'
-  | 'llm_synthesis_failed';
+  | 'llm_synthesis_failed'
+  // Not from the API: the `/api/*` proxy's own code for "no answer came back"
+  // (lib/proxyError.ts). Listed because Ask must not answer it with the
+  // generic "try again" — see the switch below.
+  | 'proxy_upstream_unreachable';
 
 /**
  * Maps an /ask error (typed ApiError or unknown) to the user-facing
@@ -77,6 +98,17 @@ export function askErrorMessage(err: unknown): string {
       return 'The LLM provider rejected the request. Try again in a moment; if it keeps happening, check your provider credentials and quota.';
     case 'llm_synthesis_failed':
       return 'The LLM provider failed to answer this question. Try again, or start a new chat.';
+    case 'proxy_upstream_unreachable':
+      // The one code here the API never sends: the proxy could not get an
+      // answer at all. It must not fall through to the generic copy, which
+      // says to try again — Ask records the turn in the session before it
+      // answers, so a lost response plus a retry is a duplicated question.
+      //
+      // It points at the saved history rather than the transcript on screen:
+      // ChatPanel appends a failed turn locally and refreshes nothing, so what
+      // the user is looking at reads identically whether the write landed or
+      // not. Only the stored conversation can answer that.
+      return 'The dashboard got no answer from the DecisionBox API, so this question may still have been recorded. Reopen this conversation from Ask history once the connection is back, rather than asking again now.';
     default:
       return generic;
   }
@@ -185,7 +217,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   // res.json() throwing on either branch so the caller always sees a
   // meaningful ApiError instead of a silent `undefined` success or a
   // raw SyntaxError.
-  let json: { data?: unknown; error?: string; code?: string; details?: string } = {};
+  let json: ApiResponseBody = {};
   let parseFailed = false;
   try {
     json = await res.json();
