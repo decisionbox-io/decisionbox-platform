@@ -78,8 +78,13 @@ func checkpointArgsFor(action *ExplorationAction) models.CheckpointArgs {
 // the output, and its shape is driven by what the PARSER has to accept. What
 // replay needs is the opposite — the minimal, stable rendering of one turn,
 // so the output is deterministic and can be pinned by a golden test.
+//
+// The note is written under the current key, never "thinking" or
+// "rationale": a resumed run replays every earlier step, so an old key here
+// would be in the conversation many times over, and Claude Opus 5.5 refuses
+// a conversation that carries either.
 type replayedAction struct {
-	Thinking     string           `json:"thinking,omitempty"`
+	Thinking     string           `json:"purpose,omitempty"`
 	Action       string           `json:"action,omitempty"`
 	Query        string           `json:"query,omitempty"`
 	QueryPurpose string           `json:"query_purpose,omitempty"`

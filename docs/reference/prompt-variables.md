@@ -234,7 +234,7 @@ JSON array of compacted exploration-step digests. Each entry carries the step's 
     "action": "query_data",
     "query": "SELECT cohort_date, day_1_retention FROM retention_cohorts WHERE app_id = '...' ORDER BY cohort_date DESC LIMIT 30",
     "query_purpose": "Check retention rates by cohort",
-    "thinking": "Let me check retention rates by cohort...",
+    "purpose": "Let me check retention rates by cohort...",
     "row_count": 30,
     "query_result": {
       "head": [{"cohort_date": "2026-03-01", "day_1_retention": 33.2}],

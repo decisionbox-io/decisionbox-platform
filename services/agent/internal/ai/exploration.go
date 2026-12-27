@@ -165,6 +165,13 @@ type ExplorationEngine struct {
 // "please respond in JSON" nudge into the conversation.
 const maxParseRetries = 3
 
+// maxConsecutiveRefusals is how many times in a row the model may decline an
+// exploration step (ErrModelRefused) before exploration stops. A declined
+// step is asked again; once this many come back in a row, exploration ends
+// with the steps already taken and the run goes on to analysis. Only a run
+// with no step at all fails.
+const maxConsecutiveRefusals = 3
+
 // emptyAssistantTurnPlaceholder stands in for an assistant turn whose Content
 // (and Reasoning) came back empty, so the conversation never carries an empty
 // assistant message — some providers (Moonshot/Kimi via LiteLLM) reject that on
@@ -778,6 +785,8 @@ func (e *ExplorationEngine) Explore(
 	}
 
 	// Exploration loop
+	refusals := 0 // consecutive steps the model declined
+	endedByRefusals := false
 	for step := firstStep; step <= e.maxSteps; step++ {
 		logger.WithFields(logger.Fields{
 			"step":     step,
@@ -787,10 +796,40 @@ func (e *ExplorationEngine) Explore(
 
 		action, inputTokens, outputTokens, err := e.runStepWithRetry(ctx, conversation, step)
 		if err != nil {
+			if errors.Is(err, ErrModelRefused) {
+				refusals++
+				if refusals < maxConsecutiveRefusals {
+					// Nothing was executed or recorded, and the refused call
+					// added nothing to the conversation, so the step is asked
+					// again under the same number. A refusal is a classifier's
+					// call on the request, and the same request can pass.
+					logger.WithFields(logger.Fields{
+						"step":     step,
+						"in_a_row": refusals,
+						"error":    err.Error(),
+					}).Warn("Model declined this exploration step; asking again")
+					step--
+					continue
+				}
+				if len(result.Steps) > 0 {
+					// Exploration ends here and the run goes on to analysis
+					// with what the earlier steps found, rather than failing
+					// a run that has already done its work.
+					logger.WithFields(logger.Fields{
+						"step":     step,
+						"in_a_row": refusals,
+						"error":    err.Error(),
+					}).Warn("Model declined several exploration steps in a row; ending exploration with the steps it has")
+					result.CompletionMsg = fmt.Sprintf("Exploration ended early: the model declined %d steps in a row", refusals)
+					endedByRefusals = true
+					break
+				}
+			}
 			result.Error = err
 			result.Duration = time.Since(startTime)
 			return result, err
 		}
+		refusals = 0
 
 		// Reject premature completion. Models — reasoning models especially —
 		// are biased toward declaring completion early, so a "done" signal has
@@ -977,7 +1016,7 @@ func (e *ExplorationEngine) Explore(
 
 	result.Duration = time.Since(startTime)
 
-	if !result.Completed {
+	if !result.Completed && !endedByRefusals {
 		logger.WithField("steps", result.TotalSteps).Warn("Exploration reached max steps without completion")
 		result.CompletionMsg = fmt.Sprintf("Reached maximum steps (%d)", e.maxSteps)
 	}
@@ -1016,12 +1055,15 @@ func (e *ExplorationEngine) Explore(
 // parser's "explicit action" path — older prompts still emit
 // `{"action": "query_data", ...}`.
 type ExplorationAction struct {
-	// Common. Thinking holds the model's one-line rationale for the step
-	// (persisted as the step's "thinking"). The wire key is "rationale";
-	// "thinking" is still read from packs written before the rename —
-	// Claude Opus/Sonnet 5.5 refuse requests that ask for a "thinking" key.
+	// Common. Thinking holds the model's one-line note on what the step is
+	// for (persisted as the step's "thinking"). The wire key is "purpose".
+	// "rationale" and "thinking" are still read from packs and replies
+	// written before the renames: Claude Opus/Sonnet 5.5 refuse requests
+	// that ask for a "thinking" key, and Opus 5.5 refuses a per-step
+	// "rationale" at random (stop_details category reasoning_extraction).
 	Thinking  string `json:"thinking"`
 	Rationale string `json:"rationale"`
+	Purpose   string `json:"purpose"`
 
 	// query_data
 	Query string `json:"query"`
@@ -1088,9 +1130,9 @@ func (e *ExplorationEngine) runStepWithRetry(ctx context.Context, conversation *
 
 	// NOTE: exploration deliberately does NOT constrain the action via
 	// provider-native structured output. The action is a union (query /
-	// lookup_schema / search_tables / done) with an optional `thinking`
-	// field; forcing a response_format made models emit only the minimal
-	// shape — dropping `thinking` (so the run-step log lost its reasoning)
+	// lookup_schema / search_tables / done) with an optional free-text note
+	// (`purpose`); forcing a response_format made models emit only the
+	// minimal shape — dropping the note (so the run-step log lost it)
 	// and, on Bedrock's OpenAI-compat open models (Qwen, GLM), corrupting
 	// the JSON outright. The tolerant extractor + repair retry are the net;
 	// they don't degrade the model. See the #341 follow-up.
@@ -1209,7 +1251,10 @@ func ParseAction(response string, allowed []string) (*ExplorationAction, error) 
 	if err := json.Unmarshal([]byte(jsonStr), &action); err != nil {
 		return nil, fmt.Errorf("failed to parse action JSON: %w", err)
 	}
-	if action.Rationale != "" {
+	switch {
+	case action.Purpose != "":
+		action.Thinking = action.Purpose
+	case action.Rationale != "":
 		action.Thinking = action.Rationale
 	}
 
@@ -1683,9 +1728,12 @@ func (e *ExplorationEngine) menuSource() actionMenuSource {
 // so the two can never drift. It returns the menu text (starting "EXACTLY
 // ONE JSON object ...") and the comma list of the actions it offers.
 //
-// The free-text key is "rationale", never "thinking": Claude Opus 5.5 and
-// Sonnet 5.5 refuse (stop_reason "refusal", no content) any request that
-// asks them for a JSON field named "thinking".
+// The free-text key is "purpose" (ActionNoteKey). It was "thinking" and
+// then "rationale", and both draw refusals: Claude Opus 5.5 and Sonnet 5.5
+// refuse (stop_reason "refusal", no content) any request that asks for a
+// JSON field named "thinking", and Opus 5.5 refuses a per-step "rationale"
+// at random (category reasoning_extraction) because it reads as a request
+// for its reasoning.
 //
 // On a multi-datasource run the query and lookup examples carry
 // datasource_id and a language-neutral query: a query without it goes to
@@ -1698,31 +1746,31 @@ func explorationActionMenu(withCorrelations bool, src actionMenuSource) (menu, c
 	b.WriteString("EXACTLY ONE JSON object, with no prose or other text around it, matching one of:\n")
 	switch {
 	case src.multi:
-		b.WriteString(`  {"rationale": "...", "datasource_id": "<id>", "query": "..."}  — run one read-only query against one datasource, in that datasource's query language, or` + "\n")
-		b.WriteString(`  {"rationale": "...", "datasource_id": "<id>", "lookup_schema": ["ds.tbl"]}  — inspect table schemas in one datasource, or` + "\n")
+		b.WriteString(`  {"purpose": "...", "datasource_id": "<id>", "query": "..."}  — run one read-only query against one datasource, in that datasource's query language, or` + "\n")
+		b.WriteString(`  {"purpose": "...", "datasource_id": "<id>", "lookup_schema": ["ds.tbl"]}  — inspect table schemas in one datasource, or` + "\n")
 	case src.nonSQL != "":
-		b.WriteString(`  {"rationale": "...", "query": "..."}  — run one read-only request, written in ` + src.nonSQL + ` (not SQL), or` + "\n")
+		b.WriteString(`  {"purpose": "...", "query": "..."}  — run one read-only request, written in ` + src.nonSQL + ` (not SQL), or` + "\n")
 		if !src.cube {
-			b.WriteString(`  {"rationale": "...", "lookup_schema": ["ds.tbl"]}  — inspect table schemas, or` + "\n")
+			b.WriteString(`  {"purpose": "...", "lookup_schema": ["ds.tbl"]}  — inspect table schemas, or` + "\n")
 		}
 	default:
-		b.WriteString(`  {"rationale": "...", "query": "SELECT ..."}        — run one read-only query, or` + "\n")
-		b.WriteString(`  {"rationale": "...", "lookup_schema": ["ds.tbl"]}  — inspect table schemas, or` + "\n")
+		b.WriteString(`  {"purpose": "...", "query": "SELECT ..."}        — run one read-only query, or` + "\n")
+		b.WriteString(`  {"purpose": "...", "lookup_schema": ["ds.tbl"]}  — inspect table schemas, or` + "\n")
 	}
-	b.WriteString(`  {"rationale": "...", "search_tables": "..."}       — find relevant tables, or` + "\n")
+	b.WriteString(`  {"purpose": "...", "search_tables": "..."}       — find relevant tables, or` + "\n")
 	actions := "query, lookup_schema, search_tables"
 	if src.cube && !src.multi {
 		actions = "query, search_tables"
 	}
 	carried = actions + ", or done"
 	if withCorrelations {
-		b.WriteString(`  {"rationale": "...", "get_correlations": {"a": "<datasource_id>", "b": "<datasource_id>"}} — check the reviewed join keys for a pair, or` + "\n")
+		b.WriteString(`  {"purpose": "...", "get_correlations": {"a": "<datasource_id>", "b": "<datasource_id>"}} — check the reviewed join keys for a pair, or` + "\n")
 		actions += ", get_correlations"
 		carried = actions + ", or done"
 	}
 	if src.web {
-		b.WriteString(`  {"rationale": "...", "web_search": "..."}          — search the public web for an outside fact, or` + "\n")
-		b.WriteString(`  {"rationale": "...", "web_fetch": "https://..."}  — read a page a web_search returned, or` + "\n")
+		b.WriteString(`  {"purpose": "...", "web_search": "..."}          — search the public web for an outside fact, or` + "\n")
+		b.WriteString(`  {"purpose": "...", "web_fetch": "https://..."}  — read a page a web_search returned, or` + "\n")
 		carried = actions + ", web_search, web_fetch, or done"
 	}
 	b.WriteString(`  {"done": true, "summary": "..."}                   — only when exploration is truly finished.`)
@@ -1745,7 +1793,7 @@ func explorationActionTools(withCorrelations bool, src actionMenuSource) []gollm
 		}
 		return map[string]interface{}{"type": "object", "properties": props, "required": req}
 	}
-	rationale := str("One sentence: why this step.")
+	purpose := str("One sentence: what this step is for.")
 	withDatasource := func(props map[string]interface{}) map[string]interface{} {
 		if src.multi {
 			props["datasource_id"] = str("The datasource this step runs against.")
@@ -1763,39 +1811,39 @@ func explorationActionTools(withCorrelations bool, src actionMenuSource) []gollm
 	tools := []gollm.ToolDefinition{{
 		Name:        "query_data",
 		Description: queryDesc,
-		InputSchema: object(withDatasource(map[string]interface{}{"rationale": rationale, "query": str("The query.")}), "rationale", "query"),
+		InputSchema: object(withDatasource(map[string]interface{}{"purpose": purpose, "query": str("The query.")}), "purpose", "query"),
 	}}
 	if !src.cube || src.multi {
 		tools = append(tools, gollm.ToolDefinition{
 			Name:        "lookup_schema",
 			Description: "Inspect table schemas.",
 			InputSchema: object(withDatasource(map[string]interface{}{
-				"rationale":     rationale,
+				"purpose":       purpose,
 				"lookup_schema": map[string]interface{}{"type": "array", "items": map[string]interface{}{"type": "string"}, "description": "Tables, as dataset.table."},
-			}), "rationale", "lookup_schema"),
+			}), "purpose", "lookup_schema"),
 		})
 	}
 	tools = append(tools, gollm.ToolDefinition{
 		Name:        "search_tables",
 		Description: "Find relevant tables.",
-		InputSchema: object(map[string]interface{}{"rationale": rationale, "search_tables": str("What to look for.")}, "rationale", "search_tables"),
+		InputSchema: object(map[string]interface{}{"purpose": purpose, "search_tables": str("What to look for.")}, "purpose", "search_tables"),
 	})
 	if withCorrelations {
 		tools = append(tools, gollm.ToolDefinition{
 			Name:        "get_correlations",
 			Description: "Check the reviewed join keys for a pair of datasources.",
 			InputSchema: object(map[string]interface{}{
-				"rationale":        rationale,
+				"purpose":          purpose,
 				"get_correlations": object(map[string]interface{}{"a": str("A datasource id."), "b": str("The other datasource id.")}, "a", "b"),
-			}, "rationale", "get_correlations"),
+			}, "purpose", "get_correlations"),
 		})
 	}
 	if src.web {
 		tools = append(tools,
 			gollm.ToolDefinition{Name: "web_search", Description: "Search the public web for an outside fact.",
-				InputSchema: object(map[string]interface{}{"rationale": rationale, "web_search": str("The search.")}, "rationale", "web_search")},
+				InputSchema: object(map[string]interface{}{"purpose": purpose, "web_search": str("The search.")}, "purpose", "web_search")},
 			gollm.ToolDefinition{Name: "web_fetch", Description: "Read a page a web_search returned.",
-				InputSchema: object(map[string]interface{}{"rationale": rationale, "web_fetch": str("The page address.")}, "rationale", "web_fetch")},
+				InputSchema: object(map[string]interface{}{"purpose": purpose, "web_fetch": str("The page address.")}, "purpose", "web_fetch")},
 		)
 	}
 	return append(tools, gollm.ToolDefinition{
@@ -1805,17 +1853,23 @@ func explorationActionTools(withCorrelations bool, src actionMenuSource) []gollm
 	})
 }
 
-// legacyActionKey matches the pre-rename exploration action key used as a
-// JSON key ("thinking": ...), not the word in prose.
-var legacyActionKey = regexp.MustCompile(`"thinking"(\s*):`)
+// ActionNoteKey is the exploration action's free-text key: a one-line note
+// on what the step is for. See explorationActionMenu for why it is neither
+// "thinking" nor "rationale".
+const ActionNoteKey = "purpose"
 
-// NormalizeLegacyActionKey rewrites the exploration action key "thinking"
-// to "rationale" wherever a prompt uses it as a JSON key. Domain packs are
-// stored per project, so packs written (or generated) before the rename
-// still teach "thinking" — and Claude Opus 5.5 refuses a conversation that
-// asks for it. Prose mentions of the word are left alone.
+// legacyActionKey matches the earlier exploration action keys used as a
+// JSON key ("thinking": ... or "rationale": ...), not the words in prose.
+var legacyActionKey = regexp.MustCompile(`"(?:thinking|rationale)"(\s*):`)
+
+// NormalizeLegacyActionKey rewrites the earlier exploration action keys,
+// "thinking" and "rationale", to "purpose" wherever a prompt uses them as a
+// JSON key. Domain packs are stored per project, so packs written (or
+// generated) before a rename still teach the old key, and Claude Opus 5.5
+// refuses a conversation that asks for either. Prose mentions of the words
+// are left alone.
 func NormalizeLegacyActionKey(prompt string) string {
-	return legacyActionKey.ReplaceAllString(prompt, `"rationale"$1:`)
+	return legacyActionKey.ReplaceAllString(prompt, `"`+ActionNoteKey+`"$1:`)
 }
 
 // executeAction executes the action and returns the user-message string
@@ -2066,7 +2120,7 @@ func (e *ExplorationEngine) executeLookupSchema(
 	if len(refs) == 0 {
 		step.Error = "lookup_schema with no tables"
 		return "lookup_schema action had no tables. " +
-			`Use {"rationale": "...", "lookup_schema": ["dataset.table_a", "dataset.table_b"]}.`
+			`Use {"purpose": "...", "lookup_schema": ["dataset.table_a", "dataset.table_b"]}.`
 	}
 
 	// Local dedup: anything already fetched short-circuits without
@@ -2159,7 +2213,7 @@ func (e *ExplorationEngine) executeSearchTables(
 	if query == "" {
 		step.Error = "search_tables with empty query"
 		return "search_tables action had an empty query. " +
-			`Use {"rationale": "...", "search_tables": "topic terms describing what you're looking for"}.`
+			`Use {"purpose": "...", "search_tables": "topic terms describing what you're looking for"}.`
 	}
 
 	k := action.SearchTopK

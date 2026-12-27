@@ -5,11 +5,12 @@ import (
 	"testing"
 )
 
-// TestSeedPacks_NeverAskForThinkingKey: the exploration action's free-text
-// key is "rationale". Claude Opus 5.5 refuses (stop_reason "refusal", no
-// content) a conversation whose prompt asks for a JSON field named
-// "thinking", so no built-in pack may teach that key.
-func TestSeedPacks_NeverAskForThinkingKey(t *testing.T) {
+// TestSeedPacks_NeverAskForAnOldKey: the exploration action's free-text key
+// is "purpose". Claude Opus 5.5 refuses (stop_reason "refusal", no content) a
+// conversation whose prompt asks for a JSON field named "thinking", and
+// refuses a per-step "rationale" at random (category reasoning_extraction),
+// so no built-in pack may teach either key.
+func TestSeedPacks_NeverAskForAnOldKey(t *testing.T) {
 	entries, err := seedFS.ReadDir("seed")
 	if err != nil {
 		t.Fatalf("listing seed packs: %v", err)
@@ -23,8 +24,10 @@ func TestSeedPacks_NeverAskForThinkingKey(t *testing.T) {
 			t.Fatalf("reading %s: %v", e.Name(), err)
 		}
 		// Inside the JSON file the prompt's quotes are escaped.
-		if strings.Contains(string(data), `\"thinking\":`) {
-			t.Errorf("%s teaches the \"thinking\" action key; use \"rationale\"", e.Name())
+		for _, key := range []string{`\"thinking\":`, `\"rationale\":`} {
+			if strings.Contains(string(data), key) {
+				t.Errorf("%s teaches the %s action key; use \"purpose\"", e.Name(), key)
+			}
 		}
 	}
 }

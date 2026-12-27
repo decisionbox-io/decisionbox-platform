@@ -80,7 +80,7 @@ Used in `analysis_{area}.md` (e.g., `analysis_churn.md`, `analysis_engagement.md
 |----------|--------|-------------|---------|
 | `{{DATASET}}` | `project.warehouse.datasets` | Same as exploration. | `"analytics_data, features_prod"` |
 | `{{TOTAL_QUERIES}}` | Exploration results count | Number of relevant exploration queries for this area. | `"6"` |
-| `{{QUERY_RESULTS}}` | Exploration results (filtered) | JSON array of exploration step results relevant to this area (filtered by area keywords). Each entry includes step number, timestamp, AI thinking, SQL query, and result rows. | `[{"step": 1, "thinking": "Check retention...", "query": "SELECT ...", "query_result": [...], "row_count": 10}]` |
+| `{{QUERY_RESULTS}}` | Exploration results (filtered) | JSON array of exploration step results relevant to this area (filtered by area keywords). Each entry includes step number, the step's purpose, SQL query, and result rows. | `[{"step": 1, "purpose": "Check retention...", "query": "SELECT ...", "query_result": [...], "row_count": 10}]` |
 
 ### Recommendations Variables
 

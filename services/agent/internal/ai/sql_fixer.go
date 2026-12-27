@@ -164,7 +164,7 @@ func (f *SQLFixer) FixSQL(ctx context.Context, query string, errorMsg string, at
 		outputTokens = response.Usage.OutputTokens
 	}
 
-	fixedSQL, extractErr := extractFixedSQL(response)
+	fixedSQL, extractErr := extractFixedSQL(response, f.language)
 	if extractErr != nil {
 		return queryexec.FixResult{
 			Prompt:       renderedPrompt,
@@ -289,7 +289,12 @@ func applySection(template, name, value string) string {
 // not a fixed_sql envelope: it used to be refused here and is now handed on,
 // where the warehouse rejects it as a syntax error. Both outcomes are a failed
 // attempt inside the same retry loop; only the recorded error differs.
-func extractFixedSQL(response *gollm.ChatResponse) (string, error) {
+//
+// language is the fixer's: empty for SQL. A source whose language is text but
+// not SQL has no SELECT to recognise, so for it the
+// query the reply names — the fixed_sql string, or a fenced block — is taken as
+// written and the source judges it. Prose outside either is still refused.
+func extractFixedSQL(response *gollm.ChatResponse, language string) (string, error) {
 	if response == nil || response.Content == "" {
 		return "", fmt.Errorf("empty response")
 	}
@@ -308,7 +313,7 @@ func extractFixedSQL(response *gollm.ChatResponse) (string, error) {
 		if block := extractCodeBlock(text, ""); block != "" {
 			block = strings.TrimSpace(block)
 			// If the block looks like JSON with a fixed_sql field, extract it
-			if sql := extractSQLFromJSON(block); sql != "" {
+			if sql := extractSQLFromJSON(block, language); sql != "" {
 				return sql, nil
 			}
 			if strings.Contains(strings.ToUpper(block), "SELECT") {
@@ -317,12 +322,17 @@ func extractFixedSQL(response *gollm.ChatResponse) (string, error) {
 			if isStructuredQuery(block) {
 				return block, nil
 			}
+			// A fenced block is the query by construction; for a text
+			// language that is not SQL there is nothing more to recognise.
+			if language != "" && !strings.HasPrefix(block, "{") {
+				return block, nil
+			}
 		}
 	}
 
 	// Raw text — check for JSON with fixed_sql first
 	trimmed := strings.TrimSpace(text)
-	if sql := extractSQLFromJSON(trimmed); sql != "" {
+	if sql := extractSQLFromJSON(trimmed, language); sql != "" {
 		return sql, nil
 	}
 
@@ -374,7 +384,7 @@ func isStructuredQuery(text string) bool {
 // request. Only the first was understood before, and the third could not even
 // be decoded — a struct with a string field fails outright on an object value,
 // so the whole envelope was discarded.
-func extractSQLFromJSON(text string) string {
+func extractSQLFromJSON(text, language string) string {
 	if len(text) == 0 || text[0] != '{' {
 		return ""
 	}
@@ -394,6 +404,12 @@ func extractSQLFromJSON(text string) string {
 	if err := json.Unmarshal(raw, &str); err == nil {
 		str = strings.TrimSpace(str)
 		if strings.Contains(strings.ToUpper(str), "SELECT") || isStructuredQuery(str) {
+			return str
+		}
+		// The envelope names this string as the query. In a text language
+		// that is not SQL it cannot be recognised by its keywords, so a
+		// non-empty one is taken and the source judges it.
+		if language != "" && str != "" {
 			return str
 		}
 		// A string that is neither. The reply carried no query, and saying so

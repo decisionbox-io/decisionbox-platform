@@ -49,50 +49,50 @@ func buildSystemPrompt(rt *ProjectRuntime, routing turnRouting, cfg Config, char
 	// instruction in the prompt, and concrete beats prose.
 	switch {
 	case routing.multi && shapes.nonSQL():
-		b.WriteString(`  {"rationale":"...","datasource_id":"<id>","query":"...","purpose":"what this answers"}` + "  — run one read-only query against one datasource, written in THAT datasource's query language\n")
+		b.WriteString(`  {"intent":"...","datasource_id":"<id>","query":"...","purpose":"what this answers"}` + "  — run one read-only query against one datasource, written in THAT datasource's query language\n")
 		// Withheld on the same condition the tool path withholds the tool: the
 		// text parser accepts any action this list advertises and execLookup
 		// will run it, so advertising a lookup no datasource can answer spends
 		// a grounding step on a guaranteed failure. Kept whenever one of them
 		// still has tables.
 		if !shapes.allCube {
-			b.WriteString(`  {"rationale":"...","datasource_id":"<id>","lookup_schema":["dataset.table_a"]}` + "  — get columns + sample rows for tables in one datasource\n")
+			b.WriteString(`  {"intent":"...","datasource_id":"<id>","lookup_schema":["dataset.table_a"]}` + "  — get columns + sample rows for tables in one datasource\n")
 		}
 		writeJoinsOnForm(&b)
 	case routing.multi:
-		b.WriteString(`  {"rationale":"...","datasource_id":"<id>","query":"SELECT ...","purpose":"what this answers"}` + "  — run a read-only SQL query against one datasource\n")
-		b.WriteString(`  {"rationale":"...","datasource_id":"<id>","lookup_schema":["dataset.table_a"]}` + "  — get columns + sample rows for tables in one datasource\n")
+		b.WriteString(`  {"intent":"...","datasource_id":"<id>","query":"SELECT ...","purpose":"what this answers"}` + "  — run a read-only SQL query against one datasource\n")
+		b.WriteString(`  {"intent":"...","datasource_id":"<id>","lookup_schema":["dataset.table_a"]}` + "  — get columns + sample rows for tables in one datasource\n")
 		writeJoinsOnForm(&b)
 	case shapes.nonSQL():
-		b.WriteString(`  {"rationale":"...","query":"...","purpose":"what this answers"}` + "  — run a read-only query, written in this source's query language\n")
+		b.WriteString(`  {"intent":"...","query":"...","purpose":"what this answers"}` + "  — run a read-only query, written in this source's query language\n")
 		if !shapes.allCube {
-			b.WriteString(`  {"rationale":"...","lookup_schema":["dataset.table_a","dataset.table_b"]}` + "  — get columns + sample rows for tables\n")
+			b.WriteString(`  {"intent":"...","lookup_schema":["dataset.table_a","dataset.table_b"]}` + "  — get columns + sample rows for tables\n")
 		}
 	default:
-		b.WriteString(`  {"rationale":"...","query":"SELECT ...","purpose":"what this answers"}` + "  — run a read-only SQL query\n")
-		b.WriteString(`  {"rationale":"...","lookup_schema":["dataset.table_a","dataset.table_b"]}` + "  — get columns + sample rows for tables\n")
+		b.WriteString(`  {"intent":"...","query":"SELECT ...","purpose":"what this answers"}` + "  — run a read-only SQL query\n")
+		b.WriteString(`  {"intent":"...","lookup_schema":["dataset.table_a","dataset.table_b"]}` + "  — get columns + sample rows for tables\n")
 	}
 	if shapes.anyCube {
 		// The same contradiction the tool description had: this is the one
 		// discovery action that works against a source with no tables, and the
 		// prompt has just sent the model here — describing it as a table search
 		// argues against taking the only path that can work.
-		b.WriteString(`  {"rationale":"...","search_tables":"keywords describing what you need"}` + "  — find relevant tables, metrics or dimensions semantically\n")
+		b.WriteString(`  {"intent":"...","search_tables":"keywords describing what you need"}` + "  — find relevant tables, metrics or dimensions semantically\n")
 	} else {
-		b.WriteString(`  {"rationale":"...","search_tables":"keywords describing what you need"}` + "  — find relevant tables semantically\n")
+		b.WriteString(`  {"intent":"...","search_tables":"keywords describing what you need"}` + "  — find relevant tables semantically\n")
 	}
 	if rt.InsightsProvider != nil {
-		b.WriteString(`  {"rationale":"...","search_insights":"keywords"}` + "  — search prior discovered insights & recommendations\n")
+		b.WriteString(`  {"intent":"...","search_insights":"keywords"}` + "  — search prior discovered insights & recommendations\n")
 	}
 	if rt.KnowledgeProvider != nil {
-		b.WriteString(`  {"rationale":"...","search_knowledge":"keywords"}` + "  — search the project's documents & notes\n")
+		b.WriteString(`  {"intent":"...","search_knowledge":"keywords"}` + "  — search the project's documents & notes\n")
 	}
 	if chartsEnabled {
-		b.WriteString(`  {"rationale":"...","render_chart":{"type":"bar","source_step_id":"q2","x":{"field":"month"},"y":[{"field":"revenue"}],"data":[...]}}` + "  — chart a prior query result\n")
+		b.WriteString(`  {"intent":"...","render_chart":{"type":"bar","source_step_id":"q2","x":{"field":"month"},"y":[{"field":"revenue"}],"data":[...]}}` + "  — chart a prior query result\n")
 	}
-	b.WriteString(`  {"rationale":"...","answer":"final grounded answer for the user"}` + "  — when you can answer\n")
-	b.WriteString(`  {"rationale":"...","clarify":"a single clarifying question"}` + "  — when the question is too ambiguous to answer, or when a tool's result asks you to put something to the user before continuing\n")
-	b.WriteString(`  {"rationale":"...","decline":"why this cannot be answered from the data"}` + "  — when it is unanswerable\n")
+	b.WriteString(`  {"intent":"...","answer":"final grounded answer for the user"}` + "  — when you can answer\n")
+	b.WriteString(`  {"intent":"...","clarify":"a single clarifying question"}` + "  — when the question is too ambiguous to answer, or when a tool's result asks you to put something to the user before continuing\n")
+	b.WriteString(`  {"intent":"...","decline":"why this cannot be answered from the data"}` + "  — when it is unanswerable\n")
 
 	writeResultHandling(&b, cfg, shapes.nonSQL())
 	if chartsEnabled {

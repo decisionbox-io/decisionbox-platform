@@ -97,7 +97,7 @@ func TestExtractFixedSQL_AcceptsAStructuredQuery(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := extractFixedSQL(&gollm.ChatResponse{Content: tc.body})
+			got, err := extractFixedSQL(&gollm.ChatResponse{Content: tc.body}, "")
 			if err != nil {
 				t.Fatalf("a corrected request was discarded: %v", err)
 			}
@@ -114,18 +114,18 @@ func TestExtractFixedSQL_AcceptsAStructuredQuery(t *testing.T) {
 // itself would submit the packaging to the source as if it were the query, and
 // it parses as JSON, so nothing else would have stopped it.
 func TestExtractFixedSQL_StructuredAcceptanceDoesNotSwallowAnEnvelope(t *testing.T) {
-	if got, err := extractFixedSQL(&gollm.ChatResponse{Content: `{"fixed_sql":"SELECT 1"}`}); err != nil || got != "SELECT 1" {
+	if got, err := extractFixedSQL(&gollm.ChatResponse{Content: `{"fixed_sql":"SELECT 1"}`}, ""); err != nil || got != "SELECT 1" {
 		t.Errorf("a valid envelope must still yield its contents: got %q, err %v", got, err)
 	}
 
 	// The value is not a query, so extraction above rejected it. The reply
 	// carried nothing usable and must be refused, not handed on as an object.
-	got, err := extractFixedSQL(&gollm.ChatResponse{Content: `{"fixed_sql":"I cannot fix this"}`})
+	got, err := extractFixedSQL(&gollm.ChatResponse{Content: `{"fixed_sql":"I cannot fix this"}`}, "")
 	if err == nil {
 		t.Errorf("an envelope with no query in it was accepted as a structured query: %q", got)
 	}
 
-	if got, err := extractFixedSQL(&gollm.ChatResponse{Content: `{}`}); err == nil {
+	if got, err := extractFixedSQL(&gollm.ChatResponse{Content: `{}`}, ""); err == nil {
 		t.Errorf("an empty object asks for nothing and must be refused: %q", got)
 	}
 }
@@ -161,7 +161,7 @@ func TestExtractFixedSQL_ReadsAStructuredQueryOutOfAnEnvelope(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := extractFixedSQL(&gollm.ChatResponse{Content: tc.body})
+			got, err := extractFixedSQL(&gollm.ChatResponse{Content: tc.body}, "")
 			if err != nil {
 				t.Fatalf("a wrapped correction was discarded: %v", err)
 			}
@@ -180,7 +180,7 @@ func TestExtractFixedSQL_ReadsAStructuredQueryOutOfAnEnvelope(t *testing.T) {
 		`{"fixed_sql": 42}`,
 		`{"fixed_sql": {}}`,
 	} {
-		if got, err := extractFixedSQL(&gollm.ChatResponse{Content: body}); err == nil {
+		if got, err := extractFixedSQL(&gollm.ChatResponse{Content: body}, ""); err == nil {
 			t.Errorf("an envelope with no query in it was accepted: input %q gave %q", body, got)
 		}
 	}
@@ -204,7 +204,7 @@ func TestExtractFixedSQL_StillRefusesProse(t *testing.T) {
 		`{"fixed_sql": ""}`,
 		"",
 	} {
-		if got, err := extractFixedSQL(&gollm.ChatResponse{Content: body}); err == nil {
+		if got, err := extractFixedSQL(&gollm.ChatResponse{Content: body}, ""); err == nil {
 			t.Errorf("prose was accepted as a query: input %q gave %q", body, got)
 		}
 	}

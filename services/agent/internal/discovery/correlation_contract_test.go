@@ -534,16 +534,19 @@ func TestCuratedCorrelations_NotReadWithoutAPair(t *testing.T) {
 	}
 }
 
-// TestCorrelationContract_UsesRationaleKey: the taught action shape must not
-// ask for a "thinking" key — Claude Opus/Sonnet 5.5 refuse a conversation
-// that does.
-func TestCorrelationContract_UsesRationaleKey(t *testing.T) {
+// TestCorrelationContract_UsesPurposeKey: the taught action shape must not
+// ask for a "thinking" or "rationale" key — Claude Opus/Sonnet 5.5 refuse a
+// conversation that asks for "thinking", and Opus 5.5 a per-step
+// "rationale".
+func TestCorrelationContract_UsesPurposeKey(t *testing.T) {
 	got := buildDatasourcesPromptSection(sqlOnlyContext(),
 		correlationGuidance{keys: []agentplugin.CorrelationKey{confirmedKey()}})
-	if strings.Contains(got, `"thinking"`) {
-		t.Errorf("the correlation contract asks for a \"thinking\" key:\n%s", got)
+	for _, key := range []string{`"thinking"`, `"rationale"`} {
+		if strings.Contains(got, key) {
+			t.Errorf("the correlation contract asks for a %s key:\n%s", key, got)
+		}
 	}
-	if !strings.Contains(got, `{"rationale": "...", "get_correlations"`) {
-		t.Errorf("want the action shape with the rationale key:\n%s", got)
+	if !strings.Contains(got, `{"purpose": "...", "get_correlations"`) {
+		t.Errorf("want the action shape with the purpose key:\n%s", got)
 	}
 }

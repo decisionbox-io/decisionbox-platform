@@ -27,7 +27,7 @@ func TestCreateActionMessage_FoldsTheCallIntoTheJSONAction(t *testing.T) {
 	provider.DefaultResponse = &gollm.ChatResponse{
 		StopReason: "tool_use",
 		ToolCalls: []gollm.ToolCall{
-			{ID: "c1", Name: "query_data", Input: map[string]interface{}{"rationale": "churn by region", "datasource_id": "wh", "query": "SELECT 1"}},
+			{ID: "c1", Name: "query_data", Input: map[string]interface{}{"purpose": "churn by region", "datasource_id": "wh", "query": "SELECT 1"}},
 			{ID: "c2", Name: "query_data", Input: map[string]interface{}{"query": "SELECT 2"}},
 		},
 	}
@@ -81,12 +81,12 @@ func TestCreateActionMessage_PlainWhenTheModelDoesNotPreferTools(t *testing.T) {
 func TestExplorationActionTools_FoldIntoTheirActions(t *testing.T) {
 	src := actionMenuSource{multi: true, web: true}
 	args := map[string]map[string]interface{}{
-		"query_data":       {"rationale": "r", "datasource_id": "wh", "query": "SELECT 1"},
-		"lookup_schema":    {"rationale": "r", "datasource_id": "wh", "lookup_schema": []interface{}{"dbx.t"}},
-		"search_tables":    {"rationale": "r", "search_tables": "churn"},
-		"get_correlations": {"rationale": "r", "get_correlations": map[string]interface{}{"a": "default", "b": "wh"}},
-		"web_search":       {"rationale": "r", "web_search": "inflation 2026"},
-		"web_fetch":        {"rationale": "r", "web_fetch": "https://example.com"},
+		"query_data":       {"purpose": "r", "datasource_id": "wh", "query": "SELECT 1"},
+		"lookup_schema":    {"purpose": "r", "datasource_id": "wh", "lookup_schema": []interface{}{"dbx.t"}},
+		"search_tables":    {"purpose": "r", "search_tables": "churn"},
+		"get_correlations": {"purpose": "r", "get_correlations": map[string]interface{}{"a": "default", "b": "wh"}},
+		"web_search":       {"purpose": "r", "web_search": "inflation 2026"},
+		"web_fetch":        {"purpose": "r", "web_fetch": "https://example.com"},
 		"done":             {"summary": "finished"},
 	}
 	want := map[string]string{

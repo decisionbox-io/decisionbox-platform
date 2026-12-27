@@ -16,7 +16,7 @@ func TestExtractFixedSQL_CodeBlock(t *testing.T) {
 		Content: "Here's the fix:\n```sql\nSELECT * FROM `dataset.table` WHERE app_id = 'test'\n```\nThis should work.",
 	}
 
-	sql, err := extractFixedSQL(resp)
+	sql, err := extractFixedSQL(resp, "")
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -30,7 +30,7 @@ func TestExtractFixedSQL_GenericBlock(t *testing.T) {
 		Content: "```\nSELECT count(*) FROM `ds.t`\n```",
 	}
 
-	sql, err := extractFixedSQL(resp)
+	sql, err := extractFixedSQL(resp, "")
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestExtractFixedSQL_RawSQL(t *testing.T) {
 		Content: "SELECT user_id FROM `ds.sessions` WHERE app_id = 'test'",
 	}
 
-	sql, err := extractFixedSQL(resp)
+	sql, err := extractFixedSQL(resp, "")
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestExtractFixedSQL_NotSQL(t *testing.T) {
 		Content: "I cannot fix this query because the table doesn't exist.",
 	}
 
-	_, err := extractFixedSQL(resp)
+	_, err := extractFixedSQL(resp, "")
 	if err == nil {
 		t.Error("should return error for non-SQL response")
 	}
@@ -66,12 +66,12 @@ func TestExtractFixedSQL_NotSQL(t *testing.T) {
 
 func TestExtractFixedSQL_EmptyResponse(t *testing.T) {
 	resp := &gollm.ChatResponse{Content: ""}
-	_, err := extractFixedSQL(resp)
+	_, err := extractFixedSQL(resp, "")
 	if err == nil {
 		t.Error("should return error for empty response")
 	}
 
-	_, err = extractFixedSQL(nil)
+	_, err = extractFixedSQL(nil, "")
 	if err == nil {
 		t.Error("should return error for nil response")
 	}
@@ -138,7 +138,7 @@ func TestExtractFixedSQL_JSONResponse(t *testing.T) {
 		Content: `{"action": "sql_fixed", "fixed_sql": "SELECT COUNT(*) AS count FROM ` + "`ds.sessions`" + `", "changes_made": ["qualified table"], "reasoning": "added dataset", "confidence": 95}`,
 	}
 
-	sql, err := extractFixedSQL(resp)
+	sql, err := extractFixedSQL(resp, "")
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestExtractFixedSQL_JSONInCodeBlock(t *testing.T) {
 		Content: "```json\n{\"action\": \"sql_fixed\", \"fixed_sql\": \"SELECT 1 FROM `ds.t`\"}\n```",
 	}
 
-	sql, err := extractFixedSQL(resp)
+	sql, err := extractFixedSQL(resp, "")
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestExtractSQLFromJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := extractSQLFromJSON(tt.text)
+			got := extractSQLFromJSON(tt.text, "")
 			if got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
@@ -679,5 +679,70 @@ func TestSQLFixer_FixSQL_TemplateSubstitution(t *testing.T) {
 	// Verify the system prompt was properly substituted by checking the call was made
 	if len(provider.Calls) != 1 {
 		t.Fatalf("provider should be called once, got %d", len(provider.Calls))
+	}
+}
+
+// A source whose language is text but not SQL (here a made-up one) has
+// no SELECT for the extractor to recognise. The corrected query the reply names
+// must reach the source rather than be discarded as "not SQL", or no failed
+// query on such a source can ever be repaired.
+func TestExtractFixedSQL_TextLanguageThatIsNotSQL(t *testing.T) {
+	const fixed = "FIND revenue IN orders BY month"
+	accepted := map[string]string{
+		"json envelope":          `{"action": "sql_fixed", "fixed_sql": "` + fixed + `", "confidence": 90}`,
+		"json envelope in fence": "```json\n{\"action\": \"sql_fixed\", \"fixed_sql\": \"" + fixed + "\"}\n```",
+		"fenced query":           "Fixed:\n```exampleql\n" + fixed + "\n```",
+	}
+	for name, content := range accepted {
+		t.Run(name, func(t *testing.T) {
+			got, err := extractFixedSQL(&gollm.ChatResponse{Content: content}, "ExampleQL")
+			if err != nil {
+				t.Fatalf("error: %v", err)
+			}
+			if got != fixed {
+				t.Errorf("got %q, want %q", got, fixed)
+			}
+		})
+	}
+
+	refused := map[string]string{
+		"prose":           "I cannot fix this query because the schema does not exist.",
+		"empty fixed_sql": `{"action": "cannot_fix", "fixed_sql": ""}`,
+	}
+	for name, content := range refused {
+		t.Run("refuses "+name, func(t *testing.T) {
+			if got, err := extractFixedSQL(&gollm.ChatResponse{Content: content}, "ExampleQL"); err == nil {
+				t.Errorf("accepted %q, want an error", got)
+			}
+		})
+	}
+
+	// SQL is unchanged: a fixed_sql string with no SELECT is still not a query.
+	if got, err := extractFixedSQL(&gollm.ChatResponse{Content: `{"fixed_sql": "DROP TABLE users"}`}, ""); err == nil {
+		t.Errorf("SQL path accepted %q, want an error", got)
+	}
+}
+
+func TestSQLFixer_FixSQL_TextLanguageThatIsNotSQL(t *testing.T) {
+	const fixed = "FIND revenue IN orders BY channel"
+	provider := testutil.NewMockLLMProvider()
+	provider.DefaultResponse = &gollm.ChatResponse{
+		Content: `{"action": "sql_fixed", "fixed_sql": "` + fixed + `", "confidence": 90}`,
+		Usage:   gollm.Usage{InputTokens: 10, OutputTokens: 5},
+	}
+	client, _ := New(provider, "mock-model")
+	fixer := NewSQLFixer(SQLFixerOptions{
+		Client:        client,
+		SQLFixPrompt:  "Fix {{ORIGINAL_SQL}}",
+		Dataset:       "ds",
+		QueryLanguage: "ExampleQL",
+	})
+
+	res, err := fixer.FixSQL(context.Background(), "FIND revenu IN orders", "unknown field revenu", 0, queryexec.FixOpts{})
+	if err != nil {
+		t.Fatalf("FixSQL: %v", err)
+	}
+	if res.FixedSQL != fixed {
+		t.Errorf("FixedSQL = %q, want %q", res.FixedSQL, fixed)
 	}
 }

@@ -9,13 +9,14 @@ import (
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
-// The exploration action's free-text key is "rationale". Some models
-// (Claude Opus 5.5, Sonnet 5.5) refuse — stop_reason "refusal", no
-// content — any request that asks them for a JSON field named "thinking",
-// so no engine-authored message may ask for one.
+// The exploration action's free-text key is "purpose". Claude Opus 5.5 and
+// Sonnet 5.5 refuse (stop_reason "refusal", no content) any request that
+// asks them for a JSON field named "thinking", and Opus 5.5 refuses a
+// per-step "rationale" at random (category reasoning_extraction), so no
+// engine-authored message may ask for either.
 
-func TestParseAction_AcceptsRationaleKey(t *testing.T) {
-	a, err := ParseAction(`{"rationale": "check volumes first", "query": "SELECT 1"}`, nil)
+func TestParseAction_AcceptsPurposeKey(t *testing.T) {
+	a, err := ParseAction(`{"purpose": "check volumes first", "query": "SELECT 1"}`, nil)
 	if err != nil {
 		t.Fatalf("ParseAction: %v", err)
 	}
@@ -24,23 +25,33 @@ func TestParseAction_AcceptsRationaleKey(t *testing.T) {
 	}
 }
 
-// Packs written before the rename still teach "thinking"; their replies
-// must keep parsing.
-func TestParseAction_AcceptsLegacyThinkingKey(t *testing.T) {
-	a, err := ParseAction(`{"thinking": "legacy", "query": "SELECT 1"}`, nil)
+// Packs written before the renames still teach "thinking" or "rationale",
+// and a resumed run's own earlier turns may carry them; those replies must
+// keep parsing.
+func TestParseAction_AcceptsLegacyKeys(t *testing.T) {
+	for _, key := range []string{"thinking", "rationale"} {
+		a, err := ParseAction(`{"`+key+`": "legacy", "query": "SELECT 1"}`, nil)
+		if err != nil {
+			t.Fatalf("%s: ParseAction: %v", key, err)
+		}
+		if a.Thinking != "legacy" {
+			t.Errorf("%s: thinking = %q", key, a.Thinking)
+		}
+	}
+	a, err := ParseAction(`{"rationale": "old", "purpose": "new", "query": "SELECT 1"}`, nil)
 	if err != nil {
 		t.Fatalf("ParseAction: %v", err)
 	}
-	if a.Thinking != "legacy" {
-		t.Errorf("thinking = %q", a.Thinking)
+	if a.Thinking != "new" {
+		t.Errorf("thinking = %q, want the current key to win", a.Thinking)
 	}
 }
 
-func TestEngineMessages_NeverAskForThinkingKey(t *testing.T) {
+func TestEngineMessages_NeverAskForAnOldKey(t *testing.T) {
 	engine := NewExplorationEngine(ExplorationEngineOptions{MaxSteps: 7, MinSteps: 5})
 	msgs := map[string]string{
 		"repair nudge (no JSON)":     explorationRepairNudge(errors.New("no action JSON object found in response"), false, actionMenuSource{}),
-		"repair nudge (correlation)": explorationRepairNudge(errors.New("no query, lookup_schema"), true, actionMenuSource{multi: true}),
+		"repair nudge (correlation)": explorationRepairNudge(errors.New("no query, lookup_schema"), true, actionMenuSource{multi: true, web: true}),
 		"initial message":            engine.buildInitialMessage(ExplorationContext{}),
 	}
 	for _, reason := range []string{"productive", "unproven", "min_steps"} {
@@ -50,8 +61,18 @@ func TestEngineMessages_NeverAskForThinkingKey(t *testing.T) {
 	corr := newCorrelationEngine(staticLookup(confirmedPairing()))
 	msgs["correlation hint"] = corr.executeGetCorrelations(context.Background(), &ExplorationAction{}, &models.ExplorationStep{})
 	for name, m := range msgs {
-		if strings.Contains(m, `"thinking"`) {
-			t.Errorf("%s asks for a \"thinking\" key:\n%s", name, m)
+		for _, key := range []string{`"thinking"`, `"rationale"`} {
+			if strings.Contains(m, key) {
+				t.Errorf("%s asks for a %s key:\n%s", name, key, m)
+			}
+		}
+	}
+	for _, tool := range explorationActionTools(true, actionMenuSource{multi: true, web: true}) {
+		props := tool.InputSchema["properties"].(map[string]interface{})
+		for _, key := range []string{"thinking", "rationale"} {
+			if _, ok := props[key]; ok {
+				t.Errorf("tool %s asks for a %q parameter", tool.Name, key)
+			}
 		}
 	}
 }
@@ -63,7 +84,7 @@ func TestEngineMessages_NeverAskForThinkingKey(t *testing.T) {
 func TestBuildInitialMessage_StatesTheActionFormat(t *testing.T) {
 	engine := NewExplorationEngine(ExplorationEngineOptions{MaxSteps: 7})
 	msg := engine.buildInitialMessage(ExplorationContext{})
-	for _, want := range []string{`"rationale"`, `"query"`, `"lookup_schema"`, `"search_tables"`, `"done"`, "EXACTLY ONE JSON object"} {
+	for _, want := range []string{`"purpose"`, `"query"`, `"lookup_schema"`, `"search_tables"`, `"done"`, "EXACTLY ONE JSON object"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("initial message missing %s:\n%s", want, msg)
 		}
@@ -71,15 +92,19 @@ func TestBuildInitialMessage_StatesTheActionFormat(t *testing.T) {
 }
 
 func TestNormalizeLegacyActionKey(t *testing.T) {
-	in := "Respond with:\n{\n  \"thinking\": \"why\",\n  \"query\": \"SELECT 1\"\n}\nKeep thinking about churn. {\"thinking\":\"x\"}"
+	in := "Respond with:\n{\n  \"thinking\": \"why\",\n  \"query\": \"SELECT 1\"\n}\nKeep thinking about churn; the rationale matters. {\"thinking\":\"x\"} {\"rationale\": \"y\", \"query\": \"SELECT 2\"}"
 	got := NormalizeLegacyActionKey(in)
-	if strings.Contains(got, `"thinking"`) {
-		t.Errorf("legacy key left in place:\n%s", got)
+	for _, key := range []string{`"thinking"`, `"rationale"`} {
+		if strings.Contains(got, key) {
+			t.Errorf("legacy key %s left in place:\n%s", key, got)
+		}
 	}
-	if !strings.Contains(got, "\"rationale\": \"why\"") || !strings.Contains(got, `{"rationale":"x"}`) {
-		t.Errorf("keys not renamed in place:\n%s", got)
+	for _, want := range []string{"\"purpose\": \"why\"", `{"purpose":"x"}`, `{"purpose": "y", "query": "SELECT 2"}`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("keys not renamed in place, missing %s:\n%s", want, got)
+		}
 	}
-	if !strings.Contains(got, "Keep thinking about churn.") {
+	if !strings.Contains(got, "Keep thinking about churn; the rationale matters.") {
 		t.Errorf("prose must be left alone:\n%s", got)
 	}
 }

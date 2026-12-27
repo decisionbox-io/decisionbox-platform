@@ -721,7 +721,7 @@ func TestReplayedActionJSON_Golden(t *testing.T) {
 				Step: 1, Action: "query_data", Thinking: "count rows",
 				Query: "SELECT 1", QueryPurpose: "sanity",
 			}},
-			want: `{"thinking":"count rows","action":"query_data","query":"SELECT 1","query_purpose":"sanity"}`,
+			want: `{"purpose":"count rows","action":"query_data","query":"SELECT 1","query_purpose":"sanity"}`,
 		},
 		{
 			name: "query_data with a datasource",
@@ -729,7 +729,7 @@ func TestReplayedActionJSON_Golden(t *testing.T) {
 				Step: models.ExplorationStep{Step: 2, Action: "query_data", Thinking: "crm", Query: "SELECT 2"},
 				Args: models.CheckpointArgs{Datasource: "crm"},
 			},
-			want: `{"thinking":"crm","action":"query_data","query":"SELECT 2","datasource_id":"crm"}`,
+			want: `{"purpose":"crm","action":"query_data","query":"SELECT 2","datasource_id":"crm"}`,
 		},
 		{
 			name: "lookup_schema",
@@ -737,7 +737,7 @@ func TestReplayedActionJSON_Golden(t *testing.T) {
 				Step: models.ExplorationStep{Step: 3, Action: "lookup_schema", Thinking: "inspect"},
 				Args: models.CheckpointArgs{LookupSchema: []string{"ds.users", "ds.orders"}},
 			},
-			want: `{"thinking":"inspect","action":"lookup_schema","lookup_schema":["ds.users","ds.orders"]}`,
+			want: `{"purpose":"inspect","action":"lookup_schema","lookup_schema":["ds.users","ds.orders"]}`,
 		},
 		{
 			name: "search_tables",
@@ -745,7 +745,7 @@ func TestReplayedActionJSON_Golden(t *testing.T) {
 				Step: models.ExplorationStep{Step: 4, Action: "search_tables", Thinking: "find"},
 				Args: models.CheckpointArgs{SearchTables: "audit log", SearchTopK: 5},
 			},
-			want: `{"thinking":"find","action":"search_tables","search_tables":"audit log","search_top_k":5}`,
+			want: `{"purpose":"find","action":"search_tables","search_tables":"audit log","search_top_k":5}`,
 		},
 		{
 			name: "get_correlations",
@@ -753,7 +753,7 @@ func TestReplayedActionJSON_Golden(t *testing.T) {
 				Step: models.ExplorationStep{Step: 5, Action: "get_correlations", Thinking: "ask"},
 				Args: models.CheckpointArgs{CorrelationA: "ds", CorrelationB: "crm"},
 			},
-			want: `{"thinking":"ask","action":"get_correlations","get_correlations":{"a":"ds","b":"crm"}}`,
+			want: `{"purpose":"ask","action":"get_correlations","get_correlations":{"a":"ds","b":"crm"}}`,
 		},
 		{
 			name: "complete carries the model's summary",
@@ -761,7 +761,7 @@ func TestReplayedActionJSON_Golden(t *testing.T) {
 				Step: models.ExplorationStep{Step: 7, Action: "complete", Thinking: "covered it"},
 				Args: models.CheckpointArgs{CompletionReason: "covered every area"},
 			},
-			want: `{"thinking":"covered it","action":"complete","done":true,"summary":"covered every area"}`,
+			want: `{"purpose":"covered it","action":"complete","done":true,"summary":"covered every area"}`,
 		},
 		{
 			name: "complete_rejected renders as the completion it was",
@@ -769,7 +769,7 @@ func TestReplayedActionJSON_Golden(t *testing.T) {
 				Step: models.ExplorationStep{Step: 6, Action: "complete_rejected", Thinking: "done?"},
 				Args: models.CheckpointArgs{RejectReason: "floor"},
 			},
-			want: `{"thinking":"done?","action":"complete","done":true}`,
+			want: `{"purpose":"done?","action":"complete","done":true}`,
 		},
 	}
 	for _, tc := range cases {
