@@ -156,3 +156,35 @@ func TestBuildWarehouseProvider_DatasetRequirementCanBeSkipped(t *testing.T) {
 		t.Fatalf("a connection being set up was asked for a dataset: %v", err)
 	}
 }
+
+func TestPrepareWarehouse_WithoutACandidateUsesTheSavedOne(t *testing.T) {
+	secrets := savedSecrets()
+
+	run, err := prepareWarehouse(context.Background(), nil, savedProject(), "", "", secrets, "p1")
+	if err != nil || run.warehouseID != "default" || run.secrets != secrets {
+		t.Fatalf("primary: run %+v, err %v", run, err)
+	}
+	run, err = prepareWarehouse(context.Background(), nil, savedProject(), "wh_2", "", secrets, "p1")
+	if err != nil || run.warehouseID != "wh_2" {
+		t.Fatalf("named: run %+v, err %v", run, err)
+	}
+	if _, err := prepareWarehouse(context.Background(), nil, savedProject(), "wh_missing", "", secrets, "p1"); err == nil {
+		t.Fatal("want a refusal for a data source the project does not have")
+	}
+}
+
+func TestCandidate_WithoutAProviderIsRefused(t *testing.T) {
+	c := candidate("x")
+	c.Warehouse.Provider = ""
+	if _, err := applyWarehouseCandidate(savedProject(), "", c, savedSecrets(), "p1"); err == nil {
+		t.Fatal("want a refusal for a candidate that names no provider")
+	}
+}
+
+func TestCandidate_StoredForAnotherDataSourceIsRefused(t *testing.T) {
+	c := candidate("x")
+	c.WarehouseID = "wh_2"
+	if _, err := applyWarehouseCandidate(savedProject(), "default", c, savedSecrets(), "p1"); err == nil {
+		t.Fatal("want a refusal for a candidate stored for another data source")
+	}
+}
