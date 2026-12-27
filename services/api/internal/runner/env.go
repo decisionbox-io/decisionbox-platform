@@ -80,6 +80,10 @@ var agentForwardedEnvKeys = []string{
 	"LLM_RETRY_BASE_BACKOFF",
 	"LLM_RETRY_MAX_ATTEMPTS",
 	"LLM_RETRY_CAPACITY_MAX_ATTEMPTS",
+	// EMBEDDING_RETRY_MAX_ATTEMPTS: the agent makes the embedding calls, so
+	// without this an operator lowering it (or setting 1 to switch retries
+	// off) changes nothing on Docker or Kubernetes.
+	"EMBEDDING_RETRY_MAX_ATTEMPTS",
 	// LIST_TABLES_TIMEOUT_SECONDS bounds the agent's --list-tables run (the
 	// pre-index table preview). The API sizes the wait/Job deadline from it too;
 	// forward it so a container-spawned agent uses the same budget instead of
