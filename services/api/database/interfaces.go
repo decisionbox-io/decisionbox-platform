@@ -323,6 +323,13 @@ type DomainPackRepo interface {
 	Delete(ctx context.Context, slug string) error
 }
 
+// WarehouseCandidateRepo stores an unsaved warehouse connection for one agent
+// run and deletes it after. Backed by WarehouseCandidateRepository.
+type WarehouseCandidateRepo interface {
+	Insert(ctx context.Context, c *models.WarehouseCandidate) error
+	Delete(ctx context.Context, id string) error
+}
+
 // Compile-time checks: concrete repos satisfy interfaces.
 var (
 	_ ProjectRepo             = (*ProjectRepository)(nil)
@@ -343,4 +350,5 @@ var (
 	_ SchemaIndexProgressRepo = (*SchemaIndexProgressRepository)(nil)
 	_ SchemaIndexRunRepo      = (*SchemaIndexRunRepository)(nil)
 	_ ValidationJobRepo       = (*ValidationJobRepository)(nil)
+	_ WarehouseCandidateRepo  = (*WarehouseCandidateRepository)(nil)
 )

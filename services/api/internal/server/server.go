@@ -140,7 +140,8 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 	feedback := handler.NewFeedbackHandler(feedbackRepo, discoveryRepo, projectRepo)
 	pricing := handler.NewPricingHandler(pricingRepo)
 	secretsHandler := handler.NewSecretsHandler(secretProvider, projectRepo)
-	testConn := handler.NewTestConnectionHandler(projectRepo, agentRunner)
+	testConn := handler.NewTestConnectionHandler(projectRepo, agentRunner).
+		WithCandidates(database.NewWarehouseCandidateRepository(db))
 	insights := handler.NewInsightsHandler(insightRepo)
 	recommendations := handler.NewRecommendationsHandler(recommendationRepo)
 	lists := handler.NewListsHandler(bookmarkListRepo, bookmarkRepo, insightRepo, recommendationRepo, discoveryRepo)
@@ -409,6 +410,7 @@ func NewWithRouteGroups(db *database.DB, healthHandler *health.Handler, secretPr
 
 	// Connection testing — admin
 	mux.HandleFunc("POST /api/v1/projects/{id}/test/warehouse", withRole(canManageSettings, testConn.TestWarehouse))
+	mux.HandleFunc("POST /api/v1/projects/{id}/warehouse/schemas", withRole(canManageSettings, testConn.ListWarehouseSchemas))
 	mux.HandleFunc("POST /api/v1/projects/{id}/test/llm", withRole(canManageSettings, testConn.TestLLM))
 	mux.HandleFunc("POST /api/v1/projects/{id}/test/embedding", withRole(canManageSettings, testConn.TestEmbedding))
 	mux.HandleFunc("POST /api/v1/projects/{id}/test/blurb-llm", withRole(canManageSettings, testConn.TestBlurbLLM))

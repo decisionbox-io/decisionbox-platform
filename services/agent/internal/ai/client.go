@@ -236,6 +236,16 @@ func (c *Client) createMessage(ctx context.Context, messages []gollm.Message, sy
 	budgetReducedBy := OverflowNone
 	startTime := time.Now()
 
+	// A run's calls are attributed to the run, unless whoever started the
+	// work already said whom it is for (an Ask turn sets the person who
+	// asked). Only the DecisionBox AI gateway ever receives it.
+	if c.runID != "" {
+		ctx = gollm.DefaultCallAttribution(ctx, gollm.CallAttribution{
+			Feature: gollm.FeatureDiscovery,
+			Ref:     "run:" + c.runID,
+		})
+	}
+
 	if c.testMode {
 		c.savePrompt(messages, systemPrompt)
 	}

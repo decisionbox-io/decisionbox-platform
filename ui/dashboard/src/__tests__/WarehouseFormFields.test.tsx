@@ -21,7 +21,7 @@ import type { ConfigField, ProviderMeta } from '@/lib/api';
  *   - projects/new/page.tsx       (new-project wizard)
  *   - WarehouseConfigPanel.tsx    (settings tab + plugin-overlaid wizards)
  *
- * These tests cover the full provider/auth/credential/filter contract
+ * These tests cover the full provider/auth/credential contract
  * and lock in the metadata-driven behavior so the BigQuery-flavored
  * "Datasets" copy never reappears for non-BigQuery providers.
  */
@@ -177,15 +177,15 @@ describe('DynamicField', () => {
 });
 
 describe('WarehouseFormFields — provider rendering', () => {
-  test('with no provider selected, renders only the provider Select + filter fields', () => {
+  test('with no provider selected, renders only the provider Select', () => {
     render(<ControlledHarness providers={[bigqueryMeta, mssqlMeta]} initial={emptyWarehouseFormState()} />);
     expect(screen.getAllByLabelText(/Warehouse Provider/).length).toBeGreaterThan(0);
     // No config/auth/credential fields yet
     expect(screen.queryByLabelText(/Schema/)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/Authentication/)).not.toBeInTheDocument();
-    // Filter fields ARE always rendered
-    expect(screen.getByLabelText(/Filter Field/)).toBeInTheDocument();
-    expect(screen.getByLabelText(/Filter Value/)).toBeInTheDocument();
+    // The row filter is no longer offered in the form.
+    expect(screen.queryByLabelText(/Filter Field/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Filter \(optional\)/)).not.toBeInTheDocument();
   });
 
   test('MSSQL: renders Schema (NOT "Datasets") and pre-fills encrypt/trust_server_certificate from defaults', () => {
@@ -287,14 +287,62 @@ describe('WarehouseFormFields — auth methods', () => {
   });
 });
 
-describe('WarehouseFormFields — filter fields', () => {
-  test('filter field changes propagate via onChange', () => {
-    render(<ControlledHarness providers={[mssqlMeta]} initial={emptyWarehouseFormState()} />);
-    fireEvent.change(screen.getByLabelText(/Filter Field/), { target: { value: 'app_id' } });
-    fireEvent.change(screen.getByLabelText(/Filter Value/), { target: { value: 'my-app' } });
+describe('WarehouseFormFields — the row filter', () => {
+  test('a saved filter is not shown, and survives other edits unchanged', () => {
+    const initial: WarehouseFormState = {
+      ...emptyWarehouseFormState(),
+      provider: 'mssql',
+      config: buildDefaults(mssqlMeta.config_fields),
+      authMethod: 'sql_auth',
+      filterField: 'app_id',
+      filterValue: 'my-app',
+    };
+    render(<ControlledHarness providers={[mssqlMeta]} initial={initial} />);
+    expect(screen.queryByLabelText(/Filter Field/)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^Host/), { target: { value: 'db.local' } });
     const dump = getDump();
+    expect(dump.config.host).toBe('db.local');
     expect(dump.filterField).toBe('app_id');
     expect(dump.filterValue).toBe('my-app');
+  });
+});
+
+describe('WarehouseFormFields — credential and choice fields', () => {
+  test('a password is a real password field, a key file a text area', () => {
+    const initial: WarehouseFormState = {
+      ...emptyWarehouseFormState(),
+      provider: 'mssql',
+      config: buildDefaults(mssqlMeta.config_fields),
+      authMethod: 'sql_auth',
+    };
+    render(<ControlledHarness providers={[mssqlMeta]} initial={initial} />);
+    const pw = screen.getByLabelText(/^Password/) as HTMLInputElement;
+    expect(pw.tagName).toBe('INPUT');
+    expect(pw.type).toBe('password');
+    fireEvent.change(pw, { target: { value: 's3cret' } });
+    expect(getDump().credential).toBe('s3cret');
+  });
+
+  test('a JSON key stays a text area', () => {
+    const initial: WarehouseFormState = {
+      ...emptyWarehouseFormState(),
+      provider: 'bigquery',
+      config: buildDefaults(bigqueryMeta.config_fields),
+      authMethod: 'service_account',
+    };
+    render(<ControlledHarness providers={[bigqueryMeta]} initial={initial} />);
+    expect((screen.getByLabelText(/Credentials JSON/) as HTMLElement).tagName).toBe('TEXTAREA');
+  });
+
+  test('a field with options is a dropdown', () => {
+    const field: ConfigField = {
+      key: 'sslmode', label: 'SSL Mode', required: false, type: 'string', placeholder: '', description: '', default: 'require',
+      options: [{ value: 'disable', label: 'disable' }, { value: 'require', label: 'require' }],
+    };
+    render(<MantineProvider><DynamicField field={field} value="require" onChange={() => {}} /></MantineProvider>);
+    const input = screen.getByRole('textbox', { name: /SSL Mode/ }) as HTMLInputElement;
+    expect(input.readOnly).toBe(true);
+    expect(input.value).toBe('require');
   });
 });
 
@@ -365,10 +413,10 @@ describe('WarehouseFormFields — auth config fields (non-credential auth fields
     expect(authInput).not.toBeNull();
     // We can't trigger Mantine's option click in jsdom reliably; assert
     // instead that the credential survives an unrelated state mutation
-    // (filter-field edit) — the auth path is covered by the inline
+    // (a config-field edit) — the auth path is covered by the inline
     // change in the previous test plus the e2e Playwright suite.
-    fireEvent.change(screen.getByLabelText(/Filter Field/), { target: { value: 'tenant_id' } });
-    expect(getDump().filterField).toBe('tenant_id');
+    fireEvent.change(screen.getByLabelText(/GCP Project ID/), { target: { value: 'other-project' } });
+    expect(getDump().config.project_id).toBe('other-project');
     expect(getDump().credential).toBe('old-secret');
   });
 });

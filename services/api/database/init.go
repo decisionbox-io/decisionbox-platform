@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	gomongo "github.com/decisionbox-io/decisionbox/libs/go-common/mongodb"
 	apilog "github.com/decisionbox-io/decisionbox/services/api/internal/log"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -500,6 +501,19 @@ var schema = []struct {
 							"completed", "failed", "cancelled",
 						}},
 					}),
+			},
+		},
+	},
+	{
+		// Unsaved warehouse connections, held for one agent run that tests
+		// the connection or lists its schemas. The handler deletes each row as
+		// soon as the run ends; this TTL is the backstop for a row an API that
+		// stopped mid-run left behind (expires_at is set ten minutes ahead).
+		Name: gomongo.CollectionWarehouseCandidates,
+		Indexes: []mongo.IndexModel{
+			{
+				Keys:    bson.D{{Key: "expires_at", Value: 1}},
+				Options: options.Index().SetName("ttl_warehouse_candidate").SetExpireAfterSeconds(0),
 			},
 		},
 	},
