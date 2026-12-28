@@ -1507,6 +1507,34 @@ On failure:
 }
 ```
 
+`warehouse_id` picks the data source to test; empty tests the primary.
+
+**Testing a connection before it is saved.** With a JSON body, the route tests that connection in place of the saved one, and saves nothing. The response is the same. An empty `credential` uses the saved credential, for editing a connection whose password is kept. A project with no warehouse yet tests the body as its primary. Unlike a saved warehouse, an unsaved one may leave `datasets` empty, since choosing them is usually the next step.
+
+```bash
+curl -X POST 'http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/test/warehouse' \
+  -H 'Content-Type: application/json' \
+  -d '{"warehouse": {"provider": "postgres", "datasets": ["public"], "config": {"host": "db.example.com", "database": "analytics", "user": "reader", "auth_method": "password"}}, "credential": "..."}'
+```
+
+The agent connects, not the API, so the API stores the body in the `warehouse_candidates` collection for that one run, passes the agent `--candidate <id>`, and deletes it when the run ends, whatever the result. A TTL index removes any row left behind after ten minutes.
+
+### POST /api/v1/projects/{id}/warehouse/schemas[?warehouse_id=]
+
+List the schemas the warehouse account can read, for choosing a connection's datasets. Takes the same optional body as `POST /test/warehouse`, so it works before the connection is saved. Spawns the agent with `--list-schemas`. Requires the same permission as the connection tests.
+
+```json
+{
+  "data": {
+    "success": true,
+    "supported": true,
+    "schemas": ["public", "sales"]
+  }
+}
+```
+
+PostgreSQL, Redshift, Snowflake and SQL Server read `information_schema.tables`, which only shows tables the account can access, leaving out the system schemas. Other providers answer `"supported": false` with an empty `schemas` list. A failure answers `"success": false` with an `error`, as the connection test does.
+
 ### POST /api/v1/projects/{id}/test/llm[?layer=<key>]
 
 Test an LLM connection for a project.

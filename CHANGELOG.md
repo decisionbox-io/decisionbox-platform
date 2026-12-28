@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Each model call says who and what it was for, to the DecisionBox AI gateway.** `llm.CallAttribution` (person, feature, reference) rides on the request context and the OpenAI-compatible provider sends it as `X-DecisionBox-Subject`, `-Feature` and `-Ref` — only when the key is a DecisionBox AI key, never to any other endpoint. Discovery calls carry `discovery` and their run; Ask's data questions carry the person who asked (`bot` when a bot started the turn); `ask_assist` names help around Ask the person did not ask for, such as suggested questions and typing help. Attribution never changes what a call does. A discovery run, a schema index build and a document validation set theirs on their root context, so calls made with a provider of their own (plugins, table descriptions) carry it too. Ask-serve's turn request takes an optional `feature`, for turns the API counts elsewhere; only a known feature is honoured.
+
 ### Fixed
 
 - **A run of selected areas explores for those areas.** Only analysis honoured the selection: exploration was told about every area, never told the run was about a subset, and never shown the selected area's own prompt, which is where a playbook names the tables and fields it needs. On a one-area run, every exploration query went to other areas' tables, and analysis then had nothing about the area to report. Exploration now lists only the selected areas, says the run covers only them, and quotes each one's prompt and keywords as a brief to read but not answer (the briefs share a 16,000-character limit, counted by the prompt budget); the catalog's keyword hints, the knowledge-source query and the history's "open ground" line use the selected areas too. A resumed run gets the same. A full run, or a selection that matches no area or every area, renders exactly as before. [Details](docs/concepts/discovery-lifecycle.md#phase-3-exploration).

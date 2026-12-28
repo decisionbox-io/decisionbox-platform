@@ -1,8 +1,12 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +15,7 @@ import (
 	"github.com/decisionbox-io/decisionbox/services/api/database"
 	apilog "github.com/decisionbox-io/decisionbox/services/api/internal/log"
 	"github.com/decisionbox-io/decisionbox/services/api/internal/runner"
+	"github.com/decisionbox-io/decisionbox/services/api/models"
 )
 
 // TestConnectionHandler handles provider test endpoints.
@@ -18,16 +23,115 @@ import (
 type TestConnectionHandler struct {
 	projectRepo database.ProjectRepo
 	runner      runner.Runner
+	candidates  database.WarehouseCandidateRepo
 }
 
 func NewTestConnectionHandler(projectRepo database.ProjectRepo, r runner.Runner) *TestConnectionHandler {
 	return &TestConnectionHandler{projectRepo: projectRepo, runner: r}
 }
 
-// TestWarehouse tests the warehouse connection for a project.
-// POST /api/v1/projects/{id}/test/warehouse
+// WithCandidates lets the warehouse routes take an unsaved connection in the
+// request body. Without it, a body is refused.
+func (h *TestConnectionHandler) WithCandidates(c database.WarehouseCandidateRepo) *TestConnectionHandler {
+	h.candidates = c
+	return h
+}
+
+// targetWarehouseSchemas is the warehouse schema listing, run through the same
+// path as the connection tests (agent --list-schemas).
+const targetWarehouseSchemas = "warehouse-schemas"
+
+// TestWarehouse tests the warehouse connection for a project. An optional body
+// (warehouseCandidateRequest) tests that unsaved connection instead of the
+// saved one, and saves nothing.
+// POST /api/v1/projects/{id}/test/warehouse[?warehouse_id=]
 func (h *TestConnectionHandler) TestWarehouse(w http.ResponseWriter, r *http.Request) {
 	h.runTest(w, r, "warehouse")
+}
+
+// ListWarehouseSchemas lists the schemas the warehouse's account can read:
+// {"success":true,"supported":true,"schemas":[...]}, supported false with an
+// empty list for a provider that cannot list them. Takes the same optional
+// body as TestWarehouse.
+// POST /api/v1/projects/{id}/warehouse/schemas[?warehouse_id=]
+func (h *TestConnectionHandler) ListWarehouseSchemas(w http.ResponseWriter, r *http.Request) {
+	h.runTest(w, r, targetWarehouseSchemas)
+}
+
+// warehouseCandidateRequest is the optional body of the warehouse routes: a
+// connection that is not saved yet. An empty credential keeps the saved one,
+// for editing a connection whose password is not being changed.
+type warehouseCandidateRequest struct {
+	Warehouse  *models.WarehouseConfig `json:"warehouse"`
+	Credential string                  `json:"credential"`
+}
+
+// maxCandidateBody bounds the body: a config and one credential, which a
+// service-account key file keeps to a few kilobytes.
+const maxCandidateBody = 1 << 20
+
+// stageCandidate stores the request's unsaved connection, if it has one, for
+// the agent to read, and returns its id ("" when the request has no body). The
+// caller deletes it once the run ends. status is non-zero, with a message,
+// when the body is refused.
+func (h *TestConnectionHandler) stageCandidate(w http.ResponseWriter, r *http.Request, projectID, warehouseID string) (id string, status int, msg string) {
+	if r.Body == nil {
+		return "", 0, ""
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCandidateBody))
+	if err != nil {
+		return "", http.StatusBadRequest, "invalid request body"
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return "", 0, ""
+	}
+	var req warehouseCandidateRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return "", http.StatusBadRequest, "invalid request body"
+	}
+	if req.Warehouse == nil {
+		if req.Credential == "" {
+			return "", 0, ""
+		}
+		return "", http.StatusBadRequest, "warehouse is required with a credential"
+	}
+	if strings.TrimSpace(req.Warehouse.Provider) == "" {
+		return "", http.StatusBadRequest, "warehouse.provider is required"
+	}
+	if h.candidates == nil {
+		return "", http.StatusServiceUnavailable, "testing an unsaved connection is not available"
+	}
+
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", http.StatusInternalServerError, "failed to store the connection to test"
+	}
+	now := time.Now().UTC()
+	c := &models.WarehouseCandidate{
+		ID:          hex.EncodeToString(raw),
+		ProjectID:   projectID,
+		WarehouseID: warehouseID,
+		Warehouse:   *req.Warehouse,
+		Credential:  req.Credential,
+		CreatedAt:   now,
+		ExpiresAt:   now.Add(models.WarehouseCandidateTTL),
+	}
+	if err := h.candidates.Insert(r.Context(), c); err != nil {
+		apilog.WithFields(apilog.Fields{"project_id": projectID}).Warn("Failed to store a warehouse candidate")
+		return "", http.StatusInternalServerError, "failed to store the connection to test"
+	}
+	return c.ID, 0, ""
+}
+
+// dropCandidate deletes a staged candidate. It runs after the agent whatever
+// the outcome, on its own context: a request the client abandoned must still
+// not leave a credential behind.
+func (h *TestConnectionHandler) dropCandidate(projectID, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := h.candidates.Delete(ctx, id); err != nil {
+		apilog.WithFields(apilog.Fields{"project_id": projectID}).Warn("Failed to delete a warehouse candidate; its TTL will")
+	}
 }
 
 // TestLLM tests the LLM provider connection for a project.
@@ -77,12 +181,26 @@ func (h *TestConnectionHandler) runTest(w http.ResponseWriter, r *http.Request, 
 	defer cancel()
 
 	args := []string{"--test-connection", target}
-	// For the warehouse target, an optional ?warehouse_id= selects a specific
+	if target == targetWarehouseSchemas {
+		args = []string{"--list-schemas"}
+	}
+	// For the warehouse targets, an optional ?warehouse_id= selects a specific
 	// datasource (the Data Sources UI passes it to test a secondary); empty
 	// tests the primary, preserving the original single-warehouse behavior.
-	if target == "warehouse" {
-		if whid := r.URL.Query().Get("warehouse_id"); whid != "" {
+	// An optional body stands an unsaved connection in for that datasource.
+	if target == "warehouse" || target == targetWarehouseSchemas {
+		whid := r.URL.Query().Get("warehouse_id")
+		if whid != "" {
 			args = append(args, "--warehouse-id", whid)
+		}
+		candidateID, status, msg := h.stageCandidate(w, r, projectID, whid)
+		if status != 0 {
+			writeError(w, status, msg)
+			return
+		}
+		if candidateID != "" {
+			defer h.dropCandidate(projectID, candidateID)
+			args = append(args, "--candidate", candidateID)
 		}
 	}
 	// For the llm target, an optional ?layer= selects one layer's provider

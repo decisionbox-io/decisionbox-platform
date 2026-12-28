@@ -201,6 +201,9 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req gollm.ChatRequest) (*goll
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
+	// Who and what the call is for, when it goes to the DecisionBox AI
+	// gateway (and only then — the key decides).
+	gollm.SetCallAttributionHeaders(ctx, httpReq.Header, p.apiKey)
 
 	httpResp, err := p.client.Do(httpReq)
 	if err != nil {

@@ -21,6 +21,8 @@ type runnerStub struct {
 	calls   []runner.RunSyncOptions
 	result  *runner.RunSyncResult
 	syncErr error
+	// onSync, when set, runs inside RunSync, while the agent would be running.
+	onSync func(runner.RunSyncOptions)
 }
 
 func (s *runnerStub) Run(_ context.Context, _ runner.RunOptions) error                    { return nil }
@@ -28,6 +30,9 @@ func (s *runnerStub) Cancel(_ context.Context, _ string) error                  
 func (s *runnerStub) RunIndexSchema(_ context.Context, _ runner.IndexSchemaOptions) error { return nil }
 func (s *runnerStub) RunValidateDoc(_ context.Context, _ runner.ValidateDocOptions) error { return nil }
 func (s *runnerStub) RunSync(_ context.Context, opts runner.RunSyncOptions) (*runner.RunSyncResult, error) {
+	if s.onSync != nil {
+		s.onSync(opts)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, opts)

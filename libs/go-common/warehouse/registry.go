@@ -81,6 +81,25 @@ type ConfigField struct {
 	Type        string `json:"type"`        // "string", "number", "boolean", "credential" (stored as secret, not in project config)
 	Default     string `json:"default"`     // default value
 	Placeholder string `json:"placeholder"` // placeholder text
+	// Options, when set, are the only values the field takes, for the UI to
+	// offer as a choice rather than free text. Same shape as an LLM
+	// provider's field options, so one form renders both.
+	Options []ConfigOption `json:"options,omitempty"`
+}
+
+// ConfigOption is one value a ConfigField can take.
+type ConfigOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+// Choices makes options whose label is their value.
+func Choices(values ...string) []ConfigOption {
+	out := make([]ConfigOption, len(values))
+	for i, v := range values {
+		out[i] = ConfigOption{Value: v, Label: v}
+	}
+	return out
 }
 
 var (
