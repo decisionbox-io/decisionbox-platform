@@ -189,6 +189,34 @@ func TestIntegration_TurnStore_SweepOrphans(t *testing.T) {
 	if n2, _ := store.SweepOrphans(ctx); n2 != 0 {
 		t.Fatalf("second sweep = %d, want 0", n2)
 	}
+
+	// A turn the API is running itself shares this collection. Restarting
+	// ask-serve must not fail it: the API's finish only updates a running
+	// record, so a sweep here would drop the answer.
+	if err := store.CreateTurn(ctx, commonmodels.AskTurn{
+		ID: "api-owned", SessionID: "s", ProjectID: "p", Question: "q",
+		Executor: commonmodels.AskTurnExecutorAPI,
+	}); err != nil {
+		t.Fatalf("create api-owned turn: %v", err)
+	}
+	if err := store.CreateTurn(ctx, commonmodels.AskTurn{ID: "serve-owned", SessionID: "s", ProjectID: "p", Question: "q"}); err != nil {
+		t.Fatalf("create serve-owned turn: %v", err)
+	}
+	n3, err := store.SweepOrphans(ctx)
+	if err != nil {
+		t.Fatalf("sweep with an api-owned turn: %v", err)
+	}
+	if n3 != 1 {
+		t.Fatalf("swept = %d, want 1 (the serve-owned turn only)", n3)
+	}
+	apiTurn, _ := store.GetTurn(ctx, "api-owned")
+	if apiTurn == nil || apiTurn.Status != commonmodels.AskTurnStatusRunning {
+		t.Fatalf("api-owned turn was swept: %+v", apiTurn)
+	}
+	serveTurn, _ := store.GetTurn(ctx, "serve-owned")
+	if serveTurn == nil || serveTurn.Status != commonmodels.AskTurnStatusFailed {
+		t.Fatalf("serve-owned orphan not failed: %+v", serveTurn)
+	}
 }
 
 func TestIntegration_TurnStore_EnsureTurnIdempotent(t *testing.T) {

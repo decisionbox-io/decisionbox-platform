@@ -973,7 +973,7 @@ Request body (all fields optional):
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `areas` | `string[]` | *(all)* | Selective discovery — run only these analysis areas. Empty/omitted = every **enabled** area. The ids are the project's own (`GET /projects/{id}/prompts` → `analysis_areas`), so a custom area is as runnable as a pack one; an area with `enabled: false` is not. |
+| `areas` | `string[]` | *(all)* | Selective discovery — run only these analysis areas, and spend exploration on them. Empty/omitted = every **enabled** area. The ids are the project's own (`GET /projects/{id}/prompts` → `analysis_areas`), so a custom area is as runnable as a pack one; an area with `enabled: false` is not. |
 | `max_steps` | `int` | `100` | Maximum exploration steps. |
 | `min_steps` | `int` | `floor(0.6 * max_steps)` | Floor on exploration steps before the agent will accept a `done` signal from the LLM. `0` disables the floor. Recommended for reasoning models (Qwen3, DeepSeek-R1, GPT-OSS) that tend to terminate exploration too early. Must be in `[0, max_steps]` — values outside that range return `400`. |
 

@@ -119,6 +119,8 @@ Repeat for max_steps (default: 100)
 
 Each step is written to the `discovery_runs` collection in real-time, so the dashboard can show live progress.
 
+**A run of selected areas explores for those areas only.** The prompt lists only the selected areas, says the run covers only them, and quotes each one's own analysis prompt and keywords, so exploration goes to the tables and fields those areas need. The catalog's keyword hints, the knowledge-source query and the "open ground" line of the investigation history are drawn from the selected areas too. A resumed run uses the same selection. See [`{{ANALYSIS_AREAS}}`](../reference/prompt-variables.md#analysis_areas).
+
 **Self-healing SQL:** If a query fails, the agent sends the error message to the LLM and asks it to fix the SQL. This uses the warehouse provider's `SQLFixPrompt()` (BigQuery-specific SQL fix instructions, Redshift-specific, etc.).
 
 **The action format is the engine's, not the pack's.** The first exploration message states it — exactly one JSON object per reply, `{"purpose": "...", "query": "..."}` / `lookup_schema` / `search_tables` / `{"done": true, ...}` — from the same source the reformat nudge uses, so a domain pack whose exploration prompt never describes it (a custom or generated pack) does not leave the model guessing and paying a reformat round-trip per guess. The format follows what the run can query: on a multi-datasource run every query and lookup names its `datasource_id`; when the only datasource is not SQL, the query example names that source's declared query language rather than showing SQL, and a cube-shaped source (no tables) is not offered `lookup_schema`.

@@ -35,6 +35,13 @@ const (
 	AskTurnDispositionDecline = "decline"
 )
 
+// AskTurnExecutorAPI marks a turn the API process runs itself. ask-serve's
+// orphan sweep fails every other running turn when that process starts or
+// stops, because those turns are the ones it was executing. A turn the API
+// is still running must survive that sweep, or its later finish cannot
+// publish the answer.
+const AskTurnExecutorAPI = "api"
+
 // AskTurn is the durable record of a single asynchronous data-Q&A turn,
 // stored in CollectionAskTurns keyed by the turn id. It is the analog of a
 // discovery run: created when the turn is kicked off, updated in place as
@@ -59,6 +66,11 @@ type AskTurn struct {
 	// to refuse what only the person may ask for. Empty for a turn the person
 	// asked.
 	Origin string `bson:"origin,omitempty" json:"origin,omitempty"`
+	// Executor is who is running the turn. AskTurnExecutorAPI means the API
+	// process. Empty means ask-serve, which is every turn written before
+	// this field existed and every data-query turn the API creates for
+	// ask-serve to run.
+	Executor string `bson:"executor,omitempty" json:"executor,omitempty"`
 
 	Status      string `bson:"status" json:"status"`
 	Disposition string `bson:"disposition,omitempty" json:"disposition,omitempty"`
