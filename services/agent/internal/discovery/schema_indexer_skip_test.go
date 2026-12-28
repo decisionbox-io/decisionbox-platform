@@ -1207,3 +1207,65 @@ func TestBuildIndex_ADetectedChangeIsRecordedEvenWhenTheRebuildFails(t *testing.
 		t.Errorf("the retry has no baseline to compare, so it must record no second change: %+v", h.changes.records)
 	}
 }
+
+// failingDefinitions is a source whose business definitions cannot be read.
+type failingDefinitions struct{ calls int }
+
+func (f *failingDefinitions) BusinessDefinitions(context.Context) ([]gowarehouse.BusinessDefinition, error) {
+	f.calls++
+	return nil, errors.New("definitions endpoint returned 503")
+}
+
+// A rebuild whose business definitions could not be read records NO baseline,
+// so the next ordinary re-index asks for them again.
+//
+// This is the transient-failure-made-permanent case, reached by the one door the
+// table guard does not cover. A definitions failure is invisible to every
+// comparison the next run makes: the tables, the columns, the credential and the
+// models all match, the cache holds what it was built from, and the point count
+// is read back from an index that does not hold the definitions either — so it
+// matches too. Certify that and every later run answers "no change" while search
+// has none of the source's measures and dimensions, until somebody forces a
+// rebuild. Withholding the baseline costs one extra rebuild and is the only
+// thing here that makes the failure transient again.
+func TestBuildIndex_DefinitionsThatCouldNotBeReadAreNotCertified(t *testing.T) {
+	newRebuild := func(t *testing.T) *skipHarness {
+		t.Helper()
+		h := newSkipHarness(t)
+		// Anything but the recorded structure, so the run rebuilds.
+		h.fingerprinter.read = StructureRead{Source: FingerprintSourceBulk, Tables: []TableStructure{
+			tbl("sales.orders", col("id", "INT64")),
+		}}
+		h.indexer.Discovery = &stubSchemaSource{result: map[string]models.TableSchema{
+			"sales.orders": {TableName: "sales.orders"},
+		}}
+		h.indexer.Blurber = workingBlurber(t)
+		h.indexer.Embedder = &stubEmbedder{dim: 3, model: "openai/embed"}
+		return h
+	}
+
+	// A source that has definitions and could not be read.
+	h := newRebuild(t)
+	defs := &failingDefinitions{}
+	h.indexer.Definitions = defs
+	if _, err := h.build(t); err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	if defs.calls == 0 {
+		t.Fatal("the test proves nothing unless the run actually asked for the definitions")
+	}
+	if len(h.fingerprints.saved) != 0 {
+		t.Errorf("a baseline was recorded over an index missing the source's definitions, so every later re-index will answer \"no change\" and never ask for them again: %+v", h.fingerprints.saved)
+	}
+
+	// The control: a source with no definitions at all is complete, not failed,
+	// and must still be certified — otherwise this guard would stop every
+	// ordinary datasource reusing its index.
+	none := newRebuild(t)
+	if _, err := none.build(t); err != nil {
+		t.Fatalf("BuildIndex: %v", err)
+	}
+	if len(none.fingerprints.saved) != 1 {
+		t.Errorf("a datasource with no business definitions has nothing missing from its index and must be certified, got %d records", len(none.fingerprints.saved))
+	}
+}

@@ -551,7 +551,7 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 		ref := gowarehouse.TableRef{Dataset: it.Blurb.Dataset, Table: strings.TrimPrefix(it.Blurb.Table, it.Blurb.Dataset+".")}
 		indexed[ref] = it.Blurb.Table
 	}
-	definitions := si.indexDefinitions(ctx, opts, indexed)
+	definitions, definitionsComplete := si.indexDefinitions(ctx, opts, indexed)
 
 	// Record what this index was built from, now that it exists. The keys that
 	// reached the CACHE are the ones discovery described — not the ones that
@@ -569,9 +569,12 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 	// see them, and a baseline recorded over them would let every later run
 	// skip while they stayed missing. Before this mechanism existed, an
 	// ordinary re-index retried them.
-	// Certified only when the index holds every table discovery described AND
-	// the cache now holds what it was built from.
-	si.recordStructure(ctx, opts, pass, cached, len(items) == len(schemas) && cacheSaved)
+	// Certified only when the index holds every table discovery described, the
+	// cache now holds what it was built from, AND the source's business
+	// definitions reached the index beside them — a definitions failure is
+	// invisible to every comparison the next run makes, so a baseline recorded
+	// over one would make it permanent.
+	si.recordStructure(ctx, opts, pass, cached, len(items) == len(schemas) && cacheSaved && definitionsComplete)
 
 	embeddingDur := time.Since(embedStart)
 	applog.WithFields(applog.Fields{
@@ -616,21 +619,34 @@ func phaseDurations(fingerprint time.Duration, phases map[string]time.Duration) 
 // the project, or not listed — is left out, and the ones kept carry the refs of
 // the tables they read so search admits them only while those tables are
 // admitted (see SearchAdmits). indexed maps a table, by dataset and the name
-// the source gives it, to its indexed ref. Returns how many were indexed.
+// the source gives it, to its indexed ref. Returns how many were indexed, and
+// whether the index now holds every definition the source offers.
 //
-// Best-effort. The tables are the index and the definitions enrich it: a
-// failure to read or store them is logged and the build carries on, because
-// failing it would leave the datasource "not ready" over context it can do
-// without.
-func (si *SchemaIndexer) indexDefinitions(ctx context.Context, opts IndexOptions, indexed map[gowarehouse.TableRef]string) int {
+// Best-effort for the RUN. The tables are the index and the definitions enrich
+// it: a failure to read or store them is logged and the build carries on,
+// because failing it would leave the datasource "not ready" over context it can
+// do without.
+//
+// But not best-effort for the BASELINE, which is why the second return value
+// exists. A failure here leaves the definitions out of the index while
+// everything the skip decision compares — tables, columns, credential, models,
+// and the point count, which is read back from an index that does not hold them
+// — matches what a complete run would have left. A baseline recorded over that
+// makes every later ordinary re-index answer "no change" and never ask for the
+// definitions again, so a failure that used to cost one run's definitions costs
+// them until someone forces a rebuild. That is the transient-failure-made-
+// permanent case the table path already guards against; this is the same guard
+// for the definitions beside them. Absence is not failure: a source with no
+// definitions, or none whose tables are all indexed, is complete.
+func (si *SchemaIndexer) indexDefinitions(ctx context.Context, opts IndexOptions, indexed map[gowarehouse.TableRef]string) (int, bool) {
 	if si.Definitions == nil {
-		return 0
+		return 0, true
 	}
 	log := applog.WithField("warehouse_id", si.WarehouseID)
 	defs, err := si.Definitions.BusinessDefinitions(ctx)
 	if err != nil {
 		log.WithError(err).Warn("schema_indexer: business definitions unavailable; indexing tables only")
-		return 0
+		return 0, false
 	}
 	var kept []gowarehouse.BusinessDefinition
 	var texts []string
@@ -648,12 +664,12 @@ func (si *SchemaIndexer) indexDefinitions(ctx context.Context, opts IndexOptions
 		dependsOn = append(dependsOn, refs)
 	}
 	if len(kept) == 0 {
-		return 0
+		return 0, true
 	}
 	vectors, err := si.Embedder.Embed(ctx, texts)
 	if err != nil || len(vectors) != len(texts) {
 		log.WithError(err).Warn("schema_indexer: embedding business definitions failed; indexing tables only")
-		return 0
+		return 0, false
 	}
 	items := make([]schema_retrieve.UpsertItem, len(kept))
 	for i, d := range kept {
@@ -671,9 +687,9 @@ func (si *SchemaIndexer) indexDefinitions(ctx context.Context, opts IndexOptions
 	}
 	if err := si.Retriever.Upsert(ctx, opts.ProjectID, si.WarehouseID, items); err != nil {
 		log.WithError(err).Warn("schema_indexer: storing business definitions failed; indexing tables only")
-		return 0
+		return 0, false
 	}
-	return len(items)
+	return len(items), true
 }
 
 // indexedRefs maps the tables a definition reads to their indexed refs, or
