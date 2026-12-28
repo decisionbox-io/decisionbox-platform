@@ -11,29 +11,22 @@ import (
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
-// How a structure fingerprint was read. Recorded for diagnosis and NEVER
-// compared: a deployment that gains or loses the bulk capability — a
-// middleware registered, a provider that grew one — must not read as a
-// changed structure. That the three agree is the ColumnLister contract, and
-// where they would not is the one failure this whole mechanism cannot survive.
+// How a structure fingerprint was read. Recorded for diagnosis and never
+// compared: a deployment that gains or loses the bulk capability must not read
+// as a changed structure. That the three agree is the ColumnLister contract.
 const (
-	// FingerprintSourceBulk is one ColumnLister round trip per dataset.
-	FingerprintSourceBulk = "bulk"
-	// FingerprintSourceFallback is the table-by-table walk.
-	FingerprintSourceFallback = "fallback"
-	// FingerprintSourceCatalog is a catalog-shaped source's item list.
-	FingerprintSourceCatalog = "catalog"
+	FingerprintSourceBulk     = "bulk"     // one ColumnLister round trip per dataset
+	FingerprintSourceFallback = "fallback" // the table-by-table walk
+	FingerprintSourceCatalog  = "catalog"  // a catalog-shaped source's item list
 )
 
-// TableStructure is one table's structure: the key it is indexed under, and
-// its columns. Only the name and the type of each column — see Fingerprint for
-// what is deliberately left out.
+// TableStructure is one table's structure.
 type TableStructure struct {
 	// Key is the qualified name the schema cache, the catalog line and the
 	// vector points all use, so a fingerprint's keys compare directly against
 	// the cache's schema_keys.
 	Key string
-	// Columns are the table's columns. Order is irrelevant: the hash sorts.
+	// Columns in any order: the hash sorts.
 	Columns []ColumnStructure
 }
 
@@ -43,41 +36,30 @@ type ColumnStructure struct {
 	Type string
 }
 
-// Fingerprint is a source's structure reduced to hashes.
+// Fingerprint is the set of tables and each one's column names and types,
+// reduced to hashes.
 //
-// What it covers: the set of tables, and for each one its column names and
-// types. What it deliberately does NOT cover, and why:
+// Deliberately excluded: row counts and sample data (a warehouse that loads
+// daily would move every day, and a fingerprint that moves every day detects
+// nothing), nullability (no downstream artifact names it) and column order
+// (the hash sorts, so a table rebuild that reorders columns hashes equal).
 //
-//   - Row counts and sample data. A warehouse that loads daily changes both
-//     every day, and a fingerprint that moves every day detects nothing.
-//   - Nullability. A column flipping between NULL and NOT NULL changes
-//     nothing any downstream artifact names: not the description written for
-//     the table, not the retrieval payload, not a query the model writes.
-//   - Column order. The hash sorts, so a reordered ordinal_position — which a
-//     table rebuild can produce with no change to the data — hashes equal.
-//
-// The hash format is an implementation detail rather than a wire format: it is
-// only ever compared against a value this same code wrote. Changing it costs
-// one full rebuild per datasource and then self-heals, so it is cheap to
-// change and must not be treated as frozen — but it is not free, so don't.
+// The hash format is an implementation detail, never a wire format: it is only
+// ever compared against a value this same code wrote. Changing it costs one
+// rebuild per datasource and then self-heals.
 type Fingerprint struct {
-	// Overall is the single value a comparison reads.
 	Overall string
-	// Tables are the per-table hashes, sorted by key. The stored shape
-	// (models.TableHash) is used directly so the repository and the hashing
-	// never hold two copies of the same type that can drift apart.
+	// Tables are the per-table hashes, sorted by key, in the stored shape so
+	// the repository and the hashing cannot drift apart.
 	Tables []models.TableHash
-	// Source says how this was read. Diagnostic only.
 	Source string
 }
 
-// Empty reports whether the fingerprint describes nothing. A source with no
-// tables is not a structure anybody can compare, and a run over one fails for
-// its own reasons before any of this matters.
+// Empty reports whether the fingerprint describes nothing, which is not a
+// structure anybody can compare.
 func (f Fingerprint) Empty() bool { return len(f.Tables) == 0 }
 
-// Keys returns the table keys, sorted, which is the set the cache is checked
-// against.
+// Keys returns the table keys, sorted: the set the cache is checked against.
 func (f Fingerprint) Keys() []string {
 	keys := make([]string, 0, len(f.Tables))
 	for _, t := range f.Tables {
@@ -86,7 +68,6 @@ func (f Fingerprint) Keys() []string {
 	return keys
 }
 
-// hashOf returns the hex sha256 of s.
 func hashOf(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
@@ -94,12 +75,10 @@ func hashOf(s string) string {
 
 // hashTable reduces one table to a hash of its key and its columns.
 //
-// The encoding is LENGTH-PREFIXED rather than delimiter-joined. A plain
-// "name:type" join is ambiguous for any identifier containing the delimiter or
-// a newline — which PostgreSQL permits in a quoted identifier — so two
-// different column sets could hash alike, and a structural change would read
-// as no change at all. Prefixing each part with its length removes the
-// ambiguity for the same cost.
+// Length-prefixed rather than delimiter-joined: a plain "name:type" join is
+// ambiguous for an identifier containing the delimiter or a newline, which
+// PostgreSQL permits, so two different column sets could hash alike and a
+// structural change would read as no change.
 func hashTable(key string, columns []ColumnStructure) string {
 	encoded := make([]string, 0, len(columns))
 	for _, c := range columns {
@@ -117,9 +96,9 @@ func hashTable(key string, columns []ColumnStructure) string {
 
 // FingerprintTables reduces a set of table structures to a fingerprint.
 //
-// Duplicate keys are folded to the LAST one seen rather than hashed twice: a
-// provider that lists a table twice would otherwise produce a fingerprint that
-// no cache can ever match, since the cache holds one row per key.
+// Duplicate keys fold to the last seen: the cache holds one row per key, so
+// hashing a repeated table twice would produce a fingerprint no cache can
+// match.
 func FingerprintTables(tables []TableStructure, source string) Fingerprint {
 	byKey := make(map[string]string, len(tables))
 	for _, t := range tables {
@@ -131,11 +110,9 @@ func FingerprintTables(tables []TableStructure, source string) Fingerprint {
 	return fingerprintFromHashes(byKey, source)
 }
 
-// fingerprintFromHashes folds per-table hashes into the overall hash.
-//
-// The overall hash is taken over the SORTED per-table hashes, each of which
-// already carries its own key, so it is independent of the order tables were
-// read in and still changes when any single table does.
+// fingerprintFromHashes folds per-table hashes into the overall hash, over the
+// sorted hashes so the result does not depend on the order tables were read
+// in. Each hash already carries its own key.
 func fingerprintFromHashes(byKey map[string]string, source string) Fingerprint {
 	tables := make([]models.TableHash, 0, len(byKey))
 	for k, h := range byKey {
@@ -157,36 +134,21 @@ func fingerprintFromHashes(byKey map[string]string, source string) Fingerprint {
 }
 
 // FingerprintCatalog reduces a catalog-shaped source's item list to a
-// fingerprint. Such a source has no tables, so its structure IS its catalog.
+// fingerprint: such a source has no tables, so its structure is its catalog.
 //
-// Each item contributes its ref, its kind and whether the credential can query
-// it. The kind is in because a ref whose kind flipped changes what the index
-// records and what may bind two datasources (see dimensionRefs); whether it is
-// queryable is in because an item the credential can no longer read is dropped
-// from the index, which is a change to what the index holds. The TEXT of
-// Unavailable is out: it is a reason, not a structure, and its wording is the
-// source's to vary.
-//
-// The descriptions themselves are out too, deliberately. They are what gets
-// embedded, so a source that rewrites its own prose does change the index —
-// but a catalog's prose is editorial and tends to churn, and a re-index is
-// reachable from the override for exactly that. Structure here means the same
-// thing it means for tables: what exists and what kind it is.
+// Each item contributes its ref, its kind (a flipped kind changes what may
+// bind two datasources — see dimensionRefs) and whether it is queryable (an
+// item the credential can no longer read is dropped from the index). The text
+// of Unavailable is out: a reason, not a structure. The descriptions are out
+// too — editorial prose churns, and the override is reachable for exactly
+// that.
 func FingerprintCatalog(items []gowarehouse.CatalogItem) Fingerprint {
-	// EVERY variant of a ref, not just the last one seen.
-	//
-	// A catalog may list the same ref twice under different kinds — a GA4
-	// custom dimension and a custom metric are both `customEvent:<name>` — and
-	// the consumers do not read it as "the last one wins": indexableCatalogItems
-	// keeps the FIRST usable item, and dimensionRefs looks at every kind a ref
-	// carries, excluding a ref that is given more than one because neither
-	// answer is safe to hand to something deciding whether a field identifies a
-	// record.
-	//
-	// Keeping only the last would therefore miss a real change. Remove the
-	// dimension from a ref that also has a metric listed after it and this hash
-	// would not move, so the obsolete dimension stays indexed and stays eligible
-	// to bind two datasources.
+	// Every variant of a ref, not just the last seen. A catalog may list one
+	// ref twice under different kinds, and the consumers do not read that as
+	// "last one wins" — indexableCatalogItems keeps the first usable item and
+	// dimensionRefs looks at every kind. Keeping only the last would miss a
+	// real change: remove the dimension from a ref that also has a metric
+	// listed after it and this hash would not move.
 	variants := make(map[string][]ColumnStructure, len(items))
 	for _, it := range items {
 		if it.Ref == "" {
@@ -256,151 +218,100 @@ func DiffFingerprints(prev, cur Fingerprint) StructureDelta {
 	return d
 }
 
-// Why an index run rebuilt, or did not. Stamped on the run and logged, so the
-// answer to "why did pressing Re-index do nothing?" — or "why did it rebuild
-// when nothing changed?" — is a word rather than an investigation.
+// Why an index run rebuilt, or did not. Stamped on the run and logged, so
+// "why did pressing Re-index do nothing?" is a word rather than an
+// investigation.
+//
+// The two //nolint:gosec below match the constant NAME; the values are reason
+// words stamped on a run record, and no credential appears in this package.
 const (
-	// ReasonForced: the operator asked for a rebuild regardless.
-	ReasonForced = "forced"
-	// ReasonNoBaseline: nothing is recorded about this datasource's structure,
-	// so there is nothing to compare and nothing may be assumed.
-	ReasonNoBaseline = "no_baseline"
-	// ReasonNoStructure: the source reports no tables at all. Treated as
-	// unreadable rather than as "every table was dropped" — see Decide.
-	ReasonNoStructure = "no_structure"
-	// ReasonStructureChanged: tables or columns moved.
-	ReasonStructureChanged = "structure_changed"
-	// ReasonBlurbModelChanged: the descriptions would be written by a
-	// different model than the ones in the index.
-	ReasonBlurbModelChanged = "blurb_model_changed"
-	// ReasonEmbeddingModelChanged: the vectors would be produced by a
-	// different model than the ones in the index.
+	ReasonForced     = "forced"      // the operator asked for a rebuild regardless
+	ReasonNoBaseline = "no_baseline" // nothing recorded, so nothing may be assumed
+	// ReasonNoStructure: the source reports no tables. Treated as unreadable
+	// rather than as "every table was dropped" — see Decide.
+	ReasonNoStructure           = "no_structure"
+	ReasonStructureChanged      = "structure_changed"
+	ReasonBlurbModelChanged     = "blurb_model_changed"
 	ReasonEmbeddingModelChanged = "embedding_model_changed"
-	// ReasonEmbeddingModelUnknown: the embedding deployment's identity cannot be
-	// established, so it cannot be shown to be the one that produced the
-	// index's vectors.
+	// The two *Unknown reasons: an identity that cannot be ESTABLISHED cannot
+	// be shown to be the one that built the index. Two unknowns are not a
+	// match.
 	ReasonEmbeddingModelUnknown = "embedding_model_unknown"
-	// ReasonCredentialUnknown: the datasource's identity cannot be established,
-	// so it cannot be shown to be the one the index's sample rows were
-	// collected under. Two unknowns are not a match.
-	//
-	//nolint:gosec // G101 matches the NAME; the value is a reason word stamped
-	// on a run record, and no credential appears anywhere in this package.
-	ReasonCredentialUnknown = "credential_unknown"
-	// ReasonCredentialChanged: the datasource's credential is not the one the
-	// index's sample rows were collected under.
-	//
-	//nolint:gosec // G101 matches the NAME; the value is a reason word stamped
-	// on a run record, and no credential appears anywhere in this package.
-	ReasonCredentialChanged = "credential_changed"
-	// ReasonNoPoints: this datasource has nothing in the vector store, so
-	// there is no index to keep.
-	ReasonNoPoints = "no_points"
-	// ReasonPointsIncomplete: the vector store holds some of this datasource's
-	// index but not all of what it was built with.
-	ReasonPointsIncomplete = "points_incomplete"
-	// ReasonCacheEmpty: nothing is cached for this configuration. The
-	// deliberate case — a cleared cache, a re-scope, an idle reap.
-	ReasonCacheEmpty = "cache_empty"
-	// ReasonCacheIncomplete: SOME of the cache is there and some is not, which
-	// is the failure a row-level reaper can leave behind and which reads as a
-	// complete cache to every other consumer.
+	ReasonCredentialUnknown     = "credential_unknown" //nolint:gosec
+	ReasonCredentialChanged     = "credential_changed" //nolint:gosec
+	ReasonNoPoints              = "no_points"          // nothing in the vector store
+	ReasonPointsIncomplete      = "points_incomplete"  // some of the index, not all
+	ReasonCacheEmpty            = "cache_empty"        // cleared, re-scoped or reaped
+	// ReasonCacheIncomplete: some of the cache is there and some is not, which
+	// is what a row-level reaper leaves behind and which reads as a complete
+	// cache to every other consumer.
 	ReasonCacheIncomplete = "cache_incomplete"
-	// ReasonUnchanged: nothing to rebuild.
-	ReasonUnchanged = "unchanged"
+	ReasonUnchanged       = "unchanged"
 )
 
 // maxReportedMissingKeys bounds how many keys a cache-incomplete log line
-// names. Enough to recognise the shape of what went missing — one dataset, one
-// alphabetical run, a scatter — without printing a thousand table names into a
-// log a human is reading. The count is always reported in full.
+// names: enough to recognise the shape of what went missing without printing a
+// thousand table names. The count is always reported in full.
 const maxReportedMissingKeys = 20
 
 // Baseline is what was recorded about a datasource the last time its index was
 // built: the structure it was built from, and the models that built it.
 type Baseline struct {
 	Fingerprint Fingerprint
-	// BlurbModel and EmbeddingModel are what wrote the descriptions and the
-	// vectors. An unchanged structure is not the same as nothing to do: a
-	// re-index is also how a new model reaches the index. Identities, not
-	// display names — see models.SchemaFingerprintEntry.
-	BlurbModel     string
-	EmbeddingModel string
-	// CredentialFingerprint identifies the warehouse credential the index's
-	// sample rows were collected under.
+	// BlurbModel and EmbeddingModel are identities, not display names — see
+	// models.SchemaFingerprintEntry. An unchanged structure is not the same as
+	// nothing to do: a re-index is also how a new model reaches the index.
+	BlurbModel            string
+	EmbeddingModel        string
 	CredentialFingerprint string
-	// Points is how many vector points the index HELD when it was built, or 0
-	// on a record written before that was recorded.
-	//
-	// Compared against the live count, because "more than none" is not
-	// "complete": the schema editor deletes a table's vector before its cache
-	// row, so a failure between the two leaves every expected cache key in place
-	// and the table unsearchable — and a check for a non-zero count passes for
-	// as long as any other point survives. One number is enough and is exact,
-	// where counting by kind would need a filter on the payload that, if wrong,
-	// would read as zero and rebuild forever.
+	// Points is how many vector points the index held when built, or 0 on an
+	// older record. Compared against the live count because "more than none"
+	// is not "complete": the schema editor deletes a table's vector before its
+	// cache row, so a failure between the two leaves every cache key in place
+	// and the table unsearchable, while a non-zero check passes for as long as
+	// any other point survives.
 	Points uint64
 }
 
-// DecisionInputs is everything the skip decision reads. Deliberately plain
-// data: the decision is the part that must be exhaustively testable, and it
-// should not need a warehouse, a Mongo or a vector store to exercise.
+// DecisionInputs is everything the skip decision reads. Plain data so the
+// decision can be exercised exhaustively without a warehouse, a Mongo or a
+// vector store.
 type DecisionInputs struct {
-	// Forced is the operator's override.
 	Forced bool
 	// Stored is the recorded baseline, or nil when there is none.
-	Stored *Baseline
-	// Current is the structure as it is now.
+	Stored  *Baseline
 	Current Fingerprint
-	// BlurbModel and EmbeddingModel are what this run would use.
-	BlurbModel     string
-	EmbeddingModel string
-	// CredentialFingerprint is the credential this run would sample under.
+	// What this run would use, against the Baseline fields of the same names.
+	BlurbModel            string
+	EmbeddingModel        string
 	CredentialFingerprint string
-	// PointCount is how many vector points this datasource has now.
-	PointCount uint64
+	PointCount            uint64
 	// CatalogShaped says the datasource has one catalog row rather than a row
 	// per table, so the cache check is presence rather than a set comparison.
 	CatalogShaped     bool
 	CatalogRowPresent bool
-	// CachedKeys is the schema_key set cached for this configuration.
-	CachedKeys map[string]struct{}
+	CachedKeys        map[string]struct{}
 }
 
 // Decision is what an index run does, and why.
 type Decision struct {
 	// Skip says the index is already correct and nothing needs rebuilding.
-	Skip bool
-	// Reason is one of the Reason* constants.
-	Reason string
-	// Delta is what moved, when the structure moved and there was a baseline
-	// to compare against.
-	Delta StructureDelta
-	// MissingKeys names what the cache is missing, capped; MissingCount is the
-	// true total.
+	Skip   bool
+	Reason string // one of the Reason* constants
+	Delta  StructureDelta
+	// MissingKeys names what the cache is missing, capped at
+	// maxReportedMissingKeys; MissingCount is the true total.
 	MissingKeys  []string
 	MissingCount int
 }
 
 // Decide answers whether an index run can keep what is already indexed.
 //
-// The skip fires only when EVERY condition holds, and the checks are ordered so
-// the reason an operator reads is the most informative one that applies. The
-// conditions are not independent nice-to-haves; each one is a way the index can
-// be wrong while the structure is right:
-//
-//   - the structure matches, and
-//   - the models that would write the index are the ones that wrote it, and
-//   - the datasource actually has points, and
-//   - the cache holds exactly what the recorded structure says it should.
-//
-// That last one is why this exists in this shape. MongoDB's TTL deletes
-// documents one at a time, so a reap — or an interrupted touch that left some
-// rows dated earlier than their siblings — can leave half a datasource behind,
-// and a half cache reads as a complete one to every consumer. A fingerprint
-// match over half a cache would finish `ready` having rebuilt nothing. The
-// check is possible in exactly the place the skip is, because both need the
-// same recorded structure.
+// Every condition must hold, and they are ordered so the reason an operator
+// reads is the most informative one that applies. None is a nice-to-have: each
+// is a way the index can be wrong while the structure is right — a model that
+// has moved, a vector store that lost points, a cache that holds less than the
+// index was built from.
 func Decide(in DecisionInputs) Decision {
 	if in.Forced {
 		return Decision{Reason: ReasonForced}
@@ -408,13 +319,11 @@ func Decide(in DecisionInputs) Decision {
 	if in.Stored == nil || in.Stored.Fingerprint.Empty() {
 		return Decision{Reason: ReasonNoBaseline}
 	}
-	// A source that now reports nothing is far more likely to be unreachable,
-	// or to have had its grants changed, than to have had every table dropped.
-	// Rebuilding is right either way — and discovery then fails with its own
-	// "no tables discovered — check datasets and warehouse permissions", which
-	// is the message an operator can act on. Recording it as a structural
-	// change is what must not happen: a delta saying every table was removed
-	// is a false statement that a human would later be asked to review.
+	// A source reporting nothing is far likelier to be unreachable, or to have
+	// had its grants changed, than to have had every table dropped. Rebuilding
+	// is right either way; recording it as a structural change is what must
+	// not happen, since a delta saying every table was removed is a false
+	// statement a human would later be asked to review.
 	if in.Current.Empty() {
 		return Decision{Reason: ReasonNoStructure}
 	}
@@ -430,51 +339,34 @@ func Decide(in DecisionInputs) Decision {
 	if in.Stored.EmbeddingModel != in.EmbeddingModel {
 		return Decision{Reason: ReasonEmbeddingModelChanged}
 	}
-	// An embedding identity that cannot be established is not a match either,
-	// for the same reason an unknown credential is not: a deployment whose
-	// vector width is only known by probing can be repointed at a model of a
-	// different width with every label unchanged, and a reused index keeps the
-	// collection it has.
+	// An identity that cannot be established is not a match: a deployment
+	// whose vector width is only known by probing can be repointed at a model
+	// of a different width with every label unchanged, and a reused index
+	// keeps the collection it has.
 	if in.EmbeddingModel == "" {
 		return Decision{Reason: ReasonEmbeddingModelUnknown}
 	}
-	// A credential swap can leave every table and column visible while changing
-	// which ROWS the identity may read, and a cached table carries sample rows
-	// that reach the model. Reusing the index across one would go on serving
-	// rows collected under the previous identity.
-	//
-	// Compared whenever they DIFFER, including when one side is empty: an empty
-	// fingerprint is a fact rather than a gap, since the structure and the
-	// fingerprint are written by the same save. So a datasource moving from
-	// ambient credentials to an explicit service account is a change.
+	// A credential swap can leave every table and column visible while
+	// changing which ROWS the identity may read, and a cached table carries
+	// sample rows that reach the model. Compared whenever they differ,
+	// including when one side is empty: both are written by the same save, so
+	// moving from ambient credentials to a service account is a change.
 	if in.Stored.CredentialFingerprint != in.CredentialFingerprint {
 		return Decision{Reason: ReasonCredentialChanged}
 	}
-	// But two UNKNOWN identities are not the same identity, and must not be
-	// treated as one.
-	//
-	// A datasource on ambient credentials — BigQuery on a workload identity,
-	// which is an ordinary production shape — fingerprints as empty every time.
-	// Repointing the agent's service account at one with the same visible
-	// tables and narrower ROW access therefore leaves both sides empty, and
-	// reuse would go on serving samples the previous principal collected and the
-	// current one may not read. Nothing in the datasource's configuration moves
-	// either, so no other check sees it.
-	//
-	// Declining is the safe answer and is not new strictness: before this
-	// mechanism every re-index rebuilt, so such a change was always picked up.
-	// Reuse for this class costs that, which is a worse trade than losing the
-	// saving. The cost is real — such a datasource never reuses its index — and
-	// closing it properly means resolving who the ambient principal actually is
-	// (the cloud's own identity endpoint), which is a larger change than this.
+	// Two unknown identities are not the same identity. A datasource on
+	// ambient credentials fingerprints as empty every time, so repointing the
+	// agent at a principal with the same visible tables and narrower row
+	// access leaves both sides empty and no other check sees it. The cost is
+	// real — such a datasource never reuses its index — and closing it means
+	// asking the cloud who the principal is, which is #685.
 	if in.CredentialFingerprint == "" {
 		return Decision{Reason: ReasonCredentialUnknown}
 	}
-	// The index must hold what it held when it was built — not merely
-	// something. A record written before the count existed carries 0, and is
-	// held to the old bar of "not empty" rather than being rebuilt for a
-	// comparison that was never possible; the next successful run records a
-	// count and every run after that compares it.
+	// The index must hold what it held when built, not merely something. A
+	// record written before the count existed carries 0 and is held to the old
+	// bar of "not empty" rather than rebuilt over a comparison that was never
+	// possible.
 	switch {
 	case in.PointCount == 0:
 		return Decision{Reason: ReasonNoPoints}
@@ -487,16 +379,13 @@ func Decide(in DecisionInputs) Decision {
 	return Decision{Skip: true, Reason: ReasonUnchanged}
 }
 
-// decideCache runs the partial-cache check, returning (decision, false) when
-// the cache is not what the recorded structure describes.
+// decideCache returns (decision, false) when the cache is not what the
+// recorded structure describes.
 //
-// An EMPTY cache and a PARTIAL one are reported differently on purpose. Three
-// ordinary things empty a datasource's cache — the Clear schema cache action, a
-// table-scope change, and the idle retention reclaiming an unused project — and
-// all three are followed by exactly the rebuild this returns. A partial cache
-// is the one that should never happen, and conflating them would bury it under
-// the three routine cases, in a log line whose whole purpose is to leave a
-// trace of a reap that split a datasource.
+// Empty and partial are reported differently on purpose: three ordinary
+// actions empty a cache and all three are followed by exactly this rebuild,
+// while a partial cache should never happen. Conflating them would bury the
+// one that matters under the routine cases.
 func decideCache(in DecisionInputs) (Decision, bool) {
 	if in.CatalogShaped {
 		// One document holds the whole catalog, so it is either there or it is
@@ -507,20 +396,12 @@ func decideCache(in DecisionInputs) (Decision, bool) {
 		return Decision{}, true
 	}
 
-	// What the cache should hold: every table the recorded structure names.
-	//
-	// There is no allowance for tables the last index could not describe or
-	// could not reach, and that is deliberate — it was the other way round
-	// until review found what the allowance cost. A table missing from the
-	// index because a read timed out or a description failed looks identical,
-	// one run later, to one that is permanently unreadable; recording an
-	// allowance for it made a TRANSIENT failure permanent, because every later
-	// run then reported "unchanged" while that table stayed unsearchable.
-	//
-	// So a run that did not cover the whole structure records no baseline at
-	// all (see SchemaIndexer.recordStructure). Such a datasource never reuses
-	// its index — which is what it did before any of this existed, and the
-	// re-index is how its missing tables get another attempt.
+	// Every table the recorded structure names, with no allowance for ones the
+	// last index could not reach. An allowance was tried and made a TRANSIENT
+	// failure permanent: one run later, a table missed because a read timed
+	// out is indistinguishable from one that is permanently unreadable. A run
+	// that did not cover the whole structure records no baseline instead (see
+	// SchemaIndexer.recordStructure).
 	expected := in.Stored.Fingerprint.Keys()
 
 	if len(in.CachedKeys) == 0 {
@@ -533,11 +414,11 @@ func decideCache(in DecisionInputs) (Decision, bool) {
 			missing = append(missing, key)
 		}
 	}
-	// Extra rows are a divergence too: the cache would be describing tables the
-	// recorded structure does not name. It should not be reachable — a save
-	// replaces a datasource's rows wholesale — but "the cache is not what the
-	// fingerprint describes" is the condition, and answering it in one
-	// direction only would let the unreachable case through silently.
+	// Extra rows diverge too: the cache would describe tables the structure
+	// does not name. Unreachable, since a save replaces a datasource's rows
+	// wholesale — but the condition is "the cache is not what the fingerprint
+	// describes", and answering it in one direction only would let the
+	// unreachable case through silently.
 	extra := len(in.CachedKeys) - (len(expected) - len(missing))
 
 	if len(missing) > 0 || extra != 0 {
@@ -555,12 +436,10 @@ func decideCache(in DecisionInputs) (Decision, bool) {
 	return Decision{}, true
 }
 
-// StructureRead is a source's structure as read: the tables with their
-// columns, and how they were read.
-//
-// The columns are kept, not just their hashes, because a comparison that finds
-// a difference has to be able to say WHAT differs — and the stored record holds
-// hashes only, by design. They live no longer than the run.
+// StructureRead is a source's structure as read. The columns are kept rather
+// than just their hashes because a comparison that finds a difference has to
+// say what differs, and the stored record holds hashes only. They live no
+// longer than the run.
 type StructureRead struct {
 	Tables []TableStructure
 	Source string

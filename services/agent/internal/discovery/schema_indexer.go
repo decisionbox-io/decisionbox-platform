@@ -147,20 +147,17 @@ type IndexOptions struct {
 	DomainBlurb     string   // optional: 1-2 sentence project-pack context for grounding
 	Keywords        []string // optional: domain-pack keywords stored on every table
 
-	// EmbeddingIdentity is what the run compares against the identity that
-	// produced the index's vectors, and records when it builds them.
+	// EmbeddingIdentity is compared against the identity that produced the
+	// index's vectors.
 	//
-	// Supplied by the caller rather than read from Embedder.ModelName(),
-	// because a model NAME does not identify a deployment: Azure OpenAI returns
-	// the model while its requests target a configured endpoint and deployment,
-	// and a gateway alias can serve a different model under the same label.
-	// Switching deployments on an unchanged label would otherwise keep vectors
-	// the previous one produced — and because a reused run does not call
-	// EnsureCollection, a deployment of a different width would not even be
-	// caught: the collection keeps its old dimension and search fails at query
-	// time. Empty falls back to the model name, which is what a caller that has
-	// not been taught this gets, which EmbeddingIdentityKnown tells apart from a
-	// caller that supplies one and cannot establish it.
+	// From the caller rather than Embedder.ModelName(), because a model NAME
+	// does not identify a deployment: Azure OpenAI returns the model while
+	// requests target a configured endpoint, and a gateway alias can serve a
+	// different model under the same label. A reused run does not call
+	// EnsureCollection, so a deployment of a different width would keep the
+	// old dimension and fail at query time. Empty falls back to the model
+	// name, which EmbeddingIdentityKnown tells apart from a caller that
+	// supplies one and cannot establish it.
 	EmbeddingIdentity string
 	// EmbeddingIdentityKnown says the caller supplies EmbeddingIdentity, so an
 	// empty value is "cannot be established" rather than "not supplied". An
@@ -562,18 +559,11 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 	for key := range schemas {
 		cached[key] = struct{}{}
 	}
-	// Whether this index holds every table discovery described. It does not
-	// when a description failed: the generator has a failure budget, so the
-	// build succeeds with those tables cached but absent from the vector store
-	// — unsearchable. They are in the cache, so the completeness check cannot
-	// see them, and a baseline recorded over them would let every later run
-	// skip while they stayed missing. Before this mechanism existed, an
-	// ordinary re-index retried them.
 	// Certified only when the index holds every table discovery described, the
-	// cache now holds what it was built from, AND the source's business
-	// definitions reached the index beside them — a definitions failure is
-	// invisible to every comparison the next run makes, so a baseline recorded
-	// over one would make it permanent.
+	// cache holds what it was built from, and the definitions reached the
+	// index beside them. A description can fail without failing the build (the
+	// generator has a failure budget), leaving a table cached but unsearchable
+	// — and the completeness check compares the cache, so it cannot see that.
 	si.recordStructure(ctx, opts, pass, cached, len(items) == len(schemas) && cacheSaved && definitionsComplete)
 
 	embeddingDur := time.Since(embedStart)
@@ -604,9 +594,8 @@ func (si *SchemaIndexer) BuildIndex(ctx context.Context, opts IndexOptions) (*St
 }
 
 // phaseDurations adds the structural read to a run's phase durations, when it
-// took one. Reported separately so the cost of DECIDING is visible beside the
-// cost of the rebuild it was weighed against — which is the number anybody
-// asking whether this mechanism pays for itself wants to see.
+// took one. Reported separately so the cost of deciding is visible beside the
+// cost of the rebuild it was weighed against.
 func phaseDurations(fingerprint time.Duration, phases map[string]time.Duration) map[string]time.Duration {
 	if fingerprint > 0 {
 		phases[models.SchemaIndexPhaseStructureFingerprint] = fingerprint
@@ -615,29 +604,22 @@ func phaseDurations(fingerprint time.Duration, phases map[string]time.Duration) 
 }
 
 // indexDefinitions embeds and upserts the source's business definitions beside
-// its tables. A definition reading a table that is not indexed — scoped out of
-// the project, or not listed — is left out, and the ones kept carry the refs of
-// the tables they read so search admits them only while those tables are
-// admitted (see SearchAdmits). indexed maps a table, by dataset and the name
-// the source gives it, to its indexed ref. Returns how many were indexed, and
-// whether the index now holds every definition the source offers.
+// its tables, dropping any that read a table which is not indexed. The ones
+// kept carry the refs of the tables they read, so search admits them only
+// while those tables are admitted (see SearchAdmits). Returns how many were
+// indexed, and whether the index now holds every definition the source offers.
 //
-// Best-effort for the RUN. The tables are the index and the definitions enrich
-// it: a failure to read or store them is logged and the build carries on,
-// because failing it would leave the datasource "not ready" over context it can
-// do without.
+// Best-effort for the RUN: a failure is logged and the build carries on,
+// because failing it would leave the datasource "not ready" over context it
+// can do without.
 //
-// But not best-effort for the BASELINE, which is why the second return value
-// exists. A failure here leaves the definitions out of the index while
-// everything the skip decision compares — tables, columns, credential, models,
-// and the point count, which is read back from an index that does not hold them
-// — matches what a complete run would have left. A baseline recorded over that
-// makes every later ordinary re-index answer "no change" and never ask for the
-// definitions again, so a failure that used to cost one run's definitions costs
-// them until someone forces a rebuild. That is the transient-failure-made-
-// permanent case the table path already guards against; this is the same guard
-// for the definitions beside them. Absence is not failure: a source with no
-// definitions, or none whose tables are all indexed, is complete.
+// Not best-effort for the BASELINE, which is what the second return value is
+// for. A failure here is invisible to every comparison the next run makes —
+// the tables, credential, models and cached keys all match, and the point
+// count is read back from an index that does not hold the definitions either
+// — so a baseline recorded over it would make every later run answer "no
+// change" and never ask for them again. Absence is not failure: a source with
+// no definitions, or none whose tables are all indexed, is complete.
 func (si *SchemaIndexer) indexDefinitions(ctx context.Context, opts IndexOptions, indexed map[gowarehouse.TableRef]string) (int, bool) {
 	if si.Definitions == nil {
 		return 0, true
@@ -789,15 +771,14 @@ func indexableCatalogItems(items []gowarehouse.CatalogItem) (kept []gowarehouse.
 // saveCatalogCache records what this run indexed, so consumers can tell a live
 // catalog item from one left behind by a datasource that has since changed.
 //
-// Best-effort: a failure leaves a usable index that consumers treat as
-// unindexed until the next run, which is the safe direction. It takes the whole
-// catalog as well as the indexed subset because the dimensions are a judgement
-// over both — see dimensionRefs.
-// Returns whether the cache now HOLDS what was indexed, which the caller needs
-// in order to decide whether this index may be recorded as reusable. The save
-// clears the previous row before writing the new one, so a failure can leave
-// the OLD refs and dimensions standing — and a later run checking only that
-// SOME refs exist would reuse that mismatched catalog indefinitely.
+// It takes the whole catalog as well as the indexed subset because the
+// dimensions are a judgement over both — see dimensionRefs.
+//
+// Returns whether the cache now holds what was indexed, which decides whether
+// this index may be recorded as reusable: the save clears the previous row
+// before writing, so a failure can leave the OLD refs standing, and a later
+// run checking only that SOME refs exist would reuse that mismatched catalog
+// indefinitely.
 func (si *SchemaIndexer) saveCatalogCache(ctx context.Context, projectID string, catalog, indexed []gowarehouse.CatalogItem) bool {
 	cc, ok := si.Cache.(CatalogCache)
 	if !ok || si.WarehouseHash == "" {
@@ -992,16 +973,11 @@ func (si *SchemaIndexer) buildCatalogIndex(ctx context.Context, opts IndexOption
 	// findable, so writing it first and then failing to upsert would advertise
 	// an index that is not there.
 	//
-	// A failure FAILS the run, for the reason the table path fails: the save
-	// clears the previous entry before writing the new one, so a failure in the
-	// clear leaves the PREVIOUS catalog's refs standing — under the same
-	// configuration hash, beside points that have just been replaced. A
-	// consumer would then read an item this source no longer offers as current,
-	// or reject one it does. (A failure after the clear leaves no entry at all,
-	// which reads as unindexed and is the safe direction — but nothing here can
-	// tell the two apart, and only one of them is safe.) Re-indexing no longer
-	// empties the cache up front, so there is no longer a wipe making this
-	// harmless.
+	// A failure FAILS the run, as on the table path: the save clears the
+	// previous entry before writing, so failing in the clear leaves the OLD
+	// refs standing under the same configuration hash beside points that have
+	// just been replaced. Failing AFTER the clear leaves no entry, which reads
+	// as unindexed and is safe — but nothing here can tell the two apart.
 	if !si.saveCatalogCache(ctx, opts.ProjectID, items, indexable) {
 		msg := "could not replace this datasource's cached catalog, so the previous one may still be standing beside an index that has been replaced"
 		si.recordErr(ctx, opts.ProjectID, msg)
@@ -1117,18 +1093,13 @@ func (si *SchemaIndexer) catalogDecision(ctx context.Context, opts IndexOptions,
 // errors degrade to a fresh discovery (logged + continue) and Save
 // errors don't fail the run (the next run just rediscovers).
 //
-// allowCache is false whenever a structural comparison is in play, and that is
-// the whole of the interaction between the two mechanisms. The cache may only
-// stand in for a fresh read when something has established that the source's
-// structure has not moved — and when something has established that, this run
-// is skipping entirely rather than rebuilding from the cache. So on the rebuild
-// path the warehouse is re-read, which is what a rebuild means.
-//
-// Without that rule the cache would quietly become the default answer on every
-// Re-index: the destructive cache wipe that used to precede the run is what
-// made this path unreachable except on a crash recovery, and a run that
-// answered from the cache would rebuild descriptions and vectors from a
-// catalogue it never re-read.
+// allowCache is false whenever a structural comparison is in play, which is
+// the whole of the interaction between the two mechanisms: a run that has
+// established the structure has not moved is skipping entirely, so on the
+// rebuild path the warehouse is re-read — which is what a rebuild means.
+// Without the rule the cache would become the default answer on every
+// Re-index, rebuilding descriptions and vectors from a catalogue never
+// re-read.
 //
 // Extracted as its own method so it can be unit-tested without a live
 // Qdrant — the rest of BuildIndex needs a real *schema_retrieve.Retriever.
@@ -1167,21 +1138,12 @@ func (si *SchemaIndexer) resolveSchemas(ctx context.Context, opts IndexOptions, 
 	if err != nil {
 		return nil, false, false, err
 	}
-	// A rebuild that cannot replace the cache FAILS. It used to be
-	// best-effort — "the index is built from the schemas in hand and the next
-	// run rediscovers" — and that was safe only because the re-index wiped the
-	// cache before the run: a failed save then left NO rows.
-	//
-	// It no longer wipes, so a failed save leaves the PREVIOUS rows in place,
-	// and the save clears them before writing. Finishing the run would publish
-	// fresh vectors over stale samples under an unchanged configuration hash,
-	// which the cache's readers serve immediately — so a credential replaced
-	// with a more restricted one would go on handing the model rows the new one
-	// may not read, with the project reporting ready. Declining to certify the
-	// index is not enough: that only stops a FUTURE run reusing it.
-	//
-	// Failing is the restoration of the property the wipe used to provide, not
-	// a new strictness. The next re-index rediscovers from nothing.
+	// A rebuild that cannot replace the cache FAILS. Best-effort was safe only
+	// while the re-index wiped the cache first, so a failed save left no rows.
+	// It no longer wipes: a failed save leaves the PREVIOUS rows under an
+	// unchanged configuration hash, beside fresh vectors, and the cache's
+	// readers serve those stale samples immediately. Declining to certify the
+	// index only stops a FUTURE run reusing it.
 	if cacheActive && len(discovered) > 0 {
 		if err := si.Cache.Save(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash, discovered); err != nil {
 			return nil, false, false, fmt.Errorf(
@@ -1306,18 +1268,13 @@ func (si *SchemaIndexer) structureDecision(ctx context.Context, opts IndexOption
 		return structurePass{Decision: Decision{Reason: ReasonNoStructure}, Duration: time.Since(start)}
 	}
 
-	// A forced rebuild reads the structure but does NOT compare it. The
-	// operator has said to rebuild regardless, so the comparison is not wanted
-	// — but the READ is, because the rebuild has to record what it built from.
-	//
-	// It used to skip the read too, to save a table-by-table walk on a source
-	// with no bulk capability. That was the wrong trade twice over: the run is
-	// about to pay for a full discovery with samples and an LLM pass, against
-	// which one metadata read is a rounding error — and without it the forced
-	// rebuild left the PREVIOUS record standing, describing an index that no
-	// longer exists. A warehouse that moved, was force-rebuilt, and later
-	// returned to its earlier shape would then match that stale record and skip
-	// over an index built from something else.
+	// A forced rebuild reads the structure but does not compare it: the
+	// operator asked to rebuild regardless, but the rebuild still has to
+	// record what it built from. Skipping the read left the PREVIOUS record
+	// standing over an index that no longer exists, so a warehouse that moved,
+	// was force-rebuilt and later returned to its earlier shape would match
+	// that stale record. One metadata read is a rounding error against the
+	// discovery and LLM pass this run is about to pay for.
 	if si.Force {
 		applog.WithField("warehouse_id", si.WarehouseID).
 			Info("schema_indexer: rebuild forced; the structure is read to record it, not to compare it")
@@ -1427,47 +1384,27 @@ func (si *SchemaIndexer) previousColumns(ctx context.Context, opts IndexOptions,
 	return previous
 }
 
-// beforeRebuild retires the previous structure record, then runs the caller's
-// pre-rebuild hook — recording a failure of either on the run's progress so the
-// dashboard reports it rather than only the exit code.
+// beforeRebuild retires the previous structure record, writes the change it
+// found, then runs the caller's pre-rebuild hook. A failure of any of them is
+// recorded on the run's progress, so the dashboard reports it rather than only
+// the exit code.
 //
-// # Why the record goes first
+// The record is retired FIRST because the replacement it describes is not
+// atomic: discovery rewrites the cached schemas, and the descriptions and
+// vectors follow minutes later. A run interrupted in that window leaves a
+// record vouching for an index that is gone over a cache that has been
+// replaced — and that combination reads as healthy, so the next run reuses
+// over sample rows the interrupted run read. Retiring first makes the
+// invariant unconditional: a baseline exists only when a completed run
+// vouched for it. A delete that fails fails the run, before anything has been
+// mutated, since the alternative is the state this prevents.
 //
-// It describes the cache and the index this rebuild is about to replace, and
-// the replacement is not atomic: discovery rewrites the cached schemas, and the
-// descriptions and vectors follow minutes or hours later. A run interrupted in
-// that window — an evicted pod, an OOM — leaves a record vouching for an index
-// that is gone and a cache that has been replaced.
-//
-// That combination reads as healthy. The structure matches, the previous run's
-// points are all still there, and the cache is complete, so the next run
-// reuses — over sample rows the interrupted run read, which is the one thing
-// the record exists to rule out. Enough for a leak: a credential swapped for a
-// wider one, a run killed mid-rebuild, the credential swapped back, and every
-// check passes while the cache holds rows the restored credential may not read.
-//
-// Retiring it first costs one delete and makes the invariant unconditional: a
-// baseline exists only when a completed run vouched for it. Nothing is lost by
-// going early — everything the change record needs was read when the decision
-// was taken and is carried in memory.
-//
-// A delete that fails FAILS the run, before anything has been mutated. The
-// alternative is to rebuild with the stale record standing, which is the state
-// this exists to prevent.
-//
-// # Why the change record is written here too
-//
-// A detected change is a fact about the WAREHOUSE, not about the rebuild it
-// triggered, and the rebuild can fail: a dataset that will not list, a model
-// that will not answer, an embedding endpoint that is down. Written at the end
-// of a successful run, the fact was lost whenever the run did not reach the
-// end — and since the baseline has just been retired, the retry compares
-// nothing and records nothing either, so the history was permanently missing
-// the entry explaining why the warehouse looks different.
-//
-// After the retirement rather than before it, so the two cannot combine into a
-// duplicate: a retirement that fails stops the run with the baseline intact,
-// and the retry then detects the same change and records it exactly once.
+// The change record is written here, not at the end, because a detected change
+// is a fact about the WAREHOUSE and the rebuild can still fail. Written at the
+// end it was lost whenever the run did not reach one — and with the baseline
+// already retired the retry compares nothing, so the history lost the entry
+// permanently. After the retirement rather than before, so a retirement that
+// fails leaves the baseline intact and the retry records the change once.
 func (si *SchemaIndexer) beforeRebuild(ctx context.Context, opts IndexOptions, pass structurePass) error {
 	if si.Fingerprints != nil && si.WarehouseHash != "" {
 		if err := si.Fingerprints.Clear(ctx, opts.ProjectID, si.WarehouseID, si.WarehouseHash); err != nil {
@@ -1528,21 +1465,16 @@ func (si *SchemaIndexer) logDecision(d Decision, in DecisionInputs, took time.Du
 	}
 }
 
-// reuseIndex finishes a run that found nothing to rebuild.
+// reuseIndex finishes a run that found nothing to rebuild. Four things happen,
+// and each is about reporting what the run did rather than bookkeeping:
 //
-// Four things happen, and each is part of being honest about what the run did
-// rather than bookkeeping:
-//
-//   - the retention slides, because this run NEEDED the cached schemas: it
-//     answered from them instead of rebuilding, and a run that reuses a cache
-//     is a use of it;
-//   - validated_at is refreshed, which records that the structure was checked
-//     and still matched, without moving computed_at (the structure has not been
-//     re-read, it has been re-confirmed);
-//   - the progress counters are completed, because a run that finishes with the
-//     bar at 0 of N reads as a stalled index rather than a finished one; and
-//   - the stats say reused, with the kept point count as the objects indexed —
-//     they ARE indexed, this run simply did not put them there.
+//   - the retention slides, because this run answered from the cached schemas
+//     and a run that reuses a cache is a use of it;
+//   - validated_at is refreshed without moving computed_at: the structure was
+//     re-confirmed, not re-read;
+//   - the progress counters complete, since a bar left at 0 of N reads as a
+//     stalled index rather than a finished one;
+//   - the stats say reused, with the kept point count as the objects indexed.
 func (si *SchemaIndexer) reuseIndex(ctx context.Context, opts IndexOptions, pass structurePass, start time.Time) *Stats {
 	d, points, fingerprintDur := pass.Decision, pass.Objects, pass.Duration
 	TouchCache(ctx, si.Cache, opts.ProjectID, si.WarehouseID, si.WarehouseHash)
@@ -1579,53 +1511,28 @@ func (si *SchemaIndexer) reuseIndex(ctx context.Context, opts IndexOptions, pass
 	}
 }
 
-// recordStructure writes what this run built its index from, and — when a
-// recorded structure was there to compare against and had moved — appends the
-// change it found.
+// recordStructure writes what this run built its index from.
 //
 // Called only on success, so a stored structure always describes an index that
-// EXISTS. A run that died mid-rebuild leaves the previous record standing, and
-// the next run's point count is what catches that the index it describes is
-// gone.
-//
-// What gets stored is the structure AS READ, including tables the rebuild could
-// not describe, with those tables listed separately. Storing only what was
-// described would make the next read — which sees them — report a change that
-// no rebuild can resolve, forever.
-//
-// Best-effort throughout: a failure here costs the NEXT run its comparison,
-// which makes it rebuild. That is the direction to fail in.
+// exists. Best-effort: a failure here costs the next run its comparison, which
+// makes it rebuild — the direction to fail in.
 func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions, pass structurePass, indexed map[string]struct{}, complete bool) {
 	read := pass.Read
 	if si.Fingerprints == nil || si.WarehouseHash == "" {
 		return
 	}
 
-	// A run that rebuilt but cannot vouch for what it built leaves NO record,
-	// rather than leaving the previous one standing — which would describe an
-	// index this run replaced, so a later run whose warehouse happened to match
-	// it would skip over the wrong index entirely.
+	// A run that cannot vouch for what it built leaves NO record. Three ways
+	// that happens — the structure could not be read, discovery could not read
+	// some of the tables it names, or a description failed so the index is
+	// missing tables that ARE in the cache and so invisible to the
+	// completeness check.
 	//
-	// Three ways a run cannot vouch for its index, and they all fail the same
-	// way, so they get the same answer:
-	//
-	//   - The structure could not be read, so there is nothing to record.
-	//   - Discovery could not read some of the tables the structure names (a
-	//     per-table timeout, a dataset that would not list), so they are not in
-	//     the cache.
-	//   - A description failed, so the index is missing tables that ARE in the
-	//     cache — invisible to the completeness check, which compares the cache.
-	//
-	// The second and third were handled with an allowance at first: the record
-	// listed the tables it had missed, and the check excused them. That is what
-	// review found the cost of — one run later, a table missed because a read
-	// timed out is indistinguishable from one that is permanently unreadable,
-	// so the allowance made a TRANSIENT failure permanent. Every later run
-	// reported "unchanged" while that table stayed unsearchable.
-	//
-	// No record is the honest answer to all three. Such a datasource never
-	// reuses its index, which is exactly what it did before any of this existed,
-	// and the re-index is how its missing tables get another attempt.
+	// The last two were first handled with an allowance: the record listed the
+	// tables it had missed and the check excused them. That made a TRANSIENT
+	// failure permanent, because one run later a table missed to a timeout is
+	// indistinguishable from one permanently unreadable, and every later run
+	// reported "unchanged" while it stayed unsearchable.
 	missing := missingFromIndex(read, indexed)
 	if pass.Current.Empty() || !complete || len(missing) > 0 {
 		why := "the structure could not be read"
@@ -1670,17 +1577,14 @@ func (si *SchemaIndexer) recordStructure(ctx context.Context, opts IndexOptions,
 // indexedPointCount reads back how many points this datasource's index holds,
 // after it has been written.
 //
-// Recorded so a later run can tell a complete index from a partial one. "More
-// than none" is not "complete": the schema editor deletes a table's vector
-// before its cache row, so a failure between the two leaves every expected
-// cache key in place and that table unsearchable, and a non-zero check passes
-// for as long as any other point survives.
+// Recorded so a later run can tell a complete index from a partial one — see
+// Baseline.Points for why a non-zero check is not enough.
 //
-// Read back rather than counted from what was upserted, because the two can
-// differ — business definitions are upserted separately and best-effort, and
-// what matters is what the store actually holds. A failure answers 0, which a
-// later comparison reads as "not recorded" and falls back to the weaker check
-// rather than rebuilding forever.
+// Read back rather than counted from what was upserted: the two can differ,
+// since business definitions are upserted separately, and what matters is what
+// the store holds. A failure answers 0, which a later comparison reads as "not
+// recorded" and falls back to the weaker check rather than rebuilding
+// forever.
 func (si *SchemaIndexer) indexedPointCount(ctx context.Context, opts IndexOptions) uint64 {
 	count, err := si.Retriever.CountWarehousePoints(ctx, opts.ProjectID, si.WarehouseID)
 	if err != nil {

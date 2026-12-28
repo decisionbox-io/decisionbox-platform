@@ -206,17 +206,14 @@ func (r *Retriever) DeleteWarehousePoints(ctx context.Context, projectID, wareho
 	return nil
 }
 
-// DeleteUnknownWarehousePoints removes the points of datasources the project no
-// longer has, keeping those of every id in keep.
+// DeleteUnknownWarehousePoints removes the points of datasources the project
+// no longer has, keeping those of every id in keep.
 //
-// The collection is shared by a project's datasources and the per-datasource
-// delete only ever targets a datasource the run visited — so a datasource that
-// is removed from a project leaves its points behind, searchable, because
-// nothing visits it again. Search already discards hits it cannot place
-// (ask-serve treats the cached schema as the authority), but it discards them
-// AFTER the top-K cut: an orphan that ranks well takes a slot and is then
-// dropped, so a question can come back with fewer results, or none, over an
-// index that is otherwise healthy.
+// The collection is shared, and the per-datasource delete only targets a
+// datasource the run visited, so a removed one leaves its points behind and
+// searchable. Search discards hits it cannot place only AFTER the top-K cut,
+// so a well-ranking orphan takes a slot and is then dropped — leaving a
+// question short of results over an index that is otherwise healthy.
 //
 // Dropping the whole collection used to hide this — every re-index did, so the
 // orphans never survived one. A re-index that keeps an unchanged index cannot

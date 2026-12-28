@@ -400,19 +400,13 @@ func applyOAuthAppRegistration(ctx context.Context, secretProvider gosecrets.Pro
 }
 
 // warehouseCredentialKey resolves which secret slot a datasource's credential
-// lives in, and reports whether the datasource NAMED one.
+// lives in, and reports whether the datasource named one.
 //
-// Derived from the datasource id unless the datasource names a shared slot —
-// which is how a credential obtained once can be used by several datasources,
-// since a derived key belongs to exactly one. A named slot is composed with
-// THIS datasource's provider, so a reference can only ever address a credential
-// obtained for it; a datasource naming another provider's slot gets a key that
-// cannot exist, which is refused rather than handed a credential it was not
-// issued.
-//
-// Extracted so the index run can fingerprint the credential it is about to use
-// without a second, drifting copy of this derivation. Getting it wrong there
-// would be quiet: a fingerprint of the wrong slot would compare equal forever.
+// Derived from the datasource id unless the datasource names a shared slot,
+// which is how one credential serves several datasources. A named slot is
+// composed with THIS datasource's provider, so a datasource naming another
+// provider's slot gets a key that cannot exist rather than a credential it
+// was not issued.
 func warehouseCredentialKey(wh models.WarehouseConfig) (key, sharedRef string, err error) {
 	key = gowarehouse.CredentialsKey(wh.ID)
 	sharedRef = strings.TrimSpace(wh.Config[gowarehouse.CredentialRefKey])
@@ -426,33 +420,27 @@ func warehouseCredentialKey(wh models.WarehouseConfig) (key, sharedRef string, e
 	return shared, sharedRef, nil
 }
 
-// initWarehouseProvider builds a datasource's provider.
-//
-// Callers that must know WHICH credential it was built with use
-// initWarehouseProviderWithCredential instead; this one is the plain form every
-// other caller wants — and it never pays for the identity, which is deliberately
-// expensive to compute.
+// initWarehouseProvider builds a datasource's provider, without paying for
+// the credential identity — see initWarehouseProviderWithCredential for the
+// form that returns one.
 func initWarehouseProvider(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, error) {
 	provider, _, err := initWarehouseProviderWithCredential(ctx, project, warehouseID, secretProvider, projectID)
 	return provider, err
 }
 
-// initWarehouseProviderWithCredential builds the provider and returns a way to
-// ask for a fingerprint of the credential it was actually built with — a
-// one-way function of it, never the credential.
+// initWarehouseProviderWithCredential builds the provider and returns a way
+// to ask for a fingerprint of the credential it was actually built with.
 //
-// A second, independent read of the secret is NOT equivalent, and the
-// difference is the wrong way round: a credential rotating between the two
-// reads would have the index collect its sample rows under the OLD identity
-// while recording the NEW identity's fingerprint. Every later run would then
-// compare equal and go on reusing rows the current, more restricted credential
-// was never authorised to read — the exact failure the fingerprint exists to
-// prevent, introduced by the way it was taken.
+// Of the credential this provider holds, not of a second read of the secret:
+// one rotating between the two reads would have the index collect its samples
+// under the OLD identity while recording the NEW one's fingerprint, so every
+// later run would compare equal over rows the current credential may not
+// read.
 //
-// Returned as a function and not a value because computing it is deliberately
-// slow (see credentialFingerprint) and almost no caller wants it: a provider is
-// built for every Ask turn, and only an index run records an identity. Always
-// non-nil; it answers "" when there is no identity to establish.
+// A function rather than a value because computing it is deliberately slow
+// (see credentialFingerprint) and only an index run wants it, while a provider
+// is built for every Ask turn. Always non-nil; answers "" when there is no
+// identity to establish.
 func initWarehouseProviderWithCredential(ctx context.Context, project *models.Project, warehouseID string, secretProvider gosecrets.Provider, projectID string) (gowarehouse.Provider, func() string, error) {
 	wh, ok := project.WarehouseByID(warehouseID)
 	if !ok || wh.Provider == "" {
@@ -530,23 +518,15 @@ func initWarehouseProviderWithCredential(ctx context.Context, project *models.Pr
 		"datasets":     datasets,
 	}).Info("Warehouse provider initialized")
 
-	// Fingerprinted from the value this provider was built with, so the
-	// identity recorded alongside an index is the one that collected its
-	// samples. Hashed, never carried: a credential is a secret and this value
-	// is stored and logged.
+	// Only when the provider actually AUTHENTICATES with the stored
+	// credential. Switching a datasource to an ambient method leaves the
+	// previous method's secret in the store — the config panel replaces and
+	// never deletes — so hashing it would record an identity that cannot move
+	// when the real one does, and re-pointing the deployment at a different
+	// principal would leave every later comparison equal.
 	//
-	// Only when the provider actually authenticates with it. A stored
-	// credential is not evidence of anything on its own: switching a datasource
-	// to an ambient method — BigQuery to ADC, Redshift to an instance role —
-	// leaves the previous method's secret in the store, because the config
-	// panel writes a replacement and never deletes. Hashing it would record an
-	// identity that CANNOT move when the real one does, so re-pointing the
-	// deployment at a different principal would leave every later comparison
-	// equal, and the index's sample rows would go on being served as if they
-	// had been read as the new one.
-	//
-	// Empty means "cannot be established", which is a refusal to reuse rather
-	// than a match — see discovery.Decide.
+	// Empty means "cannot be established", which declines reuse rather than
+	// matching — see discovery.Decide.
 	cred := whCfg["credentials_json"]
 	identity := func() string {
 		if cred == "" || !gowarehouse.CredentialEstablishesIdentity(wh.Provider, whCfg) {
@@ -557,41 +537,28 @@ func initWarehouseProviderWithCredential(ctx context.Context, project *models.Pr
 	return provider, identity, nil
 }
 
-// credentialFingerprint is the value recorded alongside an index to say which
-// credential its sample rows were read under.
+// credentialFingerprint says which credential an index's sample rows were
+// read under. A password hash, not a digest.
 //
-// # Why this is not a SHA-256 of the credential
+// It was a SHA-256, and that put a password verifier in MongoDB: for the
+// password auth methods the stored credential IS the password, a deployment
+// using a provider-backed secret store deliberately keeps those out of
+// MongoDB, and a plain unsalted digest hands anyone with a dump a
+// wordlist-speed offline check plus a way to see which projects share one.
 //
-// It was, and that put a password verifier in MongoDB. For the password auth
-// methods — PostgreSQL, SQL Server, Snowflake and others — the stored
-// credential IS the password, and a deployment that keeps its secrets in a
-// provider-backed store (GCP Secret Manager, Azure Key Vault) deliberately
-// keeps them OUT of MongoDB. A plain digest hands anyone with a database dump
-// an offline, wordlist-speed check against every candidate password, and —
-// being deterministic and unsalted — tells them which projects share one.
+// So: argon2id, memory-hard, which takes a wordlist from billions of guesses
+// per second to tens. Salted per datasource and DERIVED rather than stored,
+// because the comparison happens where only the recorded value is in hand and
+// deriving keeps this a plain string equality — distinctness is what the salt
+// is for, stopping one precomputation covering every row.
 //
-// So the fingerprint is a password hash, and is built like one:
+// An HMAC would be better, and needs a key that is not in MongoDB: either new
+// deployment configuration or the agent writing to the secret store, which
+// deployments do not grant it today. The right next step, not a reason to
+// keep a bare digest meanwhile.
 //
-//   - argon2id, which is memory-hard, so the dump is worth roughly nothing: a
-//     wordlist runs at tens of guesses per second per core instead of billions.
-//   - Salted per datasource, derived from its identity rather than stored. A
-//     per-document random salt would be better still, but the comparison
-//     happens where only the recorded value is in hand, and deriving it keeps
-//     this a plain string equality. Distinctness is what a salt is for here —
-//     it stops one precomputation covering every row, and stops equal
-//     fingerprints revealing a shared password.
-//
-// The cost is paid once per index run, against a pass that reads a warehouse's
-// whole structure, so it does not show up. It is why this is computed on
-// demand rather than for every provider the agent builds.
-//
-// # Why not an HMAC
-//
-// Better, and it needs a key that is not in MongoDB — which means either new
-// deployment configuration or the agent writing to the secret store, a
-// permission deployments do not grant it today. A key would make this
-// unattackable rather than expensive to attack; it is the right next step, not
-// a reason to keep a bare digest in the meantime.
+// The cost is paid once per index run, against a pass that reads a whole
+// warehouse structure, which is why it is computed on demand.
 func credentialFingerprint(projectID, warehouseID, provider, credential string) string {
 	// Domain-separated so this salt cannot collide with any other use of the
 	// same identifiers, and versioned so a future change of parameters is a

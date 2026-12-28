@@ -344,16 +344,12 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 		if err := indexWarehouse(ctx, wh, false); err != nil {
 			applog.WithError(err).WithField("warehouse_id", wh.ID).
 				Warn("secondary warehouse schema index failed; ask-serve will lack its catalog until it re-indexes")
-			// A secondary's failure does not fail the run — but a failure to
-			// WITHDRAW what it cached does. The project would otherwise finish
-			// `ready` while this datasource's previous sample rows stay
-			// readable under an unchanged configuration hash, which is the
-			// state the withdrawal exists to prevent: a re-index no longer
-			// empties the cache up front, so nothing else will clear them.
-			//
-			// Both reasons travel, so the operator sees why the datasource
-			// failed as well as why that could not be cleaned up — the worry
-			// that kept this best-effort, answered without keeping it.
+			// A secondary's failure does not fail the run; a failure to
+			// WITHDRAW what it cached does. The project would otherwise
+			// finish `ready` while this datasource's previous sample rows stay
+			// readable under an unchanged configuration hash, and nothing else
+			// clears them now that a re-index does not empty the cache. Both
+			// reasons travel, so the operator sees each.
 			if rerr := retractDatasource(ctx, schemaCache, fingerprints, retriever, projectID, wh); rerr != nil {
 				return fmt.Errorf("data source %q failed to index (%w), and what it had cached could not be withdrawn: %w", wh.ID, err, rerr)
 			}
@@ -362,20 +358,16 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 
 	// Sweep the points of datasources this project no longer has.
 	//
-	// The per-datasource delete only ever targets a datasource the run
-	// visited, so one that was removed leaves its points behind — and search
-	// discards hits it cannot place only AFTER the top-K cut, so a
-	// well-ranking orphan takes a slot and is then dropped, leaving a question
-	// short of results over an index that is otherwise healthy.
+	// The per-datasource delete only targets a datasource the run visited, so
+	// a removed one leaves its points behind — and search discards hits it
+	// cannot place only AFTER the top-K cut, so a well-ranking orphan takes a
+	// slot and is then dropped, leaving a question short of results. Dropping
+	// the whole collection used to hide this; only a forced re-index drops
+	// anything now.
 	//
-	// Dropping the whole collection used to hide this: every re-index did one,
-	// so no orphan survived a run. Only a forced re-index drops anything now,
-	// which is what makes this its own step.
-	//
-	// Best-effort, and deliberately so: nothing this removes belongs to a
-	// datasource the project still has, so a failure leaves the index exactly
-	// as usable as the run found it — the opposite of the withdrawal above,
-	// which fails the run because what it leaves behind is served as current.
+	// Best-effort, unlike the withdrawal above: nothing this removes belongs
+	// to a datasource the project still has, so a failure leaves the index as
+	// usable as the run found it.
 	if retriever != nil {
 		keep := make([]string, 0, len(whs))
 		for _, wh := range whs {
@@ -394,19 +386,18 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 }
 
 // embeddingDeploymentIdentity is a stable identity for the embedding
-// deployment a run's vectors are produced by.
+// deployment a run's vectors come from: provider, model, a hash of the
+// deployment configuration, and the live vector width.
 //
-// Not the model name, which does not identify one. Azure OpenAI returns the
-// model while its requests target a configured endpoint and deployment; a
-// gateway alias can serve a different model under the same label. So this
-// carries the provider, the model, a hash of the deployment configuration and
-// the live vector width — which is the part that cannot be survived silently,
-// since a reused index keeps the collection it already has and a deployment of
-// a different width makes search fail at query time.
+// Not the model name, which does not identify a deployment — Azure OpenAI
+// returns the model while requests target a configured endpoint, and a
+// gateway alias can serve a different model under the same label. The width
+// is in because a reused index keeps the collection it has, so a deployment
+// of a different width makes search fail at query time.
 //
-// The configuration is HASHED rather than recorded: it is a map the deployment
-// fills in and can hold a key alongside an endpoint, and this value is stored
-// and logged.
+// The configuration is hashed rather than recorded: it is a map the
+// deployment fills in, it can hold a key beside an endpoint, and this value
+// is stored and logged.
 func embeddingDeploymentIdentity(cfg goembedding.ProjectConfig, provider goembedding.Provider) string {
 	keys := make([]string, 0, len(cfg.Config))
 	for k := range cfg.Config {
@@ -417,18 +408,15 @@ func embeddingDeploymentIdentity(cfg goembedding.ProjectConfig, provider goembed
 	for _, k := range keys {
 		fmt.Fprintf(h, "%d:%s=%d:%s\n", len(k), k, len(cfg.Config[k]), cfg.Config[k])
 	}
-	// An UNKNOWN width makes the identity unestablishable, and empty is how
-	// this says so.
+	// An unknown width makes the identity unestablishable, and empty says so.
 	//
 	// A provider reports 0 when the deployment leaves dimensions blank for
-	// automatic detection — LiteLLM does — and the real width is only learned by
-	// probing, which happens after the reuse decision and which a run that keeps
-	// its index deliberately does not do. So repointing a proxy alias at a model
-	// of a different width would leave every part of this identity unchanged,
-	// the run would report no change, and search would then fail against a
-	// collection of the old width with nothing pointing at the cause. An empty
-	// identity declines reuse instead, which is the same answer the credential
-	// check gives when an identity cannot be established.
+	// automatic detection, and the real width is only learned by probing —
+	// which happens after the reuse decision, and which a run that keeps its
+	// index does not do. Repointing such an alias at a model of a different
+	// width would leave this identity unchanged and search would fail against
+	// a collection of the old width. Declining reuse is the same answer the
+	// credential check gives for an identity it cannot establish.
 	if provider.Dimensions() <= 0 {
 		return ""
 	}
@@ -440,16 +428,12 @@ func embeddingDeploymentIdentity(cfg goembedding.ProjectConfig, provider goembed
 }
 
 // embeddingPreflight returns the hook that validates the embedding provider
-// with one ping embedding, run at most once per index run and only for a
-// datasource that is going to rebuild.
+// with one ping embedding, at most once per run and only for a datasource
+// that is going to rebuild. Once because the provider is the project's, so a
+// second rebuilding datasource learns nothing from a second billable ping.
 //
-// Once, because the provider is the project's: a second datasource rebuilding
-// learns nothing from a second ping, and on a 1,400-table project the ping is
-// noise beside the embeddings that follow it — but on a project of many
-// datasources it would be one needless billable request each.
-//
-// The error is worded as it was when this ran up front, because it means the
-// same thing and the API relays it to the dashboard's banner verbatim.
+// The error keeps the wording it had when this ran up front: it means the
+// same thing, and the API relays it to the dashboard's banner verbatim.
 func embeddingPreflight(provider goembedding.Provider) discovery.BeforeRebuild {
 	var (
 		once sync.Once
@@ -470,36 +454,26 @@ func embeddingPreflight(provider goembedding.Provider) discovery.BeforeRebuild {
 // retractDatasource withdraws what a previous run indexed for a SECONDARY
 // datasource whose own run has just failed.
 //
-// It exists because the re-index no longer wipes the project's cache and
-// vectors before handing off — that wipe is what made the agent's decision
-// possible at all — and a secondary's failure is deliberately non-fatal: the
-// run goes on and the project settles to `ready`. Without this, a secondary
-// whose warehouse grants were revoked keeps serving the schemas and SAMPLE
-// DATA its last successful index cached, under a project reporting ready, from
-// a warehouse the credential may no longer be allowed to read. The unconditional
-// wipe used to clear that; this restores it, scoped to the one datasource that
-// failed instead of the whole project.
+// A secondary's failure is deliberately non-fatal, and the re-index no longer
+// wipes the project's cache first — so without this, a secondary whose
+// warehouse grants were revoked keeps serving the schemas and SAMPLE DATA its
+// last index cached, under a project reporting ready. The unconditional wipe
+// used to clear that; this restores it, scoped to the datasource that
+// failed.
 //
-// Only a secondary needs it. A failing PRIMARY aborts the run and the project
-// goes `failed`, which gates discovery and Ask off entirely, so nothing is
-// served from its stale rows.
+// Only a secondary needs it: a failing primary takes the project to `failed`,
+// which gates discovery and Ask off entirely.
 //
-// The cost of being wrong is the right way round. A transient failure here
-// leaves that datasource unsearchable until it next indexes — which is exactly
-// what a re-index did to it before, since the wipe preceded a rebuild that then
-// failed. Serving data from a source this run could not read is the worse
-// answer, and the one that cannot be noticed.
+// A transient failure here leaves that datasource unsearchable until it next
+// indexes, which is what a re-index did to it before. Serving data from a
+// source this run could not read is the worse answer, and the one nobody
+// notices.
 //
-// The cached schema is the one part whose failure FAILS the run. The other two
-// are belt and braces — a datasource with no cache is rebuilt whatever its
-// record or its points say — but the cache is what readers serve from, so a
-// project finishing `ready` over rows this run could not withdraw is the exact
-// state this exists to prevent. Nothing else will clear them: a re-index no
-// longer empties the cache up front.
-//
-// The caller carries both reasons, so the reason the datasource failed is not
-// replaced by the reason its cleanup did — which is what kept this best-effort
-// until review pointed out that a run can report both.
+// Of the three, only the cached schema FAILS the run when it cannot be
+// cleared: the record and the points are belt and braces, since a datasource
+// with no cache rebuilds regardless, but the cache is what readers serve
+// from. The caller carries both reasons, so why the datasource failed is not
+// replaced by why its cleanup did.
 func retractDatasource(
 	ctx context.Context,
 	cache catalogRetractor,
@@ -535,14 +509,13 @@ func retractDatasource(
 	return nil
 }
 
-// The two Mongo writes the withdrawal needs, as interfaces for the same reason
-// schemaIndexRunRecorder below is one: the withdrawal is the step that decides
-// whether a project may finish `ready` over rows this run could not clear, and
-// that decision should be provable without a live Mongo.
+// The two Mongo writes the withdrawal needs, as interfaces so the step that
+// decides whether a project may finish `ready` over uncleared rows is
+// provable without a live Mongo.
 //
-// The retriever stays concrete. It is legitimately nil on a build with no
-// vector store, and a nil pointer behind an interface is not nil — the check
-// that guards it would pass and the call would panic.
+// The retriever stays concrete: it is legitimately nil on a build with no
+// vector store, and a nil pointer behind an interface is not nil, so the
+// guard would pass and the call would panic.
 type catalogRetractor interface {
 	SaveCatalog(ctx context.Context, projectID, warehouseID, warehouseHash string, refs, dimensionRefs []string) error
 }

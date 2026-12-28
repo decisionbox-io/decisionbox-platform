@@ -13,19 +13,15 @@ import (
 )
 
 // SchemaFingerprintRepository persists what a datasource's structure was as of
-// its last successful index, so the next run can tell whether anything has
-// changed without paying for a rebuild to find out.
+// its last successful index.
 //
-// One current document per (project_id, warehouse_id, warehouse_hash) — the
-// config hash included, because a row keyed only by (project, warehouse) can
-// answer from a configuration the datasource no longer has, confidently and
-// with nothing to notice.
+// One document per (project_id, warehouse_id, warehouse_hash). The config hash
+// is in the key because a row without it can answer from a configuration the
+// datasource no longer has. A separate collection from project_schema_cache —
+// see models.SchemaFingerprintEntry for why.
 //
-// A separate collection from project_schema_cache, deliberately: see
-// models.SchemaFingerprintEntry.
-//
-// The agent is the only writer (it alone reads the warehouse); the indexes are
-// created by the API on startup, as for every other collection the two share.
+// The agent is the only writer; the API creates the indexes on startup, as for
+// every other collection the two share.
 type SchemaFingerprintRepository struct {
 	db *DB
 }
@@ -41,10 +37,8 @@ func (r *SchemaFingerprintRepository) col() *mongo.Collection {
 // Find returns the recorded structure for this datasource at this
 // configuration, or (nil, nil) when there is none.
 //
-// Nil means "nothing is known", which every caller must treat as a reason to
-// rebuild rather than as a reason to assume anything — and NOT as a reason to
-// complain that the cache is incomplete, since the two questions need the same
-// document and neither can be answered without it.
+// Nil means "nothing is known": a reason to rebuild, and not a reason to
+// report the cache as incomplete, since both questions need this document.
 func (r *SchemaFingerprintRepository) Find(ctx context.Context, projectID, warehouseID, warehouseHash string) (*models.SchemaFingerprintEntry, error) {
 	if projectID == "" {
 		return nil, errors.New("projectID is required")
@@ -71,16 +65,12 @@ func (r *SchemaFingerprintRepository) Find(ctx context.Context, projectID, wareh
 // Save records the structure an index run just built from, replacing whatever
 // was there for the same datasource and configuration.
 //
-// Called only after a successful index, so a stored entry always describes an
-// index that exists. That invariant is what lets the next run read a stored
-// fingerprint as "there is an index built from this structure" rather than as
-// "something once intended to build one" — a run that died mid-rebuild leaves
-// the previous entry standing, and the points check then catches the fact that
-// the index it describes is gone.
+// Called only after a successful index, so a stored entry always means "there
+// is an index built from this structure" rather than "something once intended
+// to build one".
 //
 // Rows for a configuration the datasource no longer has are left alone, as in
-// the schema cache: they are invisible to every read and the next index for
-// that configuration, should it ever return, replaces them.
+// the schema cache: they are invisible to every read.
 func (r *SchemaFingerprintRepository) Save(ctx context.Context, entry *models.SchemaFingerprintEntry) error {
 	if entry == nil {
 		return errors.New("entry is required")
@@ -113,15 +103,13 @@ func (r *SchemaFingerprintRepository) Save(ctx context.Context, entry *models.Sc
 	return nil
 }
 
-// Clear removes the recorded structure for this datasource and configuration.
+// Clear removes the recorded structure for this datasource and configuration,
+// for a run that rebuilt but cannot say what from.
 //
-// For a run that rebuilt the index but cannot say what from: a forced rebuild
-// whose structural read failed, or one that left discovered tables out of the
-// index. Leaving the previous record standing would be worse than having none,
-// because it would describe an index that no longer exists — and a later run
-// whose warehouse happened to match it would skip over the wrong index
-// entirely. No record means the next run rebuilds once and records properly,
-// which is the honest answer and self-correcting.
+// Leaving the previous record standing is worse than having none: it would
+// describe an index that no longer exists, and a later run whose warehouse
+// happened to match it would skip over the wrong index. No record means the
+// next run rebuilds once and records properly.
 func (r *SchemaFingerprintRepository) Clear(ctx context.Context, projectID, warehouseID, warehouseHash string) error {
 	if projectID == "" {
 		return errors.New("projectID is required")
@@ -142,12 +130,9 @@ func (r *SchemaFingerprintRepository) Clear(ctx context.Context, projectID, ware
 // Validate records that the recorded structure was checked and still matches,
 // without rewriting it.
 //
-// Separate from Save because the two mean different things and a reader has to
-// be able to tell them apart: computed_at is when this structure was READ from
-// the warehouse, validated_at is when it was last CONFIRMED current. A skipped
-// run has read the structure and found it unchanged, so it refreshes the
-// second and must not move the first — moving it would make a structure that
-// has sat unchanged for a year look like it was just discovered.
+// Separate from Save because computed_at is when the structure was READ and
+// validated_at is when it was last CONFIRMED. Moving the first would make a
+// structure that has sat unchanged for a year look newly discovered.
 func (r *SchemaFingerprintRepository) Validate(ctx context.Context, projectID, warehouseID, warehouseHash, runID string) error {
 	if projectID == "" {
 		return errors.New("projectID is required")

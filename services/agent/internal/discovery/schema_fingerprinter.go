@@ -18,28 +18,20 @@ const fingerprintTableTimeout = 30 * time.Second
 
 // fingerprintBulkTimeout bounds the one-round-trip read of a whole dataset.
 //
-// The indexing process starts from a background context and the providers pass
-// it straight to QueryContext, so without this a metadata query that blocks —
-// a catalogue view under lock, a warehouse that accepts the connection and then
-// stops answering — leaves the project stuck in indexing with nothing to time
-// it out, on a forced rebuild as much as an ordinary run. The per-table walk
-// has always been bounded; this is the path that was not.
+// Without it a metadata query that blocks leaves the project stuck in
+// indexing with nothing to time it out: the process starts from a background
+// context and the providers pass it straight to QueryContext. Generous
+// because it covers a whole dataset, where a read doing useful work on an
+// ERP-scale warehouse is measured in seconds.
 //
-// Generous, because it covers every table in a dataset rather than one: a
-// read that is doing useful work on an ERP-scale warehouse is measured in
-// seconds, so two minutes distinguishes slow from stuck without cutting off
-// anything real.
-// A var rather than a const so a test can assert that the read is bounded
-// without waiting out the bound.
+// A var so a test can assert the read is bounded without waiting out the
+// bound.
 var fingerprintBulkTimeout = 2 * time.Minute
 
 // SchemaFingerprinter reads a source's structure as cheaply as the source
-// allows.
-//
-// It is the counterpart to SchemaDiscovery and deliberately narrower: no
-// sample data, no row counts, no per-table LLM anything. Its whole job is to
-// answer "has the structure changed since the last index?" for less than the
-// cost of finding out by rebuilding.
+// allows: the counterpart to SchemaDiscovery, deliberately narrower — no
+// sample data, no row counts, no LLM. Its job is to answer "has the structure
+// changed?" for less than the cost of finding out by rebuilding.
 type SchemaFingerprinter struct {
 	warehouse gowarehouse.Provider
 	projectID string
@@ -64,24 +56,16 @@ func NewSchemaFingerprinter(opts SchemaFingerprinterOptions) *SchemaFingerprinte
 	}
 }
 
-// ReadStructure reads the structure of every dataset in scope.
+// ReadStructure reads the structure of every dataset in scope, taking the
+// bulk path where the provider offers one. It returns the table structures
+// and not only their fingerprint, because the caller needs the columns to say
+// WHAT changed when it differs.
 //
-// It returns the table structures rather than only their fingerprint because
-// the caller needs both: the fingerprint to compare, and the columns to say
-// WHAT changed when it differs. Hashes alone cannot answer the second.
-//
-// It takes the bulk path when the provider offers one and the table-by-table
-// path otherwise, and the two produce the same fingerprint for the same
-// warehouse — which is the ColumnLister contract and the one thing this
-// mechanism cannot survive being wrong about.
-//
-// A dataset that cannot be listed fails the whole pass rather than being
-// skipped, which is the opposite of what DiscoverSchemas does with one, and
-// deliberately so. Discovery skipping a dataset produces a partial index, which
-// is a degraded but useful result; a fingerprint missing a dataset is a
-// statement that its tables are GONE. Returning one would record a false
-// deletion and, worse, could let a later comparison match it. A failed read is
-// not a structure, so it is an error and the run rebuilds.
+// A dataset that cannot be listed fails the whole pass, where DiscoverSchemas
+// skips it. Discovery skipping one produces a partial index, which is
+// degraded but useful; a fingerprint missing a dataset is a statement that
+// its tables are GONE, which would record a false deletion and could let a
+// later comparison match it.
 func (f *SchemaFingerprinter) ReadStructure(ctx context.Context) (StructureRead, error) {
 	lister, bulk := gowarehouse.AsColumnLister(f.warehouse)
 	source := FingerprintSourceFallback
@@ -150,12 +134,9 @@ func (f *SchemaFingerprinter) bulkDataset(ctx context.Context, lister gowarehous
 // walkDataset reads one dataset's structure a table at a time, for a provider
 // with no bulk capability.
 //
-// A table whose metadata cannot be read fails the pass, rather than being
-// dropped as discovery drops it. The reason is the same as for a failed
-// dataset: a table silently absent from a fingerprint is a claim that it does
-// not exist. Discovery's own drop is recorded separately — the tables it could
-// not describe are listed on the stored structure, so the cache check knows
-// they were never cached.
+// A table whose metadata cannot be read fails the pass rather than being
+// dropped, for the reason a failed dataset does: a table silently absent from
+// a fingerprint is a claim that it does not exist.
 func (f *SchemaFingerprinter) walkDataset(ctx context.Context, dataset string) ([]TableStructure, error) {
 	names, err := f.warehouse.ListTablesInDataset(ctx, dataset)
 	if err != nil {
@@ -186,19 +167,16 @@ func (f *SchemaFingerprinter) walkDataset(ctx context.Context, dataset string) (
 }
 
 // inScope applies the registered ListTables filters, exactly as
-// DiscoverSchemas does before per-table discovery, and returns the set that
-// survived.
+// DiscoverSchemas does before per-table discovery.
 //
-// This is not an optimisation. The filters are how a deployment's table scope
-// narrows what gets indexed, so a fingerprint taken without them describes a
-// warehouse nobody is indexing: a scoped-out table would trip the comparison
-// forever, and a re-scope — which genuinely does change what the index holds —
-// would not trip it at all.
+// Not an optimisation: the filters are how a deployment's table scope narrows
+// what gets indexed, so a fingerprint taken without them describes a warehouse
+// nobody is indexing — a scoped-out table would trip the comparison forever,
+// and a re-scope would not trip it at all.
 //
-// A filter error fails the pass. Discovery skips the dataset on one, which
-// leaves the rest of the warehouse indexed; here the equivalent would be a
-// structure that silently omits a dataset, and a comparison cannot tell that
-// apart from the dataset having been dropped.
+// A filter error fails the pass, because the alternative is a structure that
+// silently omits a dataset, which a comparison cannot tell from the dataset
+// having been dropped.
 func (f *SchemaFingerprinter) inScope(ctx context.Context, dataset string, names []string) (map[string]bool, error) {
 	filtered, err := ApplyListTablesFilters(ctx, f.projectID, dataset, names)
 	if err != nil {

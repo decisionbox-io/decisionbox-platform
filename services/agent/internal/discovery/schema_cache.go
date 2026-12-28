@@ -24,21 +24,16 @@ type SchemaCache interface {
 	// a project in daily use.
 	Touch(ctx context.Context, projectID, warehouseID, warehouseHash string) error
 	// CachedKeys is the set of table keys cached for this configuration.
-	// Required rather than optional for the same reason as Touch: an
-	// implementation that quietly did not have it would make the completeness
-	// check impossible, and the skip would then fire over a cache nobody had
-	// checked — which is the failure the check exists to prevent, reintroduced
-	// silently.
+	// Required, not optional: an implementation quietly without it would make
+	// the completeness check impossible, and the skip would fire over a cache
+	// nobody had checked.
 	CachedKeys(ctx context.Context, projectID, warehouseID, warehouseHash string) (map[string]struct{}, error)
 }
 
 // SchemaColumnReader is optionally implemented by a SchemaCache that can also
-// return a table's cached columns.
-//
-// Optional, because it serves only the column-level detail of a change record:
-// without it a changed table is still named and its columns are reported as
-// unknown, which is honest. Making it required would break every fake for a
-// capability that is not load-bearing.
+// return a table's cached columns. Optional because it serves only the
+// column-level detail of a change record: without it a changed table is still
+// named and its columns reported as unknown.
 type SchemaColumnReader interface {
 	ColumnsFor(ctx context.Context, projectID, warehouseID, warehouseHash string, keys []string) (map[string][]models.ColumnInfo, error)
 }
@@ -52,17 +47,12 @@ var _ SchemaColumnReader = (*database.SchemaCacheRepository)(nil)
 
 // BeforeRebuild is an optional hook run once a datasource's index is going to
 // be REBUILT, before anything destructive, and never on a run that keeps its
-// index.
+// index. An error fails the run.
 //
-// It exists for the embedding pre-flight, which the run used to perform up
-// front: a single ping embedding, so a credential, quota or dimension error
-// surfaces immediately rather than twenty minutes into the pipeline. That is
-// the right place for it while every run embeds — and the wrong one now, since
-// a run that keeps its index embeds nothing. Up front it made a project with a
-// perfectly good index unable even to CONFIRM that, and pay for the privilege,
-// whenever the embedding service was down or out of quota.
-//
-// An error fails the run, as the pre-flight always did.
+// It exists for the embedding pre-flight — one ping embedding, so a
+// credential or quota error surfaces immediately rather than twenty minutes
+// in. Up front, that left a project with a perfectly good index unable even
+// to confirm it while the embedding service was down.
 type BeforeRebuild func(ctx context.Context) error
 
 // Fingerprinter reads a source's structure as cheaply as the source allows.
@@ -75,10 +65,8 @@ type Fingerprinter interface {
 // FingerprintStore persists what a datasource's structure was as of its last
 // successful index. Satisfied by database.SchemaFingerprintRepository.
 //
-// A nil store disables the whole mechanism and restores the behaviour that
-// preceded it: every index run rebuilds. That is the right default for a
-// caller that has not wired it, and it is what the existing unit tests
-// exercise.
+// A nil store disables the mechanism and every index run rebuilds, which is
+// the right default for a caller that has not wired it.
 type FingerprintStore interface {
 	Find(ctx context.Context, projectID, warehouseID, warehouseHash string) (*models.SchemaFingerprintEntry, error)
 	Save(ctx context.Context, entry *models.SchemaFingerprintEntry) error

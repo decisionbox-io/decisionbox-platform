@@ -663,35 +663,21 @@ func (h *SchemaIndexHandler) Retry(w http.ResponseWriter, r *http.Request) {
 // already in flight (rejected with 409 — cancel it first); the Advanced-tab UI
 // uses it to apply config changes that don't auto-reindex (plan §3.3).
 //
-// A re-index asks the agent to bring the index up to date with the warehouse as
-// it is *now*. The agent decides what that costs: it reads the structure
-// cheaply and, when nothing has moved and the index is intact, keeps what is
-// there rather than buying 1,400 descriptions and their embeddings again. The
-// run reports which it did.
+// A re-index asks the agent to bring the index up to date with the warehouse
+// as it is now. The agent decides what that costs: it reads the structure
+// cheaply and keeps the existing index when nothing has moved. `?force=true`
+// is the operator's override, for what a structure comparison cannot see.
 //
-// `?force=true` is the operator's override, for the things a structure
-// comparison cannot see — a manual schema edit, a newly added business
-// definition, a description worth regenerating — and for an operator who simply
-// does not believe the comparison.
+// The cleanup is conditional on force, and that is what makes the agent's
+// decision possible at all. This handler used to invalidate the whole schema
+// cache and drop the project's Qdrant collection before handing off, so every
+// re-index rebuilt by construction. Under force it still does, which keeps
+// the old contract — including that a forced re-index discards manual
+// schema-editor edits. Without force the agent replaces what it rebuilds
+// instead, per datasource.
 //
-// # Why the cleanup is now conditional
-//
-// This handler used to invalidate the whole schema cache and drop the project's
-// Qdrant collection before handing off, which is precisely what made the
-// agent's decision impossible: with the cache and the points gone there is
-// nothing to keep, so every re-index rebuilt by construction rather than by
-// choice. Under `force` it still does exactly that, because that is what the
-// operator is asking for and it keeps the old contract intact — including that
-// a forced re-index DISCARDS manual schema-editor edits, which are ephemeral by
-// design (the edit history lets a user re-apply the ones that still make
-// sense). Without `force` neither happens, and the agent replaces what it
-// rebuilds: Save clears a datasource's cache rows before writing fresh ones,
-// and BuildIndex clears that datasource's points before re-upserting them.
-//
-// Dropping the whole collection was always over-broad for a multi-datasource
-// project — the indexer's own comment says so, since the collection is shared
-// and dropping it wipes every other datasource's vectors — so keeping it under
-// `force` alone is also the narrower behaviour.
+// Dropping the shared collection was always over-broad for a multi-datasource
+// project, so confining it to force is the narrower behaviour too.
 // POST /api/v1/projects/{id}/reindex
 func (h *SchemaIndexHandler) Reindex(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -773,13 +759,10 @@ func (h *SchemaIndexHandler) Reindex(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Tell the run itself, as well as clearing the ground under it. The
-		// cleanup alone would make the agent rebuild — it would find no points
-		// and no cache — but it would get there by reporting a datasource whose
-		// cache has gone missing, which is a true statement about a state
-		// nobody should read as a fault. Saying "forced" outright is both
-		// honest and the only form a Qdrant-less or cache-less deployment can
-		// rely on. Written while the project is still locked in "indexing", so
-		// no worker can claim the run between here and the hand-off below.
+		// cleanup alone would make the agent rebuild, but it would report a
+		// datasource whose cache has gone missing — true, and not a fault.
+		// Written while the project is still locked in "indexing", so no
+		// worker can claim the run before the hand-off below.
 		if err := h.projects.RequestForcedReindex(r.Context(), id); err != nil {
 			h.parkNeedsReindex(r.Context(), id)
 			writeError(w, http.StatusInternalServerError, "reindex: "+err.Error())
@@ -796,13 +779,9 @@ func (h *SchemaIndexHandler) Reindex(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": models.SchemaIndexStatusPendingIndexing})
 }
 
-// reindexForced reads the ?force= parameter.
-//
-// Anything other than an explicit true is false, including a malformed value: a
-// forced re-index spends real money on a large warehouse, so a typo must not
-// buy one. A query parameter rather than a body because that is how this
-// handler family takes its options (?datasource_id=, ?limit=, ?source=) and
-// because the dashboard's existing call sends no body at all.
+// reindexForced reads the ?force= parameter. Anything but an explicit true is
+// false, malformed values included: a forced re-index spends real money on a
+// large warehouse, so a typo must not buy one.
 func reindexForced(r *http.Request) bool {
 	v, err := strconv.ParseBool(r.URL.Query().Get("force"))
 	return err == nil && v
