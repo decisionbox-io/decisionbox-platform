@@ -236,7 +236,9 @@ func (s *turnStore) Finalize(ctx context.Context, fin TurnFinal) error {
 // Turns the API runs itself (executor AskTurnExecutorAPI) are left alone:
 // they share this collection, and this process restarting does not stop
 // them. Their later finish only updates a running record, so sweeping them
-// would drop the answer.
+// would drop the answer. One whose API process stopped mid-turn is ended by
+// the API's own turn poll once it has gone unwritten for longer than any turn
+// runs (enterprise ask/dataquery abandonedAPITurn).
 //
 // NOTE: among the turns this process runs, the sweep still covers every
 // running one. That is correct for the single-replica deployment ask-serve
