@@ -65,6 +65,13 @@ const PHASE_LABELS: Record<string, string> = {
 export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenReady = false, primaryDatasourceId }: Props) {
   const [status, setStatus] = useState<SchemaIndexStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  // Whether a re-index was asked for FROM THIS PAGE, which is what turns the
+  // ordinary button into the override once the run comes back having kept the
+  // index. Deliberately in-memory and deliberately never cleared: the override
+  // is an answer to "I just pressed Re-index and it says nothing changed", so it
+  // belongs to that visit and goes when the page is reloaded. See the `ready`
+  // branch of renderActions for the whole rule.
+  const [askedHere, setAskedHere] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showLogs, setShowLogs] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -219,9 +226,11 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
   // descriptions or pick up a new business definition from the dashboard at
   // all. Forcing rebuilds the whole project, which the dialog says.
   //
-  // It gates a SECOND button beside the ordinary one, not a change of what the
-  // ordinary one does. Flipping a single button to the override would leave an
-  // operator checking for drift a week later with no cheap way to ask.
+  // It is only half of what decides the button: the override replaces the
+  // ordinary action only when the operator ALSO asked for the re-index from
+  // this page (askedHere). canForce alone persists with the last run's outcome,
+  // and a button flipped on that alone would still be the override a week
+  // later, leaving someone checking for drift with no cheap way to ask.
   //
   // A datasource whose cached schema has gone SINCE its run does not count
   // towards it: that one rebuilds on the next ordinary re-index whatever its
@@ -382,6 +391,7 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
     setError(null);
     try {
       await api.reindexSchema(projectId, force);
+      setAskedHere(true);
       reenterPending();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -487,19 +497,32 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
       );
     }
     if (status.status === 'ready') {
+      // One button, and which one is the answer to what just happened.
+      //
+      // The override REPLACES the ordinary action, rather than sitting beside
+      // it, when the operator asked for a re-index here and it came back having
+      // kept the index. That is the moment the word "anyway" means something:
+      // they pressed Re-index, were told nothing changed, and the button now
+      // offers the only thing left to ask for. Two buttons at that moment make
+      // the operator choose between actions that differ by a word.
+      //
+      // And it reverts, because the replacement must not be STICKY. canForce is
+      // derived from the last run's outcome, which persists — so a button that
+      // stayed flipped would still be the override a week later, when the
+      // question is "has anything changed?" rather than "rebuild it anyway".
+      // Answering that would then cost a full rebuild and discard every manual
+      // schema edit. Tying it to askedHere scopes the flip to the visit that
+      // earned it: reload the page and the cheap action is back.
+      const overrideInstead = askedHere && canForce;
       return (
         <Group gap="xs">
-          {/* The ordinary action stays, always. Flipping the single button to
-              the override after a reused run would leave an operator checking
-              for drift a week later with no cheap way to ask: every press would
-              force a full rebuild and discard their manual edits. The override
-              is offered beside it, not instead of it. */}
-          <Button size="xs" variant="subtle" leftSection={<IconRefresh size={14} />} onClick={() => handleReindex(false)} loading={busy}>
-            Re-index
-          </Button>
-          {canForce && (
+          {overrideInstead ? (
             <Button size="xs" variant="subtle" color="orange" onClick={() => handleReindex(true)} loading={busy}>
               Re-index anyway
+            </Button>
+          ) : (
+            <Button size="xs" variant="subtle" leftSection={<IconRefresh size={14} />} onClick={() => handleReindex(false)} loading={busy}>
+              Re-index
             </Button>
           )}
         </Group>

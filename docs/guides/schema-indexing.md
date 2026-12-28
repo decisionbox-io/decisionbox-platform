@@ -201,7 +201,9 @@ The structure is the warehouse's, so anything that changes the index without cha
 - **A newly added business definition** at the source. It is indexed beside the tables, so a kept index does not pick it up.
 - **A description you want regenerated** because the model wrote a poor one.
 
-For all of them, rebuild explicitly: **Re-index anyway**, which appears beside the ordinary **Re-index** once a datasource's index has been kept, or `?force=true` on the API. The ordinary action stays available — checking again for drift must stay cheap. A forced run rebuilds the whole project, including datasources whose last run rebuilt anyway. A forced run drops the index first and rebuilds everything, which is what the button did unconditionally before.
+For all of them, rebuild explicitly: **Re-index anyway**, or `?force=true` on the API. A forced run drops the index first and rebuilds everything, which is what the button did unconditionally before, and it rebuilds the whole project — including datasources whose last run rebuilt anyway.
+
+The button is the answer to what just happened. **Re-index** is what you see on arrival; press it, and if the run comes back having kept the index, that same button becomes **Re-index anyway** — the one thing left to ask for once you have been told nothing changed. It reverts to **Re-index** on the next visit, deliberately: a run's outcome persists, so a button that stayed flipped would still be the override a week later, when the question is "has anything changed?" rather than "rebuild it anyway" — and answering that would cost a full rebuild and discard every manual schema edit. Checking for drift has to stay cheap and one press away.
 
 ### Detected changes are recorded
 

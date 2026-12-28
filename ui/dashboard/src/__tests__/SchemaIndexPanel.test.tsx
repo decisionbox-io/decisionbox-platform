@@ -651,26 +651,37 @@ describe('SchemaIndexPanel — a reused index', () => {
     expect(await screen.findByRole('button', { name: /^Re-index$/i })).toBeInTheDocument();
   });
 
-  it('offers "Re-index anyway" BESIDE the ordinary action, and it forces', async () => {
+  // The override REPLACES the ordinary action, and only as the answer to a
+  // re-index asked for here: press Re-index, be told nothing changed, and the
+  // one button left to press is the one that rebuilds anyway.
+  it('replaces the ordinary action with "Re-index anyway" once a run here kept the index', async () => {
     jest.spyOn(window, 'confirm').mockReturnValue(true);
     mountWithRuns([readyRun('reused')]);
 
+    (await screen.findByRole('button', { name: /^Re-index$/i })).click();
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
+
     const force = await screen.findByRole('button', { name: /Re-index anyway/i });
-    // The ordinary action must still be there. Flipping the single button to
-    // the override would leave an operator checking for drift a week later with
-    // no cheap way to ask: every press would force a full rebuild and discard
-    // their manual edits.
-    expect(screen.getByRole('button', { name: /^Re-index$/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Re-index$/i })).not.toBeInTheDocument();
 
     force.click();
     await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', true));
   });
 
-  it('keeps the ordinary action cheap after a reused run', async () => {
+  // The flip belongs to the visit that earned it, and must not be sticky.
+  //
+  // The last run's outcome persists, so a button flipped on that alone would
+  // still be the override a week later — when the question is "has anything
+  // changed?" rather than "rebuild it anyway". Answering it would then cost a
+  // full rebuild and discard every manual schema edit. Arriving at a project
+  // whose last run kept its index must therefore offer the cheap action.
+  it('offers the cheap action again on a fresh visit, however the last run ended', async () => {
     jest.spyOn(window, 'confirm').mockReturnValue(true);
     mountWithRuns([readyRun('reused')]);
 
-    (await screen.findByRole('button', { name: /^Re-index$/i })).click();
+    const btn = await screen.findByRole('button', { name: /^Re-index$/i });
+    expect(screen.queryByRole('button', { name: /Re-index anyway/i })).not.toBeInTheDocument();
+    btn.click();
     await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
   });
 
@@ -682,6 +693,10 @@ describe('SchemaIndexPanel — a reused index', () => {
     expect(screen.queryByRole('button', { name: /Re-index anyway/i })).not.toBeInTheDocument();
     btn.click();
     await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
+    // Pressing it does not earn the override either: this run rebuilt, so there
+    // is nothing to force past and the cheap action stays.
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Re-index$/i })).toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: /Re-index anyway/i })).not.toBeInTheDocument();
   });
 
   // Offered when ANY datasource kept its index, not only when all did.
@@ -695,8 +710,10 @@ describe('SchemaIndexPanel — a reused index', () => {
     jest.spyOn(window, 'confirm').mockReturnValue(true);
     mountWithRuns([readyRun('reused', 'wh_a'), readyRun('rebuilt', 'wh_b')]);
 
+    (await screen.findByRole('button', { name: /^Re-index$/i })).click();
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
+
     const force = await screen.findByRole('button', { name: /Re-index anyway/i });
-    expect(screen.getByRole('button', { name: /^Re-index$/i })).toBeInTheDocument();
     force.click();
     await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', true));
   });
@@ -753,6 +770,12 @@ describe('SchemaIndexPanel — a reused index', () => {
     (mockedApi.listSchemaEdits as jest.Mock).mockResolvedValue({ since_last_index: 7 });
     mountWithRuns([readyRun('reused')]);
     (mockedApi.listSchemaEdits as jest.Mock).mockResolvedValue({ since_last_index: 7 });
+
+    // Earn the override first: it replaces the ordinary action only once a
+    // re-index asked for here has come back having kept the index.
+    (await screen.findByRole('button', { name: /^Re-index$/i })).click();
+    await waitFor(() => expect(mockedApi.reindexSchema).toHaveBeenCalledWith('p1', false));
+    confirmSpy.mockClear();
 
     (await screen.findByRole('button', { name: /Re-index anyway/i })).click();
     await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
