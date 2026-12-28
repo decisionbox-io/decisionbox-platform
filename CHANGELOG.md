@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Dashboard sidebar logo replaced with a single combined logo image** — `ui/dashboard/src/components/layout/AppShell.tsx`, `ui/dashboard/public/logo.svg` (new), `ui/dashboard/public/logo-icon.png` (removed). The top-left sidebar header previously rendered two pieces — a square `logo-icon.png` icon plus a `<span>DecisionBox</span>` wordmark. Both are now a single combined logo (`public/logo.svg`, icon + wordmark baked into one file) rendered through a plain `<img>` at `height: 24px` / `width: auto`, so it stays vector-sharp at any DPI and fits inside the 220px sidebar without clipping. Using a plain `<img>` for the SVG avoids enabling `dangerouslyAllowSVG` in `next/image`; the now-unused `next/image` import and the orphaned `logo-icon.png` asset were removed. `alt="DecisionBox"` is preserved.
+
 ### Added
 
 - **Each model call says who and what it was for, to the DecisionBox AI gateway.** `llm.CallAttribution` (person, feature, reference) rides on the request context and the OpenAI-compatible provider sends it as `X-DecisionBox-Subject`, `-Feature` and `-Ref` — only when the key is a DecisionBox AI key, never to any other endpoint. Discovery calls carry `discovery` and their run; Ask's data questions carry the person who asked (`bot` when a bot started the turn); `ask_assist` names help around Ask the person did not ask for, such as suggested questions and typing help. Attribution never changes what a call does. A discovery run, a schema index build and a document validation set theirs on their root context, so calls made with a provider of their own (plugins, table descriptions) carry it too. Ask-serve's turn request takes an optional `feature`, for turns the API counts elsewhere; only a known feature is honoured.
