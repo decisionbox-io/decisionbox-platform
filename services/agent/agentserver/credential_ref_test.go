@@ -29,8 +29,9 @@ func init() {
 			return nil, nil
 		},
 		gowarehouse.ProviderMeta{
-			Name:       "Capture test source",
-			Capability: gowarehouse.Capability{Shape: gowarehouse.ShapeCube},
+			Name:        "Capture test source",
+			Capability:  gowarehouse.Capability{Shape: gowarehouse.ShapeCube},
+			AuthMethods: stubAuthMethods(),
 		})
 }
 

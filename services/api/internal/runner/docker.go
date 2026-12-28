@@ -714,6 +714,9 @@ func (r *DockerRunner) RunIndexSchema(ctx context.Context, opts IndexSchemaOptio
 	if opts.RunID != "" {
 		args = append(args, "--run-id", opts.RunID)
 	}
+	if opts.Force {
+		args = append(args, "--force")
+	}
 
 	id, err := r.createAndStart(ctx, containerSpec{
 		cmd: args,

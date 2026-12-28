@@ -23,15 +23,18 @@ type fakeClient struct {
 	collectionDims map[string]uint64 // collection name -> vector size (for GetCollectionInfo)
 
 	// stubbed behaviour
-	existsErr    error
-	createErr    error
-	deleteErr    error
-	deletePtsErr error
-	upsertErr    error
-	queryErr     error
-	queryHits    []*pb.ScoredPoint
-	healthErr    error
-	closeErr     error
+	existsErr     error
+	createErr     error
+	deleteErr     error
+	deletePtsErr  error
+	upsertErr     error
+	queryErr      error
+	countErr      error
+	countResult   uint64
+	countRequests []*pb.CountPoints
+	queryHits     []*pb.ScoredPoint
+	healthErr     error
+	closeErr      error
 }
 
 func newFakeClient() *fakeClient {
@@ -65,6 +68,13 @@ func (f *fakeClient) GetCollectionInfo(ctx context.Context, name string) (*pb.Co
 			},
 		},
 	}, nil
+}
+func (f *fakeClient) Count(ctx context.Context, req *pb.CountPoints) (uint64, error) {
+	if f.countErr != nil {
+		return 0, f.countErr
+	}
+	f.countRequests = append(f.countRequests, req)
+	return f.countResult, nil
 }
 func (f *fakeClient) DeleteCollection(ctx context.Context, name string) error {
 	if f.deleteErr != nil {
@@ -766,4 +776,175 @@ func TestDeleteWarehousePoints_FiltersByWarehouse(t *testing.T) {
 	if len(c2.deleteRequests) != 0 {
 		t.Error("no delete should be issued when the collection is absent")
 	}
+}
+
+func TestCountWarehousePoints(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a missing collection is zero, not an error", func(t *testing.T) {
+		c := newFakeClient()
+		r := NewWithClient(c)
+		got, err := r.CountWarehousePoints(ctx, "p1", "wh_a")
+		if err != nil || got != 0 {
+			t.Fatalf("got (%d, %v), want (0, nil) — a dropped collection is the state this reports", got, err)
+		}
+		if len(c.countRequests) != 0 {
+			t.Fatal("must not count against a collection that does not exist")
+		}
+	})
+
+	t.Run("counts with the same filter the delete uses", func(t *testing.T) {
+		c := newFakeClient()
+		c.existing[CollectionName("p1")] = true
+		c.countResult = 1416
+		r := NewWithClient(c)
+
+		got, err := r.CountWarehousePoints(ctx, "p1", "wh_a")
+		if err != nil {
+			t.Fatalf("CountWarehousePoints: %v", err)
+		}
+		if got != 1416 {
+			t.Fatalf("count = %d, want 1416", got)
+		}
+		if len(c.countRequests) != 1 {
+			t.Fatalf("expected one count request, got %d", len(c.countRequests))
+		}
+		req := c.countRequests[0]
+		if req.CollectionName != CollectionName("p1") {
+			t.Errorf("collection = %q", req.CollectionName)
+		}
+		if !req.GetExact() {
+			t.Error("the count must be exact: this decides whether a datasource has an index at all, and an estimate near zero is the one place it could answer wrongly")
+		}
+		if req.GetFilter() == nil || len(req.GetFilter().GetMust()) == 0 {
+			t.Error("the count must be scoped to this datasource, or one warehouse's points would vouch for another's")
+		}
+	})
+
+	// The primary's points include those written before warehouse ids existed.
+	// A count that missed them would report an indexed datasource as empty and
+	// rebuild it on every run.
+	t.Run("the primary matches legacy points", func(t *testing.T) {
+		c := newFakeClient()
+		c.existing[CollectionName("p1")] = true
+		c.countResult = 7
+		r := NewWithClient(c)
+
+		if _, err := r.CountWarehousePoints(ctx, "p1", ""); err != nil {
+			t.Fatalf("CountWarehousePoints: %v", err)
+		}
+		if len(c.countRequests[0].GetFilter().GetShould()) == 0 {
+			t.Error("the default datasource must also match points with no warehouse id, as DeleteWarehousePoints does")
+		}
+	})
+
+	t.Run("requires a project", func(t *testing.T) {
+		r := NewWithClient(newFakeClient())
+		if _, err := r.CountWarehousePoints(ctx, "", "wh"); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+}
+
+// The orphan sweep deletes the points of datasources a project no longer has,
+// and protects every id it was told to keep.
+//
+// The filter is what this test is about: it is a must-not over the kept ids, so
+// a point is removed only when it matches none of them. Asserted on the request
+// rather than on a result, because a fake cannot tell you which points a
+// filter would have matched.
+func TestDeleteUnknownWarehousePoints(t *testing.T) {
+	kept := func(req *pb.DeletePoints) map[string]bool {
+		out := map[string]bool{}
+		for _, c := range req.GetPoints().GetFilter().GetMustNot() {
+			if m := c.GetField(); m != nil {
+				out[m.GetMatch().GetKeyword()] = true
+			}
+			if c.GetIsEmpty() != nil {
+				out["<empty>"] = true
+			}
+		}
+		return out
+	}
+
+	t.Run("keeps what it is told to and removes the rest", func(t *testing.T) {
+		f := newFakeClient()
+		f.existing[CollectionName("p1")] = true
+		f.countResult = 7
+		r := NewWithClient(f)
+
+		removed, err := r.DeleteUnknownWarehousePoints(context.Background(), "p1", []string{"wh_a", "wh_b"})
+		if err != nil {
+			t.Fatalf("DeleteUnknownWarehousePoints: %v", err)
+		}
+		if removed != 7 {
+			t.Errorf("removed = %d, want 7", removed)
+		}
+		if len(f.deleteRequests) != 1 {
+			t.Fatalf("expected one delete, got %d", len(f.deleteRequests))
+		}
+		got := kept(f.deleteRequests[0])
+		if !got["wh_a"] || !got["wh_b"] {
+			t.Errorf("both configured datasources must be protected: %v", got)
+		}
+		if got["<empty>"] {
+			t.Error("legacy points belong to the default id, which is not among these — they are as orphaned as any other")
+		}
+	})
+
+	t.Run("the default id also protects points written before ids existed", func(t *testing.T) {
+		f := newFakeClient()
+		f.existing[CollectionName("p1")] = true
+		f.countResult = 1
+		r := NewWithClient(f)
+
+		if _, err := r.DeleteUnknownWarehousePoints(context.Background(), "p1", []string{"", "wh_b"}); err != nil {
+			t.Fatalf("DeleteUnknownWarehousePoints: %v", err)
+		}
+		got := kept(f.deleteRequests[0])
+		if !got[DefaultWarehouseID] {
+			t.Errorf("an empty id normalises to the default one: %v", got)
+		}
+		if !got["<empty>"] {
+			t.Error("a project that still has its original datasource must keep the points written before ids existed")
+		}
+	})
+
+	t.Run("nothing to remove writes nothing", func(t *testing.T) {
+		f := newFakeClient()
+		f.existing[CollectionName("p1")] = true
+		f.countResult = 0
+		r := NewWithClient(f)
+
+		removed, err := r.DeleteUnknownWarehousePoints(context.Background(), "p1", []string{"wh_a"})
+		if err != nil || removed != 0 {
+			t.Fatalf("removed = %d, err = %v", removed, err)
+		}
+		if len(f.deleteRequests) != 0 {
+			t.Error("an ordinary run with no orphans must not write to the store at all")
+		}
+	})
+
+	t.Run("an empty keep set is refused", func(t *testing.T) {
+		f := newFakeClient()
+		f.existing[CollectionName("p1")] = true
+		f.countResult = 99
+		r := NewWithClient(f)
+
+		if _, err := r.DeleteUnknownWarehousePoints(context.Background(), "p1", nil); err == nil {
+			t.Fatal("an empty keep set must be refused, not read as 'keep nothing'")
+		}
+		if len(f.deleteRequests) != 0 {
+			t.Fatal("a project always has a primary, so an empty set is a caller that failed to read it — nothing may be deleted")
+		}
+	})
+
+	t.Run("a missing collection is not an error", func(t *testing.T) {
+		f := newFakeClient()
+		r := NewWithClient(f)
+		removed, err := r.DeleteUnknownWarehousePoints(context.Background(), "p1", []string{"wh_a"})
+		if err != nil || removed != 0 {
+			t.Fatalf("removed = %d, err = %v", removed, err)
+		}
+	})
 }

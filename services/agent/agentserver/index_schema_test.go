@@ -2,11 +2,15 @@ package agentserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
+	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/discovery"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
@@ -285,4 +289,344 @@ func TestWarehouseIDOrDefault(t *testing.T) {
 	if got := warehouseIDOrDefault(models.WarehouseConfig{ID: "wh_b"}); got != "wh_b" {
 		t.Errorf("explicit id = %q, want wh_b", got)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// The two identities a reuse decision compares, which a display name cannot be
+// ---------------------------------------------------------------------------
+
+type stubEmbedProvider struct {
+	goembedding.Provider
+	model string
+	dims  int
+}
+
+func (s *stubEmbedProvider) ModelName() string { return s.model }
+func (s *stubEmbedProvider) Dimensions() int   { return s.dims }
+
+// A model NAME does not identify a deployment. Azure OpenAI returns the model
+// while its requests target a configured endpoint and deployment, and a gateway
+// alias can serve a different model under the same label — so an identity built
+// from the name alone keeps vectors the previous deployment produced.
+//
+// The width matters most: a reused run does not call EnsureCollection, so a
+// deployment of a different width leaves the collection at its old dimension
+// and search fails at query time with nothing pointing at the cause.
+func TestEmbeddingDeploymentIdentity_SeparatesDeployments(t *testing.T) {
+	provider := &stubEmbedProvider{model: "text-embedding-3-large", dims: 3072}
+
+	base := embeddingDeploymentIdentity(goembedding.ProjectConfig{
+		Provider: "azure-openai", Model: "text-embedding-3-large",
+		Config: map[string]string{"endpoint": "https://a.example", "deployment": "emb-a"},
+	}, provider)
+
+	same := embeddingDeploymentIdentity(goembedding.ProjectConfig{
+		Provider: "azure-openai", Model: "text-embedding-3-large",
+		// Written in the other order: a map's iteration order is not a change.
+		Config: map[string]string{"deployment": "emb-a", "endpoint": "https://a.example"},
+	}, provider)
+	if base != same {
+		t.Errorf("the same deployment must give the same identity:\n %s\n %s", base, same)
+	}
+
+	for name, cfg := range map[string]goembedding.ProjectConfig{
+		"another deployment on the same endpoint": {
+			Provider: "azure-openai", Model: "text-embedding-3-large",
+			Config: map[string]string{"endpoint": "https://a.example", "deployment": "emb-b"},
+		},
+		"another endpoint": {
+			Provider: "azure-openai", Model: "text-embedding-3-large",
+			Config: map[string]string{"endpoint": "https://b.example", "deployment": "emb-a"},
+		},
+		"another provider": {
+			Provider: "openai", Model: "text-embedding-3-large",
+			Config: map[string]string{"endpoint": "https://a.example", "deployment": "emb-a"},
+		},
+	} {
+		if got := embeddingDeploymentIdentity(cfg, provider); got == base {
+			t.Errorf("%s must give a different identity, got the same: %s", name, got)
+		}
+	}
+
+	// And a deployment of a different WIDTH, with every label unchanged.
+	narrower := embeddingDeploymentIdentity(goembedding.ProjectConfig{
+		Provider: "azure-openai", Model: "text-embedding-3-large",
+		Config: map[string]string{"endpoint": "https://a.example", "deployment": "emb-a"},
+	}, &stubEmbedProvider{model: "text-embedding-3-large", dims: 1536})
+	if narrower == base {
+		t.Error("a deployment of a different vector width must give a different identity")
+	}
+
+	// The configuration is hashed, never recorded: it can hold a key beside an
+	// endpoint, and this value is stored and logged.
+	if strings.Contains(base, "https://a.example") || strings.Contains(base, "emb-a") {
+		t.Errorf("the identity must not carry the configuration verbatim: %s", base)
+	}
+}
+
+// identityOf builds the provider and asks for the identity of the credential it
+// was built with, which is what the index path does. The identity is a function
+// because computing it is deliberately slow and only an index run wants it.
+func identityOf(t *testing.T, label string, p *models.Project, whID string, secrets *fakeSecretProvider) string {
+	t.Helper()
+	_, identity, err := initWarehouseProviderWithCredential(context.Background(), p, whID, secrets, "p1")
+	if err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+	return identity()
+}
+
+// The credential fingerprint identifies which identity collected an index's
+// sample rows, and is taken from the credential the provider was ACTUALLY
+// built with.
+//
+// Not a second, independent read of the secret: a credential rotating between
+// the two reads would have the index collect its samples under the old identity
+// while recording the new identity's fingerprint, and every later run would
+// then compare equal and go on reusing rows the current, more restricted
+// credential was never authorised to read.
+func TestInitWarehouseProviderWithCredential_Fingerprint(t *testing.T) {
+	key := gowarehouse.CredentialsKey("wh_1")
+	proj := func() *models.Project {
+		return &models.Project{
+			ID: "p1",
+			Warehouses: []models.WarehouseConfig{{
+				ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
+			}},
+		}
+	}
+
+	secrets := &fakeSecretProvider{store: map[string]string{"p1/" + key: "super-secret-dsn"}}
+	got := identityOf(t, "init", proj(), "wh_1", secrets)
+	if got == "" {
+		t.Fatal("a readable credential must produce a fingerprint")
+	}
+	if strings.Contains(got, "super-secret-dsn") {
+		t.Fatalf("the fingerprint must never carry the credential: %s", got)
+	}
+
+	// Stable for the same credential, different for another.
+	again := identityOf(t, "init again", proj(), "wh_1", secrets)
+	if again != got {
+		t.Error("the fingerprint must be stable for an unchanged credential")
+	}
+	secrets.store["p1/"+key] = "a-more-restricted-dsn"
+	swapped := identityOf(t, "init swapped", proj(), "wh_1", secrets)
+	if swapped == got {
+		t.Fatal("a swapped credential must change the fingerprint; otherwise the index keeps serving rows the previous identity read")
+	}
+
+	// A datasource with no stored credential runs on the ambient identity, and
+	// answers empty rather than failing — an ordinary shape, not a gap.
+	ambient := identityOf(t, "init with no credential", proj(), "wh_1", &fakeSecretProvider{store: map[string]string{}})
+	if ambient != "" {
+		t.Errorf("an ambient-credential datasource must answer empty, got %q", ambient)
+	}
+}
+
+// A datasource that NAMES a shared credential is fingerprinted from that slot,
+// because that is the credential the provider is built with.
+func TestInitWarehouseProviderWithCredential_FollowsASharedSlot(t *testing.T) {
+	shared, ok := gowarehouse.SharedCredentialKey("test-tabular-source", "team-warehouse")
+	if !ok {
+		t.Fatal("expected a legal shared key")
+	}
+	secrets := &fakeSecretProvider{store: map[string]string{
+		"p1/" + shared: "the-shared-dsn",
+		"p1/" + gowarehouse.CredentialsKey("wh_1"): "the-derived-dsn",
+	}}
+	withRef := &models.Project{ID: "p1", Warehouses: []models.WarehouseConfig{{
+		ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
+		Config: map[string]string{gowarehouse.CredentialRefKey: "team-warehouse"},
+	}}}
+	plain := &models.Project{ID: "p1", Warehouses: []models.WarehouseConfig{{
+		ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
+	}}}
+
+	fromShared := identityOf(t, "init with ref", withRef, "wh_1", secrets)
+	fromDerived := identityOf(t, "init plain", plain, "wh_1", secrets)
+	if fromShared == fromDerived {
+		t.Fatal("a datasource naming a shared credential must be fingerprinted from that slot, not its own")
+	}
+}
+
+// A stored credential the provider does not authenticate with is not an
+// identity, even though it is right there in the secret store.
+//
+// Switching a datasource to an ambient method does not delete the previous
+// method's secret — the config panel writes a replacement and never deletes —
+// so the stored value outlives the method that needed it. Hashing it would
+// record an identity that cannot move when the real one does: re-point the
+// deployment at another principal and every later comparison still finds the
+// same hash, so the index goes on serving sample rows as if the new principal
+// had read them.
+func TestInitWarehouseProviderWithCredential_AnIgnoredCredentialIsNotAnIdentity(t *testing.T) {
+	secrets := &fakeSecretProvider{store: map[string]string{
+		"p1/" + gowarehouse.CredentialsKey("wh_1"): "the-previous-methods-dsn",
+	}}
+	proj := func(method string) *models.Project {
+		return &models.Project{ID: "p1", Warehouses: []models.WarehouseConfig{{
+			ID: "wh_1", Provider: "test-tabular-source", Datasets: []string{"d1"},
+			Config: map[string]string{gowarehouse.AuthMethodKey: method},
+		}}}
+	}
+
+	ambient := identityOf(t, "init ambient", proj("ambient"), "wh_1", secrets)
+	if ambient != "" {
+		t.Errorf("a credential the method ignores must leave the identity unestablished, got %q", ambient)
+	}
+
+	// The same datasource, the same stored credential, under the method that
+	// does authenticate with it — so the empty answer above is the method's
+	// doing and not a broken read.
+	withCred := identityOf(t, "init password", proj("password"), "wh_1", secrets)
+	if withCred == "" {
+		t.Error("a credential the method authenticates with must produce a fingerprint")
+	}
+
+	// A method the provider does not declare cannot be reasoned about, so it
+	// answers the same way an ambient one does rather than assuming.
+	unknown := identityOf(t, "init undeclared", proj("invented"), "wh_1", secrets)
+	if unknown != "" {
+		t.Errorf("an undeclared method must leave the identity unestablished, got %q", unknown)
+	}
+}
+
+// A deployment whose vector width is not known yields NO identity, which
+// declines reuse.
+//
+// A provider reports 0 when the deployment leaves dimensions blank for
+// automatic detection — LiteLLM does — and the real width is only learned by
+// probing, which happens after the reuse decision and which a run that keeps its
+// index deliberately does not do. So repointing a proxy alias at a model of a
+// different width would leave every part of an identity built from labels
+// unchanged, and search would then fail against a collection of the old width.
+func TestEmbeddingDeploymentIdentity_UnknownWidthHasNoIdentity(t *testing.T) {
+	cfg := goembedding.ProjectConfig{
+		Provider: "litellm", Model: "text-embedding-3-large",
+		Config: map[string]string{"base_url": "https://gateway.example"},
+	}
+	if got := embeddingDeploymentIdentity(cfg, &stubEmbedProvider{model: "text-embedding-3-large", dims: 0}); got != "" {
+		t.Fatalf("an unknown width must yield no identity, got %q", got)
+	}
+	if got := embeddingDeploymentIdentity(cfg, &stubEmbedProvider{model: "text-embedding-3-large", dims: 3072}); got == "" {
+		t.Fatal("a known width must yield an identity")
+	}
+}
+
+// The recorded identity is a password hash, not a digest of the credential.
+//
+// For the password auth methods the stored credential IS the password, and a
+// deployment keeping its secrets in a provider-backed store deliberately keeps
+// them out of MongoDB. A plain SHA-256 put a verifier there: offline,
+// wordlist-speed, and — being deterministic and unsalted — equal across every
+// project that shares a password.
+func TestCredentialFingerprint_IsNotADigestOfTheCredential(t *testing.T) {
+	const password = "hunter2"
+	got := credentialFingerprint("p1", "wh_1", "postgres", password)
+
+	if got == "" {
+		t.Fatal("a credential must produce an identity")
+	}
+	if strings.Contains(got, password) {
+		t.Fatalf("the identity must never carry the credential: %s", got)
+	}
+	digest := sha256.Sum256([]byte(password))
+	if strings.Contains(got, hex.EncodeToString(digest[:])) {
+		t.Error("the identity must not be a digest of the credential; a database dump would then be a password verifier")
+	}
+	if !strings.HasPrefix(got, "a2:") {
+		t.Errorf("the identity must name the function that produced it, so a change of parameters is explicable: %s", got)
+	}
+
+	// Salted per datasource: the same password in two projects, or on two
+	// datasources, must not compare equal — equal fingerprints would say "these
+	// share a credential" to anyone reading the collection, and one
+	// precomputation would cover every row.
+	if credentialFingerprint("p2", "wh_1", "postgres", password) == got {
+		t.Error("the same credential in another project must not produce the same identity")
+	}
+	if credentialFingerprint("p1", "wh_2", "postgres", password) == got {
+		t.Error("the same credential on another datasource must not produce the same identity")
+	}
+
+	// And it still answers the question it exists for.
+	if credentialFingerprint("p1", "wh_1", "postgres", password) != got {
+		t.Error("the identity must be stable for an unchanged credential")
+	}
+	if credentialFingerprint("p1", "wh_1", "postgres", "hunter3") == got {
+		t.Error("a changed credential must change the identity")
+	}
+}
+
+// --- the withdrawal of a failed secondary -----------------------------------
+
+type fakeRetraction struct {
+	cleared     int
+	savedEmpty  int
+	clearErr    error
+	saveErr     error
+	savedRefs   []string
+	savedHashes []string
+}
+
+func (f *fakeRetraction) Clear(_ context.Context, _, _, hash string) error {
+	f.cleared++
+	f.savedHashes = append(f.savedHashes, hash)
+	return f.clearErr
+}
+
+func (f *fakeRetraction) SaveCatalog(_ context.Context, _, _, _ string, refs, _ []string) error {
+	if len(refs) == 0 {
+		f.savedEmpty++
+	}
+	f.savedRefs = append(f.savedRefs, refs...)
+	return f.saveErr
+}
+
+// A secondary that fails to index has what it cached withdrawn, and a
+// withdrawal that cannot clear the CACHE is an error — not a log line.
+//
+// The project would otherwise finish `ready` while that datasource's previous
+// sample rows stay readable under an unchanged configuration hash, after a
+// credential it can no longer use. Nothing else clears them: an ordinary
+// re-index no longer empties the cache up front.
+func TestRetractDatasource(t *testing.T) {
+	wh := models.WarehouseConfig{ID: "wh_b", Provider: "test-tabular-source", Datasets: []string{"d1"}}
+
+	t.Run("clears the cache and the record", func(t *testing.T) {
+		f := &fakeRetraction{}
+		if err := retractDatasource(context.Background(), f, f, nil, "p1", wh); err != nil {
+			t.Fatalf("retractDatasource: %v", err)
+		}
+		if f.cleared != 1 {
+			t.Errorf("the recorded structure must go with what it describes: %d clears", f.cleared)
+		}
+		if f.savedEmpty != 1 {
+			t.Errorf("an empty save is how this cache is told the datasource offers nothing: %d", f.savedEmpty)
+		}
+	})
+
+	t.Run("a cache that cannot be cleared is an error", func(t *testing.T) {
+		f := &fakeRetraction{saveErr: errors.New("connection reset by peer")}
+		err := retractDatasource(context.Background(), f, f, nil, "p1", wh)
+		if err == nil {
+			t.Fatal("a cache that cannot be cleared must fail the run; the project would otherwise be ready over rows this run could not withdraw")
+		}
+		if !strings.Contains(err.Error(), "sample rows") {
+			t.Errorf("the error must say what stays readable: %v", err)
+		}
+	})
+
+	t.Run("a record that cannot be cleared is not", func(t *testing.T) {
+		// Belt and braces: a datasource with no cache is rebuilt whatever its
+		// record says, so this one stays a warning.
+		f := &fakeRetraction{clearErr: errors.New("connection reset by peer")}
+		if err := retractDatasource(context.Background(), f, f, nil, "p1", wh); err != nil {
+			t.Fatalf("a failed record clear must not fail the run: %v", err)
+		}
+		if f.savedEmpty != 1 {
+			t.Error("the cache must still be cleared when the record could not be")
+		}
+	})
 }

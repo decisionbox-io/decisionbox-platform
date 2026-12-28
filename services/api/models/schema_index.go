@@ -35,6 +35,17 @@ const (
 	SchemaIndexPhaseSchemaDiscovery  = "schema_discovery" // per-table columns + samples (the longest leg on big warehouses)
 	SchemaIndexPhaseDescribingTables = "describing_tables"
 	SchemaIndexPhaseEmbedding        = "embedding"
+	// SchemaIndexPhaseStructureFingerprint is the cheap structural read a run
+	// takes before deciding whether it has anything to rebuild.
+	SchemaIndexPhaseStructureFingerprint = "structure_fingerprint"
+)
+
+// What an index run did. Stamped on SchemaIndexRun.Outcome. An absent value
+// means rebuilt: every run recorded before this existed rebuilt, because that
+// was the only thing a run could do.
+const (
+	SchemaIndexOutcomeRebuilt = "rebuilt"
+	SchemaIndexOutcomeReused  = "reused"
 )
 
 // SchemaIndexRunKindTables is the object kind stamped on a run record for a
@@ -70,8 +81,17 @@ type SchemaIndexRun struct {
 	// milliseconds. A map (not fixed columns) so new phases slot in freely.
 	PhaseDurations map[string]int64 `bson:"phase_durations,omitempty" json:"phase_durations,omitempty"`
 	// TokensIn / TokensOut are the blurb-LLM token totals for this datasource.
-	TokensIn   int       `bson:"tokens_in,omitempty" json:"tokens_in,omitempty"`
-	TokensOut  int       `bson:"tokens_out,omitempty" json:"tokens_out,omitempty"`
+	TokensIn  int `bson:"tokens_in,omitempty" json:"tokens_in,omitempty"`
+	TokensOut int `bson:"tokens_out,omitempty" json:"tokens_out,omitempty"`
+	// Outcome is whether this run rebuilt the index or reused what was already
+	// there (SchemaIndexOutcome*), and Reason is the word for why. Empty on
+	// every record written before the two existed, which means rebuilt — that
+	// was the only thing a run could do. A reused run has generated no
+	// descriptions and spent no tokens, so its counts already hint at it;
+	// these say it outright, which is what the dashboard reports and what
+	// anything asking "did this run change anything?" reads.
+	Outcome    string    `bson:"outcome,omitempty" json:"outcome,omitempty"`
+	Reason     string    `bson:"reason,omitempty" json:"reason,omitempty"`
 	StartedAt  time.Time `bson:"started_at" json:"started_at"`
 	FinishedAt time.Time `bson:"finished_at" json:"finished_at"`
 }

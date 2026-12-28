@@ -423,6 +423,9 @@ func (r *KubernetesRunner) RunIndexSchema(ctx context.Context, opts IndexSchemaO
 	if opts.RunID != "" {
 		args = append(args, "--run-id", opts.RunID)
 	}
+	if opts.Force {
+		args = append(args, "--force")
+	}
 	deadline := int64(30 * 60) // 30 minutes
 
 	job := r.buildJob(jobSpec{

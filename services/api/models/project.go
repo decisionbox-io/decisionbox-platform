@@ -193,6 +193,22 @@ type Project struct {
 	SchemaIndexError     string     `bson:"schema_index_error,omitempty" json:"schema_index_error,omitempty"`
 	SchemaIndexUpdatedAt *time.Time `bson:"schema_index_updated_at,omitempty" json:"schema_index_updated_at,omitempty"`
 
+	// SchemaIndexForce is a transient marker: the operator asked for the next
+	// index run to rebuild every datasource regardless of whether its
+	// structure has changed. Set while /reindex holds the project, read by the
+	// worker when it claims the run, and cleared by the run's terminal
+	// transition.
+	//
+	// It lives on the project because that is the only channel between the
+	// handler and the run: the handler hands off by setting pending_indexing
+	// and the worker claims it later, so a request made in the handler has
+	// nowhere else to wait. Same pattern as the re-index cleanup marker beside
+	// it, and like that one it is not surfaced on the API — it is a
+	// request-in-flight, not a project setting. Deliberately NOT cleared when a
+	// crashed run is requeued: the operator's request has not been honoured
+	// yet.
+	SchemaIndexForce bool `bson:"schema_index_force,omitempty" json:"-"`
+
 	// ValidationEnabled is the per-project toggle for the LLM-native
 	// verifier + refuter pipeline. Nil means "use the deployment
 	// default" (true). When false, the discovery orchestrator skips

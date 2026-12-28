@@ -57,9 +57,25 @@ function runDurationMs(run: SchemaIndexRun): number | null {
 }
 
 function StatusBadge({ status }: { status: string }) {
-  if (status === 'ready') return <Badge color="green" variant="light" size="sm">Ready</Badge>;
-  if (status === 'failed') return <Badge color="red" variant="light" size="sm">Failed</Badge>;
-  return <Badge color="gray" variant="light" size="sm">{status || 'Unknown'}</Badge>;
+  if (status === 'ready') return <Badge color="green" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Ready</Badge>;
+  if (status === 'failed') return <Badge color="red" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Failed</Badge>;
+  return <Badge color="gray" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>{status || 'Unknown'}</Badge>;
+}
+
+// OutcomeBadge says what a run DID, as opposed to how it ended.
+//
+// The two are different questions and the history table could not answer the
+// first: a run that kept the existing index and one that rebuilt it both show
+// `ready`, the same object count and a timestamp, and the only hint was a zero
+// in the Blurbs column. Older records carry no outcome at all, which means
+// rebuilt — that was the only thing a run could do — so they render as such
+// rather than as unknown.
+function OutcomeBadge({ run }: { run: SchemaIndexRun }) {
+  if (run.status !== 'ready') return <Text size="xs" c="dimmed">—</Text>;
+  if (run.outcome === 'reused') {
+    return <Badge color="gray" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }} title="The structure had not changed, so the existing index was kept: no descriptions written, no vectors computed, nothing spent.">No change</Badge>;
+  }
+  return <Badge color="blue" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Rebuilt</Badge>;
 }
 
 export default function SchemaIndexHistory({ projectId, datasourceId, datasourceName }: Props) {
@@ -172,7 +188,7 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
       if (status?.cached === false) {
         return (
           <Group gap="xs" wrap="nowrap">
-            <Badge color="yellow" variant="light" size="sm">Ready, no usable cache</Badge>
+            <Badge color="yellow" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Ready, no usable cache</Badge>
             <Text size="xs" c="orange">
               No cached schema matches this data source&apos;s current configuration — it expired, was
               cleared, or the configuration changed. Re-index to rebuild it.
@@ -195,7 +211,14 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
       return (
         <Group gap="xs" wrap="nowrap">
           <StatusBadge status="ready" />
-          <Text size="xs" c="dimmed">{latest.objects_indexed} {objectNoun(latest.kind)} indexed{when ? ` · ${when}` : ''}</Text>
+          <Text size="xs" c="dimmed">
+            {latest.objects_indexed} {objectNoun(latest.kind)} indexed{when ? ` · ${when}` : ''}
+            {/* A run that kept the existing index renders identically to one
+                that rebuilt it otherwise — same badge, same count, same
+                timestamp — so without this the operator cannot tell that the
+                last Re-index did nothing. */}
+            {latest.outcome === 'reused' ? ' · nothing to rebuild — the structure had not changed' : ''}
+          </Text>
         </Group>
       );
     }
@@ -234,6 +257,7 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
 
       {hasRuns && (
         <Collapse in={open}>
+          <Table.ScrollContainer minWidth={660}>
           <Table striped withTableBorder fz="xs" verticalSpacing={4} horizontalSpacing="sm">
             <Table.Thead>
               <Table.Tr>
@@ -241,6 +265,7 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
                 <Table.Th>{objectsHeader}</Table.Th>
                 <Table.Th>Blurbs</Table.Th>
                 <Table.Th>Duration</Table.Th>
+                <Table.Th>Result</Table.Th>
                 <Table.Th>Status</Table.Th>
                 <Table.Th>Error</Table.Th>
               </Table.Tr>
@@ -254,6 +279,7 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
                     <Table.Td>{run.objects_indexed}</Table.Td>
                     <Table.Td>{run.blurbs_generated}</Table.Td>
                     <Table.Td>{ms != null ? formatDuration(ms) : '—'}</Table.Td>
+                    <Table.Td><OutcomeBadge run={run} /></Table.Td>
                     <Table.Td><StatusBadge status={run.status} /></Table.Td>
                     <Table.Td>
                       {run.error
@@ -265,6 +291,7 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
               })}
             </Table.Tbody>
           </Table>
+          </Table.ScrollContainer>
         </Collapse>
       )}
     </Stack>

@@ -46,10 +46,21 @@ type ProviderMeta struct {
 	DefaultPricing *WarehousePricing `json:"default_pricing,omitempty"`
 }
 
+// AuthMethodKey is the datasource-config key holding the ID of the auth method
+// an operator chose. Declared here because it is the counterpart of AuthMethod.ID
+// — the config says which of a provider's declared methods is in force.
+const AuthMethodKey = "auth_method"
+
+// FieldTypeCredential is the ConfigField type of a field whose value is a
+// secret: stored in the secret provider under the datasource's credential key,
+// never in the project config. A method that declares one authenticates with
+// what the operator stored; see AuthMethod.UsesStoredCredential.
+const FieldTypeCredential = "credential"
+
 // AuthMethod describes an authentication option for a warehouse provider.
 // Each provider declares its supported auth methods. The UI renders a
 // selector and shows auth-method-specific fields. The selected method ID
-// is stored in the project config as "auth_method".
+// is stored in the project config as AuthMethodKey.
 type AuthMethod struct {
 	ID          string        `json:"id"`          // e.g. "adc", "sa_key", "password", "assume_role"
 	Name        string        `json:"name"`        // display name: "Application Default Credentials"

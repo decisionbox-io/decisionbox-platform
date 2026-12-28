@@ -690,6 +690,41 @@ curl -X DELETE http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011
 
 ## Schema index
 
+### POST /api/v1/projects/{id}/reindex
+
+Ask the agent to bring the project's schema index up to date with the warehouse as it is now. Requires `member`.
+
+The agent decides what that costs. It reads the source's structure first — the set of tables and each one's column names and types, which most sources answer in one query per dataset — and compares it with what the last successful index was built from. **When nothing has changed and the index is intact, it keeps what is there**: no table descriptions bought again, no embeddings recomputed, no vectors rewritten, and the run finishes in seconds. Otherwise it rebuilds as before.
+
+Query parameters:
+
+- `force` — rebuild every data source regardless of whether its structure has changed (default `false`). Accepts the usual boolean spellings; anything else is `false`.
+
+```bash
+# Up to date with the warehouse; keeps the index if nothing moved.
+curl -X POST http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/reindex
+
+# Rebuild regardless.
+curl -X POST "http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/reindex?force=true"
+```
+
+```json
+{ "data": { "status": "pending_indexing" } }
+```
+
+Use `force` for what a structure comparison cannot see, since none of it changes the warehouse: a **manual schema edit**, a **newly added business definition** at the source, or a **description you want regenerated**. A forced re-index drops the current index first and rebuilds from scratch, which costs time and LLM tokens and **discards every manual schema edit** (the edit history lets you re-apply the ones that still make sense).
+
+Responses:
+
+| Status | Meaning |
+|---|---|
+| `202` | Accepted; the project is queued for the worker. |
+| `404` | No such project. |
+| `409` | A schema-index run is in flight (cancel it first), or another re-index is performing its cleanup. |
+| `500` / `502` | A forced re-index could not clear the existing index; the project is parked in `needs_reindex` and the request is safe to retry. |
+
+The run reports which it did — see `outcome` on the run history below. Full background: [Schema Indexing](../guides/schema-indexing.md#what-a-re-index-costs-and-when-it-costs-nothing).
+
 ### GET /api/v1/projects/{id}/schema-index/runs
 
 Return the durable per-datasource schema-index run history, newest `finished_at` first.
@@ -716,7 +751,9 @@ curl "http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/schema-inde
         "objects_indexed": 42,
         "blurbs_generated": 42,
         "status": "ready",
-        "phase_durations": { "schema_discovery": 3200, "describing_tables": 12800, "embedding": 540 },
+        "outcome": "rebuilt",
+        "reason": "structure_changed",
+        "phase_durations": { "structure_fingerprint": 410, "schema_discovery": 3200, "describing_tables": 12800, "embedding": 540 },
         "tokens_in": 10240,
         "tokens_out": 5120,
         "started_at": "2026-09-11T14:19:40Z",
@@ -728,6 +765,13 @@ curl "http://localhost:8080/api/v1/projects/507f1f77bcf86cd799439011/schema-inde
 ```
 
 A `failed` run carries the same shape with `"status": "failed"` and an `"error"` string.
+
+`outcome` is what the run DID, as opposed to how it ended:
+
+- `rebuilt` — the index was rebuilt from the source.
+- `reused` — the structure had not changed and the existing index was kept. `blurbs_generated` and the token totals are `0`, and `objects_indexed` is the number of points that were kept.
+
+`reason` is the word for why: `unchanged`, `structure_changed`, `blurb_model_changed`, `embedding_model_changed`, `embedding_model_unknown`, `credential_changed`, `credential_unknown`, `no_points`, `points_incomplete`, `cache_incomplete`, `cache_empty`, `no_structure`, `no_baseline` or `forced`. A record written before these two fields existed carries neither, which means `rebuilt` — that was the only thing a run could do.
 
 ### GET /api/v1/projects/{id}/schema-cache/tables
 

@@ -246,6 +246,8 @@ func (r *stubProjectRepo) CountWithWarehouse(context.Context) (int, error)      
 func (r *stubProjectRepo) SetSchemaIndexStatus(context.Context, string, string, string) error {
 	return nil
 }
+func (r *stubProjectRepo) RequestForcedReindex(context.Context, string) error { return nil }
+
 func (r *stubProjectRepo) BeginReindex(context.Context, string, time.Time) (bool, error) {
 	return true, nil
 }

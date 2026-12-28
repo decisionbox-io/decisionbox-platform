@@ -464,6 +464,51 @@ var schema = []struct {
 		},
 	},
 	{
+		// The structure a datasource's index was built from. Read once at the
+		// start of an index run and replaced at the end of a successful one,
+		// so the access pattern is a single point lookup.
+		//
+		// No TTL, deliberately. The cache this describes has one, and that
+		// asymmetry is the point: a fingerprint reaped alongside the cache
+		// would leave the next index unable to tell a reaped cache from a
+		// changed warehouse. It is purged with the project instead.
+		Name: "project_schema_fingerprints",
+		Indexes: []mongo.IndexModel{
+			// One current document per datasource per configuration, which is
+			// also the only read. Unique so two concurrent index runs of the
+			// same datasource cannot leave two structures behind for the next
+			// run to choose between.
+			{
+				Keys: bson.D{
+					{Key: "project_id", Value: 1},
+					{Key: "warehouse_id", Value: 1},
+					{Key: "warehouse_hash", Value: 1},
+				},
+				Options: options.Index().SetUnique(true),
+			},
+			// Project delete fans out one DeleteMany per collection.
+			{Keys: bson.D{{Key: "project_id", Value: 1}}},
+		},
+	},
+	{
+		// Detected structural changes, append-only.
+		Name: "project_schema_changes",
+		Indexes: []mongo.IndexModel{
+			// Newest changes for a project, optionally for one datasource —
+			// the order a review reads them in.
+			{Keys: bson.D{{Key: "project_id", Value: 1}, {Key: "detected_at", Value: -1}}},
+			{Keys: bson.D{
+				{Key: "project_id", Value: 1},
+				{Key: "warehouse_id", Value: 1},
+				{Key: "detected_at", Value: -1},
+			}},
+			// No TTL and no unique key: this is the durable record of what
+			// changed, like project_schema_edits. Two changes to the same
+			// datasource are two records, so nothing here is keyed to collapse
+			// them.
+		},
+	},
+	{
 		Name: "project_schema_index_logs",
 		Indexes: []mongo.IndexModel{
 			// Dashboard poll path: by project_id ordered by created_at.

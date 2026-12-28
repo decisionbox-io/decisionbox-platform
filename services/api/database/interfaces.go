@@ -76,6 +76,12 @@ type ProjectRepo interface {
 	// than staleIndexingBefore) and refusing a fresh one — returning false when
 	// another cleanup is in progress. See database.ProjectRepository.BeginReindex.
 	BeginReindex(ctx context.Context, id string, staleIndexingBefore time.Time) (bool, error)
+	// RequestForcedReindex marks the project's next index run as forced: it
+	// must rebuild every datasource regardless of whether its structure has
+	// changed. Called while /reindex holds the project in the cleanup lock, so
+	// no worker can claim the run in between; cleared by the run's terminal
+	// transition. See database.ProjectRepository.RequestForcedReindex.
+	RequestForcedReindex(ctx context.Context, id string) error
 }
 
 // DiscoveryRepo abstracts discovery read operations for handler unit testing.

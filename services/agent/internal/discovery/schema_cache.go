@@ -23,7 +23,71 @@ type SchemaCache interface {
 	// nothing about a run would look wrong until the cache disappeared under
 	// a project in daily use.
 	Touch(ctx context.Context, projectID, warehouseID, warehouseHash string) error
+	// CachedKeys is the set of table keys cached for this configuration.
+	// Required, not optional: an implementation quietly without it would make
+	// the completeness check impossible, and the skip would fire over a cache
+	// nobody had checked.
+	CachedKeys(ctx context.Context, projectID, warehouseID, warehouseHash string) (map[string]struct{}, error)
 }
+
+// SchemaColumnReader is optionally implemented by a SchemaCache that can also
+// return a table's cached columns. Optional because it serves only the
+// column-level detail of a change record: without it a changed table is still
+// named and its columns reported as unknown.
+type SchemaColumnReader interface {
+	ColumnsFor(ctx context.Context, projectID, warehouseID, warehouseHash string, keys []string) (map[string][]models.ColumnInfo, error)
+}
+
+// The real cache must satisfy it, asserted at compile time for the same reason
+// CatalogCache is: every use is a type assertion, so a repository that stopped
+// matching would not fail to build — it would silently stop being one, and
+// every change record would report its columns as unknown while reporting
+// success.
+var _ SchemaColumnReader = (*database.SchemaCacheRepository)(nil)
+
+// BeforeRebuild is an optional hook run once a datasource's index is going to
+// be REBUILT, before anything destructive, and never on a run that keeps its
+// index. An error fails the run.
+//
+// It exists for the embedding pre-flight — one ping embedding, so a
+// credential or quota error surfaces immediately rather than twenty minutes
+// in. Up front, that left a project with a perfectly good index unable even
+// to confirm it while the embedding service was down.
+type BeforeRebuild func(ctx context.Context) error
+
+// Fingerprinter reads a source's structure as cheaply as the source allows.
+// The concrete SchemaFingerprinter satisfies it; the interface exists so the
+// indexer's tests can supply a structure without a warehouse.
+type Fingerprinter interface {
+	ReadStructure(ctx context.Context) (StructureRead, error)
+}
+
+// FingerprintStore persists what a datasource's structure was as of its last
+// successful index. Satisfied by database.SchemaFingerprintRepository.
+//
+// A nil store disables the mechanism and every index run rebuilds, which is
+// the right default for a caller that has not wired it.
+type FingerprintStore interface {
+	Find(ctx context.Context, projectID, warehouseID, warehouseHash string) (*models.SchemaFingerprintEntry, error)
+	Save(ctx context.Context, entry *models.SchemaFingerprintEntry) error
+	Validate(ctx context.Context, projectID, warehouseID, warehouseHash, runID string) error
+	// Clear removes the record, for a run that rebuilt but cannot say what
+	// from. Required rather than optional: without it such a run leaves a
+	// record describing an index that no longer exists, and a later run whose
+	// warehouse happens to match it skips over the wrong index.
+	Clear(ctx context.Context, projectID, warehouseID, warehouseHash string) error
+}
+
+// ChangeRecorder appends the record of a detected structural change.
+// Satisfied by database.SchemaChangeRepository.
+type ChangeRecorder interface {
+	Record(ctx context.Context, rec *models.SchemaChangeRecord) error
+}
+
+var (
+	_ FingerprintStore = (*database.SchemaFingerprintRepository)(nil)
+	_ ChangeRecorder   = (*database.SchemaChangeRepository)(nil)
+)
 
 // CatalogCache is optionally implemented by a SchemaCache that can also
 // persist the refs a catalog source offers.

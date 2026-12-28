@@ -23,11 +23,26 @@ func TestSchemaIndexStatusConstants_Agent(t *testing.T) {
 	}
 }
 
+func TestSchemaIndexOutcomeConstants_Agent(t *testing.T) {
+	cases := map[string]string{
+		SchemaIndexOutcomeRebuilt: "rebuilt",
+		SchemaIndexOutcomeReused:  "reused",
+	}
+	for got, want := range cases {
+		if got != want {
+			t.Errorf("outcome constant = %q, want %q", got, want)
+		}
+	}
+}
+
 func TestSchemaIndexPhaseConstants_Agent(t *testing.T) {
 	cases := map[string]string{
 		SchemaIndexPhaseListingTables:    "listing_tables",
 		SchemaIndexPhaseDescribingTables: "describing_tables",
 		SchemaIndexPhaseEmbedding:        "embedding",
+		// The two services read and write the same documents, so a phase name
+		// that drifted between them would silently stop matching.
+		SchemaIndexPhaseStructureFingerprint: "structure_fingerprint",
 	}
 	for got, want := range cases {
 		if got != want {

@@ -78,6 +78,10 @@ type IndexSchemaOptions struct {
 	// goroutine calls it synchronously; callbacks that need IO should
 	// queue the work and return fast.
 	OnLogLine func(line string)
+	// Force asks the run to rebuild every datasource even when its structure
+	// has not changed since the last index. The operator's override, set by
+	// /reindex?force=true and carried to the agent as --force.
+	Force bool
 }
 
 // RunSyncOptions configures a synchronous agent invocation (e.g., test-connection).
