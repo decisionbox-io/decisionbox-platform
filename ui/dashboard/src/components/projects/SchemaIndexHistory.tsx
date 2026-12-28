@@ -57,9 +57,9 @@ function runDurationMs(run: SchemaIndexRun): number | null {
 }
 
 function StatusBadge({ status }: { status: string }) {
-  if (status === 'ready') return <Badge color="green" variant="light" size="sm">Ready</Badge>;
-  if (status === 'failed') return <Badge color="red" variant="light" size="sm">Failed</Badge>;
-  return <Badge color="gray" variant="light" size="sm">{status || 'Unknown'}</Badge>;
+  if (status === 'ready') return <Badge color="green" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Ready</Badge>;
+  if (status === 'failed') return <Badge color="red" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Failed</Badge>;
+  return <Badge color="gray" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>{status || 'Unknown'}</Badge>;
 }
 
 // OutcomeBadge says what a run DID, as opposed to how it ended.
@@ -73,9 +73,9 @@ function StatusBadge({ status }: { status: string }) {
 function OutcomeBadge({ run }: { run: SchemaIndexRun }) {
   if (run.status !== 'ready') return <Text size="xs" c="dimmed">—</Text>;
   if (run.outcome === 'reused') {
-    return <Badge color="gray" variant="light" size="sm" title="The structure had not changed, so the existing index was kept: no descriptions written, no vectors computed, nothing spent.">No change</Badge>;
+    return <Badge color="gray" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }} title="The structure had not changed, so the existing index was kept: no descriptions written, no vectors computed, nothing spent.">No change</Badge>;
   }
-  return <Badge color="blue" variant="light" size="sm">Rebuilt</Badge>;
+  return <Badge color="blue" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Rebuilt</Badge>;
 }
 
 export default function SchemaIndexHistory({ projectId, datasourceId, datasourceName }: Props) {
@@ -188,7 +188,7 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
       if (status?.cached === false) {
         return (
           <Group gap="xs" wrap="nowrap">
-            <Badge color="yellow" variant="light" size="sm">Ready, no usable cache</Badge>
+            <Badge color="yellow" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Ready, no usable cache</Badge>
             <Text size="xs" c="orange">
               No cached schema matches this data source&apos;s current configuration — it expired, was
               cleared, or the configuration changed. Re-index to rebuild it.
@@ -257,6 +257,7 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
 
       {hasRuns && (
         <Collapse in={open}>
+          <Table.ScrollContainer minWidth={660}>
           <Table striped withTableBorder fz="xs" verticalSpacing={4} horizontalSpacing="sm">
             <Table.Thead>
               <Table.Tr>
@@ -290,6 +291,7 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
               })}
             </Table.Tbody>
           </Table>
+          </Table.ScrollContainer>
         </Collapse>
       )}
     </Stack>
