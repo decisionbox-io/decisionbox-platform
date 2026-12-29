@@ -84,7 +84,7 @@ Last checked over 7 days ago?    → read the structure, re-read the tables that
 Otherwise                        → no warehouse traffic
 ```
 
-A repair makes no LLM call and says what it is doing on the run's phase line. See [When a discovery run repairs the cache](../guides/schema-indexing.md#when-a-discovery-run-repairs-the-cache).
+A repair makes no LLM call, and the run's `phase_detail` says what it is doing. See [When a discovery run repairs the cache](../guides/schema-indexing.md#when-a-discovery-run-repairs-the-cache).
 
 A compact Level-0 catalog (one line per table: name, column count, row count, keyword hints, joins) is injected into the exploration prompt via `{{SCHEMA_INFO}}`. The agent fetches per-table column lists and sample rows on demand during exploration via `lookup_schema` (up to 10 tables per call, 30 calls per run) or `search_tables` (semantic query against the per-project Qdrant index, 30 calls per run). See [On-Demand Schema](../architecture/agent-on-demand-schema.md) for the rationale (the previous "always inject L1 detail" approach exhausted the Bedrock 1M-token context on long runs).
 
