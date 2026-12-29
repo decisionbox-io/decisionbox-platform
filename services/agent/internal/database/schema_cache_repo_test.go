@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// Unit tests for capSampleData / capSampleValue / capSampleString /
+// Unit tests for CapSampleData / capSampleValue / capSampleString /
 // capSampleBinary. The integration suite (build tag `integration`)
 // covers the full Save round-trip against a live Mongo container;
 // these tests pin the truncation contract without paying the
@@ -155,8 +155,8 @@ func TestCapSampleValue_NonStringPassesThrough(t *testing.T) {
 }
 
 func TestCapSampleData_NilInputReturnsNil(t *testing.T) {
-	if got := capSampleData(nil); got != nil {
-		t.Errorf("capSampleData(nil) = %v, want nil so BSON omitempty drops the field", got)
+	if got := CapSampleData(nil); got != nil {
+		t.Errorf("CapSampleData(nil) = %v, want nil so BSON omitempty drops the field", got)
 	}
 }
 
@@ -165,7 +165,7 @@ func TestCapSampleData_RowCountCapped(t *testing.T) {
 	for i := range rows {
 		rows[i] = map[string]interface{}{"k": i}
 	}
-	got := capSampleData(rows)
+	got := CapSampleData(rows)
 	if len(got) != schemaCacheSampleRowLimit {
 		t.Errorf("rows = %d, want %d", len(got), schemaCacheSampleRowLimit)
 	}
@@ -183,7 +183,7 @@ func TestCapSampleData_ValuesTruncatedPerRow(t *testing.T) {
 		{"a": huge, "b": short, "c": 7},
 		{"a": "another " + huge},
 	}
-	got := capSampleData(rows)
+	got := CapSampleData(rows)
 	if len(got) != 2 {
 		t.Fatalf("rows = %d, want 2", len(got))
 	}
@@ -204,9 +204,9 @@ func TestCapSampleData_ValuesTruncatedPerRow(t *testing.T) {
 func TestCapSampleData_DoesNotMutateInput(t *testing.T) {
 	huge := strings.Repeat("y", schemaCacheSampleValueMaxRunes*2)
 	rows := []map[string]interface{}{{"a": huge}}
-	_ = capSampleData(rows)
+	_ = CapSampleData(rows)
 	if rows[0]["a"] != huge {
-		t.Errorf("input row mutated — capSampleData must return a copy")
+		t.Errorf("input row mutated — CapSampleData must return a copy")
 	}
 }
 
@@ -228,7 +228,7 @@ func TestCapSampleData_BoundsTotalDocSize(t *testing.T) {
 		row[key] = huge
 	}
 	rows := []map[string]interface{}{row, row, row, row, row, row}
-	got := capSampleData(rows)
+	got := CapSampleData(rows)
 
 	// Crude size estimate — sum of every value's len().
 	total := 0

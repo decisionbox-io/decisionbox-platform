@@ -21,9 +21,11 @@ type TableHash struct {
 // fingerprint reaped alongside it would leave the next index unable to tell a
 // reaped cache from a changed warehouse.
 //
-// Written only after a run that covered every table the structure named, so a
-// stored entry always describes an index that exists and is complete — see
-// SchemaIndexer.recordStructure for why no record beats an optimistic one.
+// The fingerprint fields are written only after an index run that covered every
+// table the structure named, so where they are set they describe an index that
+// exists and is complete — see SchemaIndexer.recordStructure for why no record
+// beats an optimistic one. A discovery run that repairs the cache removes them
+// and leaves only LastCheck.
 type SchemaFingerprintEntry struct {
 	ProjectID     string `bson:"project_id" json:"project_id"`
 	WarehouseID   string `bson:"warehouse_id" json:"warehouse_id"`
@@ -62,6 +64,19 @@ type SchemaFingerprintEntry struct {
 	ComputedAt  time.Time `bson:"computed_at" json:"computed_at"`
 	ValidatedAt time.Time `bson:"validated_at" json:"validated_at"`
 	RunID       string    `bson:"run_id,omitempty" json:"run_id,omitempty"`
+
+	// LastCheck is what a discovery run last knew about the source, for a
+	// datasource whose index nothing vouches for. It never certifies an index:
+	// an entry holding only this has no fingerprint, so an index run rebuilds.
+	LastCheck *SchemaCheck `bson:"last_check,omitempty" json:"last_check,omitempty"`
+}
+
+// SchemaCheck is a structure and when it was last seen to be current: what the
+// next staleness check compares against.
+type SchemaCheck struct {
+	At          time.Time   `bson:"at" json:"at"`
+	OverallHash string      `bson:"overall_hash" json:"overall_hash"`
+	TableHashes []TableHash `bson:"table_hashes" json:"table_hashes"`
 }
 
 // SchemaChangeRecord is one detected structural change, in
@@ -85,12 +100,9 @@ type SchemaChangeRecord struct {
 	PreviousHash string `bson:"previous_hash,omitempty" json:"previous_hash,omitempty"`
 	CurrentHash  string `bson:"current_hash" json:"current_hash"`
 	// PreviousComputedAt is when the structure this was compared against was
-	// read — which is how long the change could have been waiting.
+	// read, or last confirmed by a discovery run — which is how long the change
+	// could have been waiting.
 	PreviousComputedAt time.Time `bson:"previous_computed_at,omitempty" json:"previous_computed_at,omitempty"`
-	// BaselineMissing says the comparison had no recorded structure. An index
-	// run never writes a record in that state; the cadence check re-baselines
-	// and says so here rather than implying a change nobody can see.
-	BaselineMissing bool `bson:"baseline_missing,omitempty" json:"baseline_missing,omitempty"`
 
 	DetectedAt      time.Time `bson:"detected_at" json:"detected_at"`
 	DetectedByRunID string    `bson:"detected_by_run_id,omitempty" json:"detected_by_run_id,omitempty"`
