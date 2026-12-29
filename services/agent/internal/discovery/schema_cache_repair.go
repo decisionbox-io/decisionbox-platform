@@ -151,8 +151,14 @@ func (o *Orchestrator) recheckStructure(ctx context.Context, ds datasourceTarget
 	live := read.Fingerprint()
 	switch {
 	case base == nil:
-		// Nothing to compare with, so nothing can be said to have changed.
-		o.saveCheck(ctx, ds, live)
+		// Without a recorded structure, a row that differs from the source may
+		// be a hand edit as well as a change, and re-reading it could bring
+		// back a column somebody removed on purpose.
+		if delta := DiffFingerprints(fingerprintOfRows(cached), live); delta.Any() {
+			log.WithFields(applog.Fields{"added": len(delta.Added), "removed": len(delta.Removed), "changed": len(delta.Changed)}).
+				Warn("The cached schemas differ from the data source, and no earlier structure is recorded to tell a change from a hand edit; keeping them. Re-index to pick up the difference")
+		}
+		o.saveCheck(ctx, ds, checkedNow(live))
 	case live.Overall != base.OverallHash:
 		return o.repairChanged(ctx, ds, cached, base, read)
 	case base.fingerprint != "":
@@ -160,7 +166,7 @@ func (o *Orchestrator) recheckStructure(ctx context.Context, ds datasourceTarget
 			log.WithError(err).Warn("Could not record that this data source's structure is unchanged; the next run checks again")
 		}
 	default:
-		o.saveCheck(ctx, ds, live)
+		o.saveCheck(ctx, ds, checkedNow(live))
 	}
 	return cached, nil
 }
@@ -242,7 +248,7 @@ func (o *Orchestrator) rebuildCache(ctx context.Context, ds datasourceTarget) (*
 			return nil, errors.New("its catalog contains no usable items")
 		}
 		live := FingerprintCatalog(items)
-		o.commitRepair(ctx, ds, base, &live, nil, nil, func() error {
+		o.commitRepair(ctx, ds, base, checkedNow(live), &live, nil, nil, func() error {
 			return saveCatalogRefs(ctx, o.schemaCache, o.projectID, ds.id, ds.hash, items, indexable)
 		})
 		return &loadedDatasource{schemas: map[string]models.TableSchema{}, catalogRefs: catalogRefsOf(indexable)}, nil
@@ -265,14 +271,25 @@ func (o *Orchestrator) rebuildCache(ctx context.Context, ds datasourceTarget) (*
 	}
 	capSamples(schemas)
 
+	// The check describes only what was read, and one that may have missed
+	// something carries no time, so the next run checks again and finds it.
+	check := models.SchemaCheck{}
 	var after *Fingerprint
-	if readErr == nil {
+	if readErr != nil {
+		rows := fingerprintOfRows(schemas)
+		check.OverallHash, check.TableHashes = rows.Overall, rows.Tables
+	} else {
+		live := read.Fingerprint()
 		unread := missingFromIndex(read, keySet(schemas))
-		warnUnread(ds, unread, "they stay out of discovery until the next re-index")
-		fp := structureKnown(base, read.Fingerprint(), unread)
+		warnUnread(ds, unread, "the next run tries them again")
+		check = checkedNow(structureKnown(nil, live, unread))
+		if len(unread) > 0 {
+			check.At = time.Time{}
+		}
+		fp := structureKnown(base, live, unread)
 		after = &fp
 	}
-	o.commitRepair(ctx, ds, base, after, nil, read.ColumnsByKey(), func() error {
+	o.commitRepair(ctx, ds, base, check, after, nil, read.ColumnsByKey(), func() error {
 		return o.schemaCache.Save(ctx, o.projectID, ds.id, ds.hash, schemas)
 	})
 	return &loadedDatasource{schemas: schemas}, nil
@@ -358,8 +375,12 @@ func (o *Orchestrator) repairChanged(ctx context.Context, ds datasourceTarget, c
 		repaired[key] = schema
 	}
 
-	after := structureKnown(base, live, unread)
-	o.commitRepair(ctx, ds, base, &after, previous, read.ColumnsByKey(), func() error {
+	known := structureKnown(base, live, unread)
+	after := &known
+	if base.At.IsZero() {
+		after = nil // completing a rebuild: the tables are new to the cache, not to the source
+	}
+	o.commitRepair(ctx, ds, base, checkedNow(known), after, previous, read.ColumnsByKey(), func() error {
 		if err := o.schemaCache.DeleteTables(ctx, o.projectID, ds.id, ds.hash, delta.Removed); err != nil {
 			return err
 		}
@@ -376,8 +397,9 @@ func (o *Orchestrator) repairChanged(ctx context.Context, ds datasourceTarget, c
 // The change is recorded last, once the check that would find it again has been
 // stored, so it is recorded once however often a step before it failed.
 //
-// after is the structure now known, or nil when it could not be read.
-func (o *Orchestrator) commitRepair(ctx context.Context, ds datasourceTarget, base *structureBaseline, after *Fingerprint, previous map[string][]models.ColumnInfo, current map[string][]ColumnStructure, writeRows func() error) {
+// check is what the next run compares with. after is what the change record
+// compares base with, or nil when there is no change to speak of.
+func (o *Orchestrator) commitRepair(ctx context.Context, ds datasourceTarget, base *structureBaseline, check models.SchemaCheck, after *Fingerprint, previous map[string][]models.ColumnInfo, current map[string][]ColumnStructure, writeRows func() error) {
 	log := applog.WithField("datasource_id", ds.id)
 	if o.fingerprints != nil {
 		var expected string
@@ -399,7 +421,7 @@ func (o *Orchestrator) commitRepair(ctx context.Context, ds datasourceTarget, ba
 		log.WithError(err).Warn("Could not store the repaired schemas; they are used for this run only, and the next run repairs again")
 		return
 	}
-	if after == nil || o.fingerprints == nil || !o.saveCheck(ctx, ds, *after) || base == nil || o.schemaChanges == nil {
+	if o.fingerprints == nil || !o.saveCheck(ctx, ds, check) || after == nil || base == nil || o.schemaChanges == nil {
 		return
 	}
 	delta := DiffFingerprints(base.asFingerprint(), *after)
@@ -420,14 +442,25 @@ func (o *Orchestrator) commitRepair(ctx context.Context, ds datasourceTarget, ba
 }
 
 // saveCheck records the structure a run found, and reports whether it did.
-func (o *Orchestrator) saveCheck(ctx context.Context, ds datasourceTarget, fp Fingerprint) bool {
-	err := o.fingerprints.SaveCheck(ctx, o.projectID, ds.id, ds.hash, models.SchemaCheck{
-		At: time.Now().UTC(), OverallHash: fp.Overall, TableHashes: fp.Tables,
-	})
+func (o *Orchestrator) saveCheck(ctx context.Context, ds datasourceTarget, check models.SchemaCheck) bool {
+	err := o.fingerprints.SaveCheck(ctx, o.projectID, ds.id, ds.hash, check)
 	if err != nil {
 		applog.WithError(err).WithField("datasource_id", ds.id).Warn("Could not record this data source's structure; the next run checks it again")
 	}
 	return err == nil
+}
+
+func checkedNow(fp Fingerprint) models.SchemaCheck {
+	return models.SchemaCheck{At: time.Now().UTC(), OverallHash: fp.Overall, TableHashes: fp.Tables}
+}
+
+// fingerprintOfRows is the structure the cached rows describe.
+func fingerprintOfRows(schemas map[string]models.TableSchema) Fingerprint {
+	hashes := make(map[string]string, len(schemas))
+	for key, schema := range schemas {
+		hashes[key] = hashTable(key, columnStructuresFrom(schema.Columns))
+	}
+	return fingerprintFromHashes(hashes, "")
 }
 
 // structureKnown is the live structure with every table that could not be read

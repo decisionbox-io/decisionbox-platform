@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -33,6 +34,7 @@ type repairSource struct {
 	down     error                                            // every call fails
 	bulkErr  error                                            // only the structural read fails
 	noTable  map[string]bool                                  // tables whose own read fails
+	noList   map[string]bool                                  // datasets that fail to list, in bulk too
 	queryErr error
 
 	bulkCalls  int
@@ -49,6 +51,9 @@ func (w *repairSource) ListColumns(_ context.Context, dataset string) ([]gowareh
 	if err := errors.Join(w.down, w.bulkErr); err != nil {
 		return nil, err
 	}
+	if w.noList[dataset] {
+		return nil, errors.New("connection reset")
+	}
 	var out []gowarehouse.TableColumns
 	for name, cols := range w.tables[dataset] {
 		out = append(out, gowarehouse.TableColumns{Table: name, Columns: cols})
@@ -62,6 +67,9 @@ func (w *repairSource) ListTablesInDataset(_ context.Context, dataset string) ([
 	}
 	if w.down != nil {
 		return nil, w.down
+	}
+	if w.noList[dataset] {
+		return nil, errors.New("connection reset")
 	}
 	var out []string
 	for name := range w.tables[dataset] {
@@ -266,13 +274,15 @@ type repairRun struct {
 	changes *failingChanges
 	phases  *phaseLog
 	wh      string
+
+	datasets []string
 }
 
 func newRepairRun(t *testing.T, confirmed time.Duration) *repairRun {
 	t.Helper()
 	r := &repairRun{
 		t: t, source: newRepairSource(), cache: newMemCache(), changes: &failingChanges{},
-		prints: &memPrints{entries: map[string]*models.SchemaFingerprintEntry{}}, phases: &phaseLog{}, wh: "wh_a",
+		prints: &memPrints{entries: map[string]*models.SchemaFingerprintEntry{}}, phases: &phaseLog{}, wh: "wh_a", datasets: []string{"sales"},
 	}
 	r.index(confirmed)
 	return r
@@ -281,7 +291,7 @@ func newRepairRun(t *testing.T, confirmed time.Duration) *repairRun {
 // index puts the store in the state a completed index run leaves.
 func (r *repairRun) index(confirmed time.Duration) {
 	r.cache.rows[r.wh] = map[string]models.TableSchema{}
-	read, err := NewSchemaFingerprinter(SchemaFingerprinterOptions{Warehouse: r.source, Datasets: []string{"sales"}}).ReadStructure(context.Background())
+	read, err := NewSchemaFingerprinter(SchemaFingerprinterOptions{Warehouse: r.source, Datasets: r.datasets}).ReadStructure(context.Background())
 	if err != nil {
 		r.t.Fatalf("read structure: %v", err)
 	}
@@ -309,7 +319,7 @@ func (r *repairRun) orchestrator() *Orchestrator {
 	}
 	return &Orchestrator{
 		projectID: repairProject, runID: "run-9", warehouseID: r.wh, warehouseHash: repairHash,
-		warehouse: r.source, datasets: []string{"sales"}, aiClient: client,
+		warehouse: r.source, datasets: r.datasets, aiClient: client,
 		embedder:    &refusingEmbedder{t: r.t},
 		schemaCache: r.cache, fingerprints: r.prints, schemaChanges: r.changes,
 		statusReporter: newStatusReporter(r.phases, &fakeStepWriter{}, repairProject, "run-9", 100),
@@ -418,6 +428,50 @@ func TestRepair_ColdCacheWithoutReadableMetadataStillRebuilds(t *testing.T) {
 		t.Errorf("got %v", sortedTables(got))
 	}
 	r.noFingerprint()
+}
+
+// What a rebuild could not read is fetched by the next run, and is not reported
+// as a change at the source.
+func TestRepair_APartialRebuildIsCompletedByTheNextRun(t *testing.T) {
+	for name, breakIt := range map[string]func(*repairSource){
+		"a dataset does not list": func(w *repairSource) { w.noList = map[string]bool{"web": true} },
+		"a table does not read":   func(w *repairSource) { w.noTable = map[string]bool{"web.visits": true} },
+	} {
+		for _, known := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, baseline %t", name, known), func(t *testing.T) {
+				r := newRepairRun(t, time.Hour)
+				r.datasets = []string{"sales", "web"}
+				r.source.tables["web"] = map[string][]gowarehouse.ColumnSchema{"visits": cols("id", "INT64")}
+				r.index(time.Hour)
+				delete(r.cache.rows, r.wh)
+				if !known {
+					delete(r.prints.entries, r.wh)
+				}
+
+				breakIt(r.source)
+				if got := r.mustRun(); len(got) != 3 {
+					t.Fatalf("got %v, want the tables that could be read", sortedTables(got))
+				}
+				r.source.noList, r.source.noTable = nil, nil
+				r.source.reset()
+
+				if got := r.mustRun(); len(got) != 4 || len(r.cache.rows[r.wh]) != 4 {
+					t.Errorf("run has %v, cache has %v, want all four", sortedTables(got), sortedTables(r.cache.rows[r.wh]))
+				}
+				if !reflect.DeepEqual(r.source.tableReads, []string{"web.visits"}) {
+					t.Errorf("read %v, want only the missing table", r.source.tableReads)
+				}
+				if len(r.changes.records) != 0 {
+					t.Errorf("records = %+v, but the source never changed", r.changes.records)
+				}
+				r.source.reset()
+				if r.mustRun(); r.source.bulkCalls != 0 {
+					t.Error("the run after that checked again")
+				}
+				r.noFingerprint()
+			})
+		}
+	}
 }
 
 func TestRepair_ColdCacheWithoutAStoreStillRebuilds(t *testing.T) {
@@ -580,7 +634,9 @@ func TestRecheck_WithoutABaselineStoresOneAndRecordsNothing(t *testing.T) {
 	r := newRepairRun(t, time.Hour)
 	delete(r.prints.entries, r.wh)
 	r.source.tables["sales"]["orders"] = cols("id", "INT64")
-	r.mustRun()
+	if got := r.mustRun(); len(got["sales.orders"].Columns) != 2 {
+		t.Error("a row that may be a hand edit was replaced")
+	}
 	if r.source.bulkCalls != 1 || len(r.source.tableReads) != 0 || len(r.changes.records) != 0 || r.prints.checksSaved != 1 {
 		t.Errorf("reads %d/%v, records %d, checks %d; want one read, one check, nothing else",
 			r.source.bulkCalls, r.source.tableReads, len(r.changes.records), r.prints.checksSaved)

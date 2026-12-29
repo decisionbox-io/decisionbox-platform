@@ -92,6 +92,28 @@ func TestIntegration_Repair_AColdCacheIsRebuiltAndTheNextIndexRebuilds(t *testin
 	}
 }
 
+func TestIntegration_Repair_APartialRebuildIsCompletedByTheNextRun(t *testing.T) {
+	db, cleanup := skipTestMongo(t)
+	defer cleanup()
+	p, src, ctx := seedIndexedProject(t, db), newRepairSource(), context.Background()
+	if err := p.cache.Invalidate(ctx, skipProject); err != nil {
+		t.Fatal(err)
+	}
+	src.noTable = map[string]bool{"sales.orders": true}
+	if got := discoveryRun(t, p, src); len(got) != 2 {
+		t.Fatalf("run has %d tables, want the 2 that could be read", len(got))
+	}
+
+	src.noTable = nil
+	src.reset()
+	if got := discoveryRun(t, p, src); len(got) != 3 || !reflect.DeepEqual(src.tableReads, []string{"sales.orders"}) {
+		t.Errorf("next run has %d tables and read %v, want all 3 after reading only the missing one", len(got), src.tableReads)
+	}
+	if n := changeCount(t, p); n != 0 {
+		t.Errorf("%d change records, but the source never changed", n)
+	}
+}
+
 func TestIntegration_Repair_AChangeIsRepairedAndRecordedOnce(t *testing.T) {
 	db, cleanup := skipTestMongo(t)
 	defer cleanup()
