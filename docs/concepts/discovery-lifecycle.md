@@ -8,7 +8,7 @@ A discovery run is the core operation of DecisionBox. The agent autonomously exp
 |-------|-------------|----------|
 | Startup | Load project config, secrets, providers (pre-phase) | ~2s |
 | 1. Load project context | Fetch previous discoveries + feedback | ~1s |
-| 2. Load schemas | List tables, read schemas from cache | 5-30s |
+| 2. Load schemas | Read schemas from the cache, repairing it if it is gone or out of date | seconds; longer when the cache is rebuilt |
 | 3. Exploration | AI writes + executes SQL queries | 2-30 min |
 | 4. Analysis | Generate insights per analysis area | 1-5 min |
 | 4.4. Consolidation | Mark the area's restatements of findings this run already has, before validation pays for them | <10s |
@@ -74,19 +74,17 @@ This context is injected into all prompts via the `{{PREVIOUS_CONTEXT}}` templat
 
 ## Phase 2: Load schemas
 
-The agent reads your warehouse structure:
+The agent works from the schemas the last [index run](../guides/schema-indexing.md) cached:
 
 ```
-For each dataset in project.warehouse.datasets:
+Read the cached schemas
   ↓
-  List all tables (excluding system tables like pg_*, stl_*, svv_*)
-  ↓
-  For each table:
-    Get column names, types, nullable flags
-    Get approximate row count
-  ↓
-  Cache schemas for the exploration phase
+Cache empty?                     → read every table from the warehouse again
+Last checked over 7 days ago?    → read the structure, re-read the tables that changed
+Otherwise                        → no warehouse traffic
 ```
+
+A repair makes no LLM call and says what it is doing on the run's phase line. See [When a discovery run repairs the cache](../guides/schema-indexing.md#when-a-discovery-run-repairs-the-cache).
 
 A compact Level-0 catalog (one line per table: name, column count, row count, keyword hints, joins) is injected into the exploration prompt via `{{SCHEMA_INFO}}`. The agent fetches per-table column lists and sample rows on demand during exploration via `lookup_schema` (up to 10 tables per call, 30 calls per run) or `search_tables` (semantic query against the per-project Qdrant index, 30 calls per run). See [On-Demand Schema](../architecture/agent-on-demand-schema.md) for the rationale (the previous "always inject L1 detail" approach exhausted the Bedrock 1M-token context on long runs).
 

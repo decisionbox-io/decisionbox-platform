@@ -80,6 +80,7 @@ describe('SchemaIndexHistory', () => {
     await waitFor(() => expect(screen.getByText(/No cached schema matches this data source's current configuration/i)).toBeInTheDocument());
     expect(screen.getByText(/Ready, no usable cache/i)).toBeInTheDocument();
     expect(screen.getByText(/expired, was cleared, or the configuration changed/i)).toBeInTheDocument();
+    expect(screen.getByText(/The next discovery run reads it from the\s+warehouse again/i)).toBeInTheDocument();
     // The stale count is what read as current.
     expect(screen.queryByText(/42 tables indexed/)).not.toBeInTheDocument();
     // The durable history is still legitimately a history — those runs

@@ -49,7 +49,7 @@ tables prevents repeats from spending budget twice.
 ```
 Orchestrator
   │
-  ├─ DiscoverSchemas + cache to Mongo (unchanged)
+  ├─ Load schemas from the Mongo cache (repaired from the warehouse when gone or out of date)
   │
   ├─ Build catalog (Level-0)
   │    └─ Render `{{SCHEMA_INFO}}` from per-project schemas map

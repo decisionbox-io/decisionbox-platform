@@ -440,11 +440,11 @@ func (h *SchemaIndexHandler) GetStatus(w http.ResponseWriter, r *http.Request) {
 // a fact anybody acts on, and reading it that way is a lie in the direction
 // that matters: a project whose primary has gone cold while a secondary is
 // still warm answers `true` and shows a green banner, and that project's next
-// run FAILS — discoverSchemas and buildDatasourceContext both treat a cold
-// primary as fatal and a cold secondary as a datasource to skip with a
-// warning. So the unscoped answer is the primary's, which is the one that
-// decides whether a run can proceed; each secondary is reported on its own
-// line, by a request that names it.
+// run has to read the primary's whole schema from the warehouse again before
+// it can start, and fails if it cannot. A secondary it cannot read is skipped
+// with a warning. So the unscoped answer is the primary's, which is the one
+// that decides whether a run can proceed; each secondary is reported on its
+// own line, by a request that names it.
 //
 // Scoped to the current configuration in both cases. Rows written under a
 // previous warehouse config survive a dataset-list or connection change — the

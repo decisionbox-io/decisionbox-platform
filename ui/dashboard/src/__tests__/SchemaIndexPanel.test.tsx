@@ -310,7 +310,7 @@ describe('SchemaIndexPanel', () => {
     // sentence claiming they were deleted would be the next wrong status.
     expect(screen.getByText(/no cached schema matches this project's current data-source configuration/i)).toBeInTheDocument();
     expect(screen.getByText(/expired, was cleared, or the configuration changed/i)).toBeInTheDocument();
-    expect(screen.getByText(/Re-index to rebuild it/i)).toBeInTheDocument();
+    expect(screen.getByText(/The next discovery run reads it from the\s+warehouse again/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Re-index/i })).toBeInTheDocument();
   });
 
