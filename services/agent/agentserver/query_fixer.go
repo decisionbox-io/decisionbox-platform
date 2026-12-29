@@ -5,6 +5,7 @@ import (
 
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
+	"github.com/decisionbox-io/decisionbox/services/agent/internal/discovery"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
@@ -27,7 +28,7 @@ import (
 func askQueryFixer(layer *ai.LayerLLM, wp gowarehouse.Provider, datasets []string, wh models.WarehouseConfig) *ai.SQLFixer {
 	opts := ai.SQLFixerOptions{
 		Dataset: strings.Join(datasets, ", "),
-		Filter:  buildFilterClause(wh.FilterField, wh.FilterValue),
+		Filter:  discovery.SampleFilterClause(wh.FilterField, wh.FilterValue),
 	}
 	if layer != nil {
 		opts.Client = layer.Client

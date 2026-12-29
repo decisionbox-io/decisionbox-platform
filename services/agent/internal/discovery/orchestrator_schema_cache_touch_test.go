@@ -59,10 +59,13 @@ func TestDiscoverSchemas_TouchesTheCacheOnACatalogOnlyHit(t *testing.T) {
 // in the collection for another retention period.
 func TestDiscoverSchemas_DoesNotTouchOnAMiss(t *testing.T) {
 	cache := &catalogStubCache{} // no tables, no catalog
-	o := &Orchestrator{projectID: "proj-1", warehouseID: "ds-a", schemaCache: cache, warehouseHash: "hash-abc"}
+	o := &Orchestrator{
+		projectID: "proj-1", warehouseID: "ds-a", schemaCache: cache, warehouseHash: "hash-abc",
+		warehouse: &fakeProvider{}, statusReporter: &StatusReporter{},
+	}
 
 	if _, err := o.discoverSchemas(context.Background()); err == nil {
-		t.Fatal("an unindexed datasource must still be a re-index error")
+		t.Fatal("an empty cache over a source with no tables must be an error")
 	}
 	if got := cache.touches(); len(got) != 0 {
 		t.Errorf("touched %v on a cache miss, want none", got)
@@ -100,7 +103,7 @@ func TestBuildDatasourceContext_TouchesEachReadyDatasourceOnly(t *testing.T) {
 		byDatasource: map[string]map[string]models.TableSchema{
 			"primary":   fakeSchemas(),
 			"secondary": fakeSchemas(),
-			// "unindexed" is absent: no tables and no catalog.
+			// "unindexed" is absent, and its source has no tables to read.
 		},
 	}
 	o := newMultiWarehouseOrchestratorForTouch(t, cache)
@@ -207,6 +210,7 @@ func newMultiWarehouseOrchestratorForTouch(t *testing.T, cache SchemaCache) *Orc
 			"secondary": provider,
 			"unindexed": provider,
 		},
-		schemaCache: cache,
+		schemaCache:    cache,
+		statusReporter: &StatusReporter{},
 	}
 }

@@ -135,42 +135,8 @@ func (s *SchemaDiscovery) DiscoverSchemas(ctx context.Context) (map[string]model
 		if s.onTablesListed != nil {
 			s.onTablesListed(dataset, len(tables))
 		}
-		for i, tableName := range tables {
-			// Per-table tick at Info level so a hang on a specific
-			// table is visible in live logs without flipping the whole
-			// agent to Debug. Keeps the observability bill cheap
-			// (~2K log lines for a FINPORT run, one per table).
-			logger.WithFields(logger.Fields{
-				"dataset": dataset,
-				"table":   tableName,
-				"i":       i + 1,
-				"of":      len(tables),
-			}).Info("Discovering table schema")
-			tableStart := time.Now()
-			schema, err := s.discoverTable(ctx, dataset, tableName)
-			if err != nil {
-				logger.WithFields(logger.Fields{
-					"table":   tableName,
-					"dataset": dataset,
-					"error":   err.Error(),
-					"elapsed": time.Since(tableStart).String(),
-				}).Warn("Failed to discover table, skipping")
-				if s.onTableDiscovered != nil {
-					s.onTableDiscovered(dataset, tableName, false)
-				}
-				continue
-			}
-
-			// Key on the schema's own qualified name (set by discoverTable
-			// via the provider's RefQualifier) so the map key, the
-			// schema-cache schema_key, the catalog line, and the refIndex
-			// canonical key are all the same string — three-part
-			// `dataproject.dataset.table` for cross-project BigQuery, the
-			// plain "dataset.table" form everywhere else.
-			allSchemas[schema.TableName] = *schema
-			if s.onTableDiscovered != nil {
-				s.onTableDiscovered(dataset, tableName, true)
-			}
+		for key, schema := range s.DiscoverTablesIn(ctx, dataset, tables) {
+			allSchemas[key] = schema
 		}
 
 		logger.WithFields(logger.Fields{
@@ -205,6 +171,51 @@ func (s *SchemaDiscovery) DiscoverSchemas(ctx context.Context) (map[string]model
 	}
 
 	return allSchemas, nil
+}
+
+// DiscoverTablesIn reads the named tables of one dataset in full — columns, row
+// count, sample — keyed by qualified name. A table that cannot be read is
+// logged and absent from the result.
+func (s *SchemaDiscovery) DiscoverTablesIn(ctx context.Context, dataset string, tables []string) map[string]models.TableSchema {
+	out := make(map[string]models.TableSchema, len(tables))
+	for i, tableName := range tables {
+		// Per-table tick at Info level so a hang on a specific
+		// table is visible in live logs without flipping the whole
+		// agent to Debug. Keeps the observability bill cheap
+		// (~2K log lines for a FINPORT run, one per table).
+		logger.WithFields(logger.Fields{
+			"dataset": dataset,
+			"table":   tableName,
+			"i":       i + 1,
+			"of":      len(tables),
+		}).Info("Discovering table schema")
+		tableStart := time.Now()
+		schema, err := s.discoverTable(ctx, dataset, tableName)
+		if err != nil {
+			logger.WithFields(logger.Fields{
+				"table":   tableName,
+				"dataset": dataset,
+				"error":   err.Error(),
+				"elapsed": time.Since(tableStart).String(),
+			}).Warn("Failed to discover table, skipping")
+			if s.onTableDiscovered != nil {
+				s.onTableDiscovered(dataset, tableName, false)
+			}
+			continue
+		}
+
+		// Key on the schema's own qualified name (set by discoverTable
+		// via the provider's RefQualifier) so the map key, the
+		// schema-cache schema_key, the catalog line, and the refIndex
+		// canonical key are all the same string — three-part
+		// `dataproject.dataset.table` for cross-project BigQuery, the
+		// plain "dataset.table" form everywhere else.
+		out[schema.TableName] = *schema
+		if s.onTableDiscovered != nil {
+			s.onTableDiscovered(dataset, tableName, true)
+		}
+	}
+	return out
 }
 
 // The returned error crosses a runner boundary that reads it as ONE line with

@@ -68,10 +68,10 @@ func (o *Orchestrator) isMultiWarehouse() bool {
 // a multi-warehouse run: a query executor per datasource (its own dialect,
 // datasets and filter), each datasource's cached schemas merged into one
 // catalog with a table→datasource index, and the descriptors the prompt +
-// grouped catalog render from. A secondary whose provider or cached schema
-// is missing is skipped with a warning so the run degrades to the
-// datasources that ARE ready rather than failing outright; the primary is
-// required.
+// grouped catalog render from. A secondary without a provider, or whose
+// cached schema is gone and cannot be read again, is skipped with a warning so
+// the run degrades to the datasources that ARE ready rather than failing
+// outright; the primary is required.
 func (o *Orchestrator) buildDatasourceContext(ctx context.Context) (*datasourceContext, error) {
 	primaryID := normDatasourceID(o.warehouseID)
 	dc := &datasourceContext{
@@ -94,53 +94,27 @@ func (o *Orchestrator) buildDatasourceContext(ctx context.Context) (*datasourceC
 			continue
 		}
 
-		schemas, err := o.schemaCache.Find(ctx, o.projectID, id, WarehouseConfigHash(wh))
+		loaded, err := o.loadDatasource(ctx, datasourceTarget{
+			id:           id,
+			hash:         WarehouseConfigHash(wh),
+			provider:     provider,
+			providerSlug: wh.Provider,
+			datasets:     wh.GetDatasets(),
+			filterField:  wh.FilterField,
+			filterValue:  wh.FilterValue,
+		})
 		if err != nil {
-			if id == primaryID {
-				return nil, fmt.Errorf("multi-warehouse discovery: schema cache lookup for primary datasource %q: %w", id, err)
+			if id == primaryID || ctx.Err() != nil {
+				return nil, fmt.Errorf("multi-warehouse discovery: datasource %q: %w", id, err)
 			}
-			applog.WithError(err).WithField("datasource_id", id).Warn("multi-warehouse discovery: schema cache miss for secondary datasource; skipping it")
+			applog.WithError(err).WithField("datasource_id", id).Warn("multi-warehouse discovery: no schema for secondary datasource; skipping it")
 			continue
 		}
-		// Load whatever catalog this datasource has. Without it a catalog
-		// source contributes nothing to the merged tables AND has no entry in
-		// the search authority, so it is dropped from every cross-datasource
-		// result — indexed, present in the prompt, and permanently silent.
-		refs, refErr := CatalogRefsFor(ctx, o.schemaCache, o.projectID, id, WarehouseConfigHash(wh))
-		if refErr != nil {
-			applog.WithError(refErr).WithField("datasource_id", id).
-				Warn("multi-warehouse discovery: catalog cache lookup failed; this datasource's catalog items will not be searchable")
-		}
-
-		// Distinguish "indexed, and it legitimately has no tables" from "not
-		// indexed at all". Only the catalog tells them apart, and conflating
-		// them is the worse direction: the datasource would be wired in and
-		// described to the model while every hit it produced was filtered
-		// away, so it would look available and answer nothing. A datasource
-		// with neither tables nor catalog has simply never been indexed, and
-		// is treated exactly as any other cache miss here.
-		if !datasourceIsIndexed(schemas, refs) {
-			if id == primaryID {
-				return nil, fmt.Errorf("multi-warehouse discovery: primary datasource %q is not indexed — re-index required (POST /api/v1/projects/%s/reindex)", id, o.projectID)
-			}
-			applog.WithField("datasource_id", id).
-				Warn("multi-warehouse discovery: secondary datasource is not indexed (no tables and no catalog); skipping it")
-			continue
-		}
-
-		// Indexed, and this run is going to use it — per datasource, because
-		// a run reads each one's cache separately and a project's datasources
-		// are not all touched by every run.
-		TouchCache(ctx, o.schemaCache, o.projectID, id, WarehouseConfigHash(wh))
-
-		if schemas == nil {
-			// A catalog source legitimately has no tables, and by here we know
-			// it is indexed. An empty map says "indexed, and it has none";
-			// leaving it nil would read as unindexed further down.
-			schemas = map[string]models.TableSchema{}
-		}
-		if len(refs) > 0 {
-			dc.catalogRefs[id] = refs
+		schemas := loaded.schemas
+		// Without its refs a catalog source has no entry in the search
+		// authority, and every hit it produces is dropped.
+		if len(loaded.catalogRefs) > 0 {
+			dc.catalogRefs[id] = loaded.catalogRefs
 		}
 
 		// Per-datasource executor: its own dialect, datasets and filter, so
@@ -640,20 +614,6 @@ func (o *Orchestrator) buildValidationRouting(dc *datasourceContext, schemaProvi
 // all resolve to the same executor / catalog section. Mirrors the ai
 // package's helper of the same name (kept local to avoid coupling the
 // discovery orchestrator to the exploration engine's internals).
-// datasourceIsIndexed reports whether a datasource has anything indexed at
-// all — tables, or a catalog.
-//
-// It exists because "no tables" is ambiguous on its own: a catalog source has
-// none by nature, and an unindexed source has none because nothing ran. Only
-// the catalog separates them, and conflating them is the worse direction. An
-// unindexed datasource accepted as "indexed and empty" is wired in and
-// described to the model while every hit it produces is filtered away — it
-// looks available and answers nothing, which is far harder to diagnose than
-// being told to re-index.
-func datasourceIsIndexed(schemas map[string]models.TableSchema, catalogRefs []string) bool {
-	return len(schemas) > 0 || len(catalogRefs) > 0
-}
-
 func normDatasourceID(id string) string {
 	id = strings.TrimSpace(id)
 	if id == "" {

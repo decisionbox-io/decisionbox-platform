@@ -47,7 +47,7 @@ That registration is the canonical example — built-in behavior is identical to
 
 Plugins can shrink the per-dataset table list the agent discovers, after the warehouse driver returns it and before per-table schema discovery starts.
 Use it to implement allow / deny lists, regex denylists, or any policy that maps "tables the warehouse exposes" to "tables this project should consider".
-This filter runs on **both** the schema-index pass and discovery, so an out-of-scope table is dropped before its schema is pulled, described, and embedded — the schema index is built over the filtered set, not the full catalog, and every consumer of that index sees only the filtered tables.
+This filter runs on the schema-index pass, and in a discovery run that repairs its schema cache or checks it for changes, so an out-of-scope table is dropped before its schema is pulled, described, and embedded — the schema index is built over the filtered set, not the full catalog, and every consumer of that index sees only the filtered tables.
 
 ```go
 import (
@@ -108,7 +108,7 @@ Behavior:
 ## Hook 4 — Cached-schema filter
 
 Plugins can shrink the catalog the agent loads from `project_schema_cache` at the start of a discovery run.
-Different trigger point from Hook 2: `ListTablesFilter` runs during a fresh schema-index pass (constraining what gets cached); `CachedSchemaFilter` runs every discovery run after the cache load (constraining what the LLM sees this run).
+Different trigger point from Hook 2: `ListTablesFilter` runs when tables are read from the warehouse (constraining what gets cached); `CachedSchemaFilter` runs every discovery run after the cache load (constraining what the LLM sees this run).
 Together they let an allow-/deny-list save take effect for both already-indexed and freshly-indexed projects without re-indexing.
 
 ```go

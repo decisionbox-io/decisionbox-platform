@@ -138,6 +138,14 @@ func (c *stubCache) ColumnsFor(_ context.Context, projectID, warehouseID, hash s
 	return out, nil
 }
 
+func (c *stubCache) UpsertTables(context.Context, string, string, string, map[string]models.TableSchema) error {
+	return nil
+}
+
+func (c *stubCache) DeleteTables(context.Context, string, string, string, []string) error {
+	return nil
+}
+
 func (c *stubCache) Touch(_ context.Context, projectID, warehouseID, hash string) error {
 	c.touchMu.Lock()
 	c.touched = append(c.touched, touchedKey{projectID: projectID, warehouseID: warehouseID, hash: hash})

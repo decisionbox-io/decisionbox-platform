@@ -10,6 +10,8 @@ import (
 
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func fpEntry(projectID, whID, hash string) *models.SchemaFingerprintEntry {
@@ -403,5 +405,83 @@ func TestIntegration_SchemaCache_CachedKeys_SeesAPartialCache(t *testing.T) {
 	}
 	if _, ok := got["s.b"]; ok {
 		t.Fatal("the deleted row must not be reported")
+	}
+}
+
+// Retire takes the fingerprint away and keeps the last check, but only while the
+// fingerprint is still the one the repair started from.
+func TestIntegration_SchemaFingerprint_Retire(t *testing.T) {
+	db, cleanup := setupMongoDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	repo := NewSchemaFingerprintRepository(db)
+	in := fpEntry("p1", "wh_a", "cfg1")
+	last := models.SchemaCheck{
+		At: time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond), OverallHash: in.OverallHash, TableHashes: in.TableHashes,
+	}
+
+	if ok, err := repo.Retire(ctx, "p1", "wh_a", "cfg1", "", last); err != nil || !ok {
+		t.Fatalf("nothing recorded: (%v, %v), want nothing in the way", ok, err)
+	}
+	if err := repo.Save(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	for _, stale := range []string{"", "another"} {
+		if ok, err := repo.Retire(ctx, "p1", "wh_a", "cfg1", stale, last); err != nil || ok {
+			t.Errorf("expecting %q: (%v, %v), want a newer index left alone", stale, ok, err)
+		}
+	}
+	if ok, err := repo.Retire(ctx, "p1", "wh_a", "cfg1", in.OverallHash, last); err != nil || !ok {
+		t.Fatalf("Retire: (%v, %v)", ok, err)
+	}
+	got, err := repo.Find(ctx, "p1", "wh_a", "cfg1")
+	if err != nil || got == nil {
+		t.Fatalf("Find: (%v, %v)", got, err)
+	}
+	if got.OverallHash != "" || len(got.TableHashes) != 0 || got.EmbeddingModel != "" || !got.ValidatedAt.IsZero() {
+		t.Errorf("entry = %+v, want nothing left that certifies an index", got)
+	}
+	if got.LastCheck == nil || !got.LastCheck.At.Equal(last.At) || !reflect.DeepEqual(got.LastCheck.TableHashes, last.TableHashes) {
+		t.Errorf("last check = %+v, want %+v", got.LastCheck, last)
+	}
+}
+
+// SaveCheck writes for a datasource without a fingerprint and never over one,
+// with the unique index the API creates in place.
+func TestIntegration_SchemaFingerprint_SaveCheck(t *testing.T) {
+	db, cleanup := setupMongoDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	repo := NewSchemaFingerprintRepository(db)
+	if _, err := repo.col().Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "project_id", Value: 1}, {Key: "warehouse_id", Value: 1}, {Key: "warehouse_hash", Value: 1}},
+		Options: options.Index().SetUnique(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The default datasource: an id given as "" is stored under its name.
+	for _, hash := range []string{"first", "second"} {
+		if err := repo.SaveCheck(ctx, "p1", "", "cfg1", models.SchemaCheck{At: time.Now(), OverallHash: hash}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := repo.Find(ctx, "p1", models.DefaultWarehouseID, "cfg1")
+	if err != nil || got == nil || got.LastCheck == nil || got.LastCheck.OverallHash != "second" || got.WarehouseID != models.DefaultWarehouseID {
+		t.Fatalf("entry = %+v (%v)", got, err)
+	}
+
+	if err := repo.Save(ctx, fpEntry("p1", "wh_a", "cfg1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SaveCheck(ctx, "p1", "wh_a", "cfg1", models.SchemaCheck{At: time.Now(), OverallHash: "older"}); err != nil {
+		t.Fatalf("a certified index must win quietly: %v", err)
+	}
+	got, err = repo.Find(ctx, "p1", "wh_a", "cfg1")
+	if err != nil || got.OverallHash != "overall-cfg1" || got.LastCheck != nil {
+		t.Errorf("entry = %+v (%v), want the fingerprint untouched", got, err)
+	}
+	if n, _ := repo.col().CountDocuments(ctx, bson.M{}); n != 2 {
+		t.Errorf("%d documents, want one per datasource", n)
 	}
 }

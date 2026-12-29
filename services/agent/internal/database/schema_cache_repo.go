@@ -24,13 +24,11 @@ import (
 // invalidation path for config edits.
 //
 // Nothing here caps staleness. A cached schema is replaced when the config
-// hash moves, when an operator re-indexes or clears the cache, and when the
-// project is deleted; the one clock on it is the idle retention
-// (SCHEMA_CACHE_IDLE_RETENTION, a TTL on last_used_at that Touch slides on
-// every use), and that reclaims the cache of a project nobody uses rather
-// than refreshing anybody's. A warehouse whose physical schema drifts under
-// an unchanged config is NOT noticed here — the cache goes on describing the
-// warehouse as it was last indexed.
+// hash moves, when an operator re-indexes, and by a discovery run that finds
+// it gone or out of date (see discovery.Orchestrator.loadDatasource); the one
+// clock on it is the idle retention (SCHEMA_CACHE_IDLE_RETENTION, a TTL on
+// last_used_at that Touch slides on every use), and that reclaims the cache of
+// a project nobody uses rather than refreshing anybody's.
 //
 // One doc per (project, schema_key). We intentionally don't bundle into a
 // single per-project doc: Mongo's 16 MB BSON cap would be at risk on
@@ -250,7 +248,7 @@ func (r *SchemaCacheRepository) ColumnsFor(ctx context.Context, projectID, wareh
 // …). On data-warehouse-class MSSQL / BigQuery tables with VARCHAR(MAX),
 // XML, JSON, or wide nested struct columns, a single SELECT TOP 5 *
 // sample can run into multiple MB per row and trip Mongo's hard 16 MB
-// BSON document limit. capSampleData below caps row count and
+// BSON document limit. CapSampleData below caps row count and
 // truncates per-value strings / bytes before insertion so a fat
 // table's schema row stays well inside the limit while still
 // preserving shape information for blurb generation and on-demand
@@ -276,7 +274,7 @@ func (r *SchemaCacheRepository) Save(ctx context.Context, projectID, warehouseID
 	now := time.Now().UTC()
 	docs := make([]interface{}, 0, len(schemas))
 	for key, sch := range schemas {
-		sch.SampleData = capSampleData(sch.SampleData)
+		sch.SampleData = CapSampleData(sch.SampleData)
 		docs = append(docs, SchemaCacheEntry{
 			ProjectID:     projectID,
 			WarehouseID:   warehouseID,
@@ -292,6 +290,96 @@ func (r *SchemaCacheRepository) Save(ctx context.Context, projectID, warehouseID
 	// hit next run.
 	if _, err := r.col().InsertMany(ctx, docs, options.InsertMany().SetOrdered(false)); err != nil {
 		return fmt.Errorf("schema cache save: %w", err)
+	}
+	return nil
+}
+
+// UpsertTables writes the named tables' rows and leaves the datasource's other
+// rows alone, for a repair that re-read only the tables that changed.
+//
+// cached_at keeps the datasource's existing value rather than moving to now.
+// The schema editor counts the manual edits made after the newest cached_at as
+// the ones a re-index would lose, so one repaired row dated today would drop
+// every live edit on the other tables from that count.
+func (r *SchemaCacheRepository) UpsertTables(ctx context.Context, projectID, warehouseID, warehouseHash string, schemas map[string]models.TableSchema) error {
+	if projectID == "" {
+		return errors.New("projectID is required")
+	}
+	if warehouseHash == "" {
+		return errors.New("warehouseHash is required")
+	}
+	if len(schemas) == 0 {
+		return nil
+	}
+	if warehouseID == "" {
+		warehouseID = models.DefaultWarehouseID
+	}
+
+	now := time.Now().UTC()
+	var newest struct {
+		CachedAt time.Time `bson:"cached_at"`
+	}
+	err := r.col().FindOne(ctx, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseIDCond(warehouseID),
+		"warehouse_hash": warehouseHash,
+	}, options.FindOne().
+		SetSort(bson.D{{Key: "cached_at", Value: -1}}).
+		SetProjection(bson.M{"cached_at": 1})).Decode(&newest)
+	switch {
+	case errors.Is(err, mongo.ErrNoDocuments):
+		newest.CachedAt = now
+	case err != nil:
+		return fmt.Errorf("schema cache upsert: read cached_at: %w", err)
+	}
+
+	writes := make([]mongo.WriteModel, 0, len(schemas))
+	for key, sch := range schemas {
+		sch.SampleData = CapSampleData(sch.SampleData)
+		writes = append(writes, mongo.NewReplaceOneModel().
+			SetFilter(bson.M{
+				"project_id":     projectID,
+				"warehouse_id":   warehouseIDCond(warehouseID),
+				"warehouse_hash": warehouseHash,
+				"schema_key":     key,
+				"entry_kind":     notCatalogCond(),
+			}).
+			SetReplacement(SchemaCacheEntry{
+				ProjectID:     projectID,
+				WarehouseID:   warehouseID,
+				WarehouseHash: warehouseHash,
+				SchemaKey:     key,
+				Schema:        sch,
+				CachedAt:      newest.CachedAt,
+				LastUsedAt:    now,
+			}).
+			SetUpsert(true))
+	}
+	if _, err := r.col().BulkWrite(ctx, writes, options.BulkWrite().SetOrdered(false)); err != nil {
+		return fmt.Errorf("schema cache upsert: %w", err)
+	}
+	return nil
+}
+
+// DeleteTables removes the named tables' rows and nothing else.
+func (r *SchemaCacheRepository) DeleteTables(ctx context.Context, projectID, warehouseID, warehouseHash string, keys []string) error {
+	if projectID == "" {
+		return errors.New("projectID is required")
+	}
+	if warehouseHash == "" {
+		return errors.New("warehouseHash is required")
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	if _, err := r.col().DeleteMany(ctx, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseIDCond(warehouseID),
+		"warehouse_hash": warehouseHash,
+		"entry_kind":     notCatalogCond(),
+		"schema_key":     bson.M{"$in": keys},
+	}); err != nil {
+		return fmt.Errorf("schema cache delete tables: %w", err)
 	}
 	return nil
 }
@@ -319,13 +407,13 @@ const schemaCacheSampleValueMaxRunes = 256
 // 256 bytes encodes to ~344 chars, still tiny.
 const schemaCacheSampleBinaryMaxBytes = 256
 
-// capSampleData returns a copy of rows with the row count capped at
+// CapSampleData returns a copy of rows with the row count capped at
 // schemaCacheSampleRowLimit and each string / []byte value truncated
 // per the rune / byte limits below. Non-string values (numbers,
 // bools, time.Time) pass through untouched. Empty input returns nil
 // so the BSON `omitempty` tag drops the field from the stored doc
 // entirely.
-func capSampleData(rows []map[string]interface{}) []map[string]interface{} {
+func CapSampleData(rows []map[string]interface{}) []map[string]interface{} {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -433,9 +521,8 @@ func capSampleBinary(b []byte) string {
 // multi-document write — can leave some of a datasource's rows dated and the
 // rest not, which the reaper can then split. Nothing here can close that: a
 // multi-document transaction needs a replica set, and a standalone mongod is
-// a supported deployment. What closes it is a consumer that can tell a
-// complete cache from a partial one, which is a structure fingerprint and
-// does not exist yet.
+// a supported deployment. What closes it is the next index run, which checks
+// the cached keys against the recorded structure and rebuilds.
 //
 // warehouseHash scopes it to the CURRENT configuration. Rows left by a
 // previous one are not in use and are not kept alive; the next index run for

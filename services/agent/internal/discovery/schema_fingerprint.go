@@ -26,6 +26,10 @@ type TableStructure struct {
 	// vector points all use, so a fingerprint's keys compare directly against
 	// the cache's schema_keys.
 	Key string
+	// Dataset and Name are what the source calls the table, for reading it
+	// again: Key cannot be split back into them. Not part of the hash.
+	Dataset string
+	Name    string
 	// Columns in any order: the hash sorts.
 	Columns []ColumnStructure
 }
@@ -66,6 +70,14 @@ func (f Fingerprint) Keys() []string {
 		keys = append(keys, t.Key)
 	}
 	return keys
+}
+
+func hashesByKey(tables []models.TableHash) map[string]string {
+	out := make(map[string]string, len(tables))
+	for _, t := range tables {
+		out[t.Key] = t.Hash
+	}
+	return out
 }
 
 func hashOf(s string) string {
@@ -188,14 +200,8 @@ func (d StructureDelta) Any() bool {
 // DiffFingerprints reports which tables were added, removed, or changed
 // between two fingerprints. All three lists are sorted.
 func DiffFingerprints(prev, cur Fingerprint) StructureDelta {
-	prevByKey := make(map[string]string, len(prev.Tables))
-	for _, t := range prev.Tables {
-		prevByKey[t.Key] = t.Hash
-	}
-	curByKey := make(map[string]string, len(cur.Tables))
-	for _, t := range cur.Tables {
-		curByKey[t.Key] = t.Hash
-	}
+	prevByKey := hashesByKey(prev.Tables)
+	curByKey := hashesByKey(cur.Tables)
 
 	var d StructureDelta
 	for key, hash := range curByKey {

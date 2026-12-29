@@ -13,7 +13,8 @@ import (
 )
 
 // SchemaFingerprintRepository persists what a datasource's structure was as of
-// its last successful index.
+// its last successful index, or, once a discovery run has repaired its cache,
+// as of that run's check.
 //
 // One document per (project_id, warehouse_id, warehouse_hash). The config hash
 // is in the key because a row without it can answer from a configuration the
@@ -150,6 +151,76 @@ func (r *SchemaFingerprintRepository) Validate(ctx context.Context, projectID, w
 		"warehouse_hash": warehouseHash,
 	}, bson.M{"$set": set}); err != nil {
 		return fmt.Errorf("schema fingerprint validate: %w", err)
+	}
+	return nil
+}
+
+// Retire removes the fingerprint before a discovery run repairs the cache it
+// describes, keeping what it was compared against as the last check. An index
+// run then finds no fingerprint and rebuilds.
+//
+// expectedHash is the fingerprint the repair started from, "" for none. False
+// means an index run has replaced the record since, so the repair must not
+// write to the cache that run now vouches for.
+func (r *SchemaFingerprintRepository) Retire(ctx context.Context, projectID, warehouseID, warehouseHash, expectedHash string, lastCheck models.SchemaCheck) (bool, error) {
+	if expectedHash == "" {
+		entry, err := r.Find(ctx, projectID, warehouseID, warehouseHash)
+		if err != nil {
+			return false, err
+		}
+		return entry == nil || entry.OverallHash == "", nil
+	}
+	if projectID == "" {
+		return false, errors.New("projectID is required")
+	}
+	if warehouseHash == "" {
+		return false, errors.New("warehouseHash is required")
+	}
+	if warehouseID == "" {
+		warehouseID = models.DefaultWarehouseID
+	}
+	res, err := r.col().ReplaceOne(ctx, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseIDCond(warehouseID),
+		"warehouse_hash": warehouseHash,
+		"overall_hash":   expectedHash,
+	}, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseID,
+		"warehouse_hash": warehouseHash,
+		"last_check":     lastCheck,
+	})
+	if err != nil {
+		return false, fmt.Errorf("schema fingerprint retire: %w", err)
+	}
+	return res.MatchedCount > 0, nil
+}
+
+// SaveCheck records what a discovery run found, for a datasource without a
+// fingerprint. Where there is one it writes nothing: an index run has certified
+// a newer index, and its record wins.
+func (r *SchemaFingerprintRepository) SaveCheck(ctx context.Context, projectID, warehouseID, warehouseHash string, check models.SchemaCheck) error {
+	if projectID == "" {
+		return errors.New("projectID is required")
+	}
+	if warehouseHash == "" {
+		return errors.New("warehouseHash is required")
+	}
+	if warehouseID == "" {
+		warehouseID = models.DefaultWarehouseID
+	}
+	_, err := r.col().UpdateOne(ctx, bson.M{
+		"project_id":     projectID,
+		"warehouse_id":   warehouseIDCond(warehouseID),
+		"warehouse_hash": warehouseHash,
+		"overall_hash":   bson.M{"$in": bson.A{"", nil}},
+	}, bson.M{"$set": bson.M{
+		"warehouse_id": warehouseID,
+		"last_check":   check,
+	}}, options.Update().SetUpsert(true))
+	// The unique index refuses the insert when a fingerprint exists.
+	if err != nil && !mongo.IsDuplicateKeyError(err) {
+		return fmt.Errorf("schema check save: %w", err)
 	}
 	return nil
 }

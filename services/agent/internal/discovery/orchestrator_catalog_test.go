@@ -4,8 +4,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-
-	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
 // catalogStubCache is a schema cache that also answers catalog lookups.
@@ -75,44 +73,28 @@ func TestDiscoverSchemas_NoCatalogRefsRetainedForATableSource(t *testing.T) {
 	}
 }
 
-// TestDiscoverSchemas_StillErrorsWithNoIndexAtAll is the guard on the guard.
-// The re-index error exists because there is no live-warehouse fallback during
-// a run: an unindexed project must fail loudly rather than silently exploring
-// nothing. Relaxing it for catalog sources must not relax it for everyone.
-func TestDiscoverSchemas_StillErrorsWithNoIndexAtAll(t *testing.T) {
-	cache := &catalogStubCache{} // no tables, no catalog
-	o := &Orchestrator{projectID: "proj-1", schemaCache: cache, warehouseHash: "hash-abc"}
-
-	_, err := o.discoverSchemas(context.Background())
-	if err == nil {
-		t.Fatal("a datasource with neither tables nor a catalog must still be a hard re-index error")
-	}
-	if !strings.Contains(err.Error(), "re-index required") {
-		t.Errorf("error = %q, want the re-index instruction preserved", err.Error())
-	}
-}
-
-// TestDiscoverSchemas_CatalogLookupFailureKeepsTheReindexError: if the catalog
-// cannot be consulted we do not know whether the datasource is a catalog
-// source, and guessing "yes" would silently swallow a genuinely missing index.
-func TestDiscoverSchemas_CatalogLookupFailureKeepsTheReindexError(t *testing.T) {
-	cache := &catalogStubCache{catalogErr: context.DeadlineExceeded}
-	o := &Orchestrator{projectID: "proj-1", schemaCache: cache, warehouseHash: "hash-abc"}
-
-	_, err := o.discoverSchemas(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "re-index required") {
-		t.Fatalf("error = %v, want the re-index error when the catalog cannot be checked", err)
-	}
-}
-
-// TestDiscoverSchemas_CacheWithoutCatalogSupportIsUnchanged pins that a cache
-// predating catalogs behaves exactly as before.
-func TestDiscoverSchemas_CacheWithoutCatalogSupportIsUnchanged(t *testing.T) {
-	o := &Orchestrator{projectID: "proj-1", schemaCache: &stubCache{}, warehouseHash: "hash-abc"}
-
-	_, err := o.discoverSchemas(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "re-index required") {
-		t.Fatalf("error = %v, want the original re-index error for a cache that knows nothing of catalogs", err)
+// A datasource with neither tables nor a catalog, whose source cannot be read
+// either, must fail loudly rather than explore nothing — whatever the cache can
+// say about catalogs.
+func TestDiscoverSchemas_NothingCachedAndNothingReadableIsAnError(t *testing.T) {
+	for name, cache := range map[string]SchemaCache{
+		"no tables and no catalog":       &catalogStubCache{},
+		"the catalog cannot be checked":  &catalogStubCache{catalogErr: context.DeadlineExceeded},
+		"a cache that holds no catalogs": &stubCache{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := &Orchestrator{
+				projectID: "proj-1", schemaCache: cache, warehouseHash: "hash-abc",
+				warehouse: &fakeProvider{}, datasets: []string{"public"}, statusReporter: &StatusReporter{},
+			}
+			_, err := o.discoverSchemas(context.Background())
+			if err == nil {
+				t.Fatal("want an error: there is nothing to run on")
+			}
+			if !strings.Contains(err.Error(), "/reindex") {
+				t.Errorf("error = %q, want it to name the re-index", err)
+			}
+		})
 	}
 }
 
@@ -157,33 +139,4 @@ func TestCatalogRefsByDatasource(t *testing.T) {
 			t.Errorf("got %v, want nil so no catalog hit is trusted", got)
 		}
 	})
-}
-
-// TestDatasourceIsIndexed separates the two states that both present as "no
-// tables". Getting it wrong in the permissive direction wires an unindexed
-// datasource into the run, where it is described to the model and then answers
-// nothing — far harder to diagnose than being told to re-index. Getting it
-// wrong the other way rejects a legitimate catalog source outright.
-func TestDatasourceIsIndexed(t *testing.T) {
-	tables := map[string]models.TableSchema{"sales.orders": {}}
-
-	tests := []struct {
-		name    string
-		schemas map[string]models.TableSchema
-		refs    []string
-		want    bool
-	}{
-		{name: "tables only", schemas: tables, want: true},
-		{name: "catalog only, which is a whole legitimate source", refs: []string{"sessions"}, want: true},
-		{name: "both", schemas: tables, refs: []string{"sessions"}, want: true},
-		{name: "neither means never indexed", want: false},
-		{name: "explicitly empty is still neither", schemas: map[string]models.TableSchema{}, refs: []string{}, want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := datasourceIsIndexed(tt.schemas, tt.refs); got != tt.want {
-				t.Errorf("datasourceIsIndexed() = %v, want %v", got, tt.want)
-			}
-		})
-	}
 }

@@ -84,15 +84,28 @@ The indexed schema is stored in `project_schema_cache` and is **not** on a fixed
 
 "In use" means a run needed it: a discovery run reading a datasource's cache, an Ask turn answering a question from it, or an index run that reuses the cache rather than rebuilding it. Each stamps the datasource's rows, so a project discovered or asked about regularly keeps its cache indefinitely. Opening the dashboard does not count — the cache panel polls every 2 s, and reading a page is not using the schema.
 
-What is reclaimed is the cache of a project nobody uses. `SCHEMA_CACHE_IDLE_RETENTION` (default `720h`, i.e. 30 days) is how long one survives with nothing asking anything of it; after that MongoDB removes its rows and the project needs a re-index before it can run again. Set it on the **API**, which owns the index — a change takes effect at its next start.
+What is reclaimed is the cache of a project nobody uses. `SCHEMA_CACHE_IDLE_RETENTION` (default `720h`, i.e. 30 days) is how long one survives with nothing asking anything of it; after that MongoDB removes its rows, and the next discovery run [reads them from the warehouse again](#when-a-discovery-run-repairs-the-cache). Set it on the **API**, which owns the index — a change takes effect at its next start.
 
-MongoDB removes those rows one at a time, so an interrupted sweep can leave part of a datasource behind. A re-index notices: it compares the cached table keys against the structure the index was built from and rebuilds rather than keeping a partial cache, naming the missing keys in the log.
+MongoDB removes those rows one at a time, so an interrupted sweep can leave part of a datasource behind. A re-index notices: it compares the cached table keys against the structure the index was built from and rebuilds rather than keeping a partial cache, naming the missing keys in the log. A discovery run does not: it uses the tables that are there, because it cannot tell a missing row from a table somebody [removed by hand](#edits-take-effect-immediately-and-are-recorded).
 
-Note that nothing here notices a warehouse whose **physical** schema drifted while its config stayed the same: added columns and new tables reach the index at the next re-index and not before. That is what the [staleness nudge](#triggering-a-re-index) and the manual re-index are for — and a re-index now compares the structure rather than assuming it moved, so pressing it on an unchanged warehouse costs nothing (see [What a re-index costs](#what-a-re-index-costs-and-when-it-costs-nothing)).
+### When a discovery run repairs the cache
+
+A discovery run works from the cached schema and does not normally read the warehouse for it. There are two exceptions. The run stays in its schema discovery phase during either, and the project page says which one, as does the run's `phase_detail` in the [run status API](../reference/api.md):
+
+- **The cache is empty** — *Rebuilding the cached schemas…* The run reads every table again: its columns, row count and sample rows, one table at a time, which on a warehouse with over a thousand tables can take the best part of an hour. If the warehouse cannot be read either, the run fails and gives both reasons. A **secondary** data source that cannot be read is skipped with a warning instead, and the run goes on without it.
+- **The structure was last checked more than 7 days ago** — *Checking the warehouse for schema changes…* The run reads the structure, one query per dataset for a source that can list its columns in bulk and one per table for one that cannot. If nothing changed it carries on. If something did, it re-reads only the tables that were added or changed, drops the ones that are gone, [records the change](#what-a-re-index-costs-and-when-it-costs-nothing), and carries on with the current schema. A check that fails is a warning, and the next run tries again.
+
+If a rebuild could read only part of the source, the run goes on with that part and the next run fetches the rest.
+
+The check compares the warehouse with the structure recorded at the last index or check. A project indexed before structures were recorded has none, so its first check only records one: differences that already exist between the cache and the warehouse are kept, because they may be [edits made by hand](#editing-the-indexed-schema), and are logged as a warning. **Re-index once** to pick them up; later changes are then found by the check.
+
+Neither calls an LLM or an embedding model, so a repair costs no tokens. It also means a repair does not finish the job: a new table is in the run's catalog and can be looked up by name, but it has no description and no vector, so **semantic search does not find it until the next re-index**. That re-index always rebuilds, even if the warehouse has not changed since the repair.
+
+This covers discovery runs. Ask answers from the cache as it is: a question neither rebuilds an empty cache nor checks an old one. Nor does a run check a catalog-shaped data source that is still cached; its new items arrive with a re-index.
 
 ## Triggering a re-index
 
-Re-indexing is **user-triggered only**. None of these auto-reindex:
+Re-indexing is **user-triggered only**. A discovery run may [repair the cache](#when-a-discovery-run-repairs-the-cache), but it never re-indexes. None of these auto-reindex:
 
 - Warehouse config change
 - Dataset / filter change
@@ -135,17 +148,17 @@ curl http://localhost:8080/api/v1/projects/{id}/schema-index/status
 ```
 
 - `cached` — whether there are cached rows left for the project's **primary** data source, under the warehouse configuration it is on now. `last_cached_at` (RFC 3339) accompanies it when it is `true`. A catalog-shaped data source (one that caches a single catalog entry rather than a row per table) counts as cached like any other.
-- The primary, not "any data source". A cold **primary** is fatal to a run (both `discoverSchemas` and `buildDatasourceContext` refuse it), while a cold **secondary** is a data source a run skips with a warning and proceeds without — so "is anything cached" would answer `true`, and show green, for a project whose next run cannot start. Each secondary is reported on its own line instead, by a request that names it.
+- The primary, not "any data source". A run has to read a cold data source from the warehouse again before it can start, and if that fails it stops for the **primary** but goes on without a **secondary** — so "is anything cached" would answer `true`, and show green, for a project whose next run is about to be slow or to fail. Each secondary is reported on its own line instead, by a request that names it.
 - The configuration matters as much as the expiry. Changing a dataset list or a connection moves that data source's config hash and deletes nothing: the status stays `ready`, the old rows stay in the collection, and the agent's own read — which is keyed on the hash — sees none of them. Counting them would report a cache discovery cannot use. (`GET /schema-index/cache-info` is deliberately *not* scoped this way: it answers "when was anything last cached", which is what the "Last cached: …" display next to **Clear schema cache** means.)
 - `?warehouse_id=<id>` asks about **that** data source instead of the primary. A per-datasource surface must pass it, or a secondary whose own rows have expired reads as cached on the primary's strength. An id that is not on the project is answered as unanswerable (`cached: true`) rather than as an error — this endpoint is polled, and failing the whole status over one query parameter costs more than the parameter is worth.
 - `status` is deliberately **unchanged** by this. The dashboard gates its Run button on `status === "ready"`, so reporting a cold cache as not-ready would stop runs rather than explain them.
 - A deployment with no schema-cache repository wired answers `cached: true`: it cannot see a cache, and warning about one it cannot see would be the worse answer. A cache lookup that fails answers the same way, for the same reason — the status is still served.
 
-The dashboard renders `ready` + `cached: false` as an amber, actionable panel with a **Re-index** button, on the project page and on the Data Warehouse settings panel's per-datasource line (which asks with its own `warehouse_id`). The panel is shown even on the surfaces that normally hide a `ready` index, since this is the one `ready` there is something to do about.
+The dashboard renders `ready` + `cached: false` as an amber, actionable panel with a **Re-index** button, on the project page and on the Data Warehouse settings panel's per-datasource line (which asks with its own `warehouse_id`). The panel is shown even on the surfaces that normally hide a `ready` index, since this is the one `ready` there is something to do about: the next discovery run rebuilds the cache by itself, but inside the run, and re-indexing first avoids that wait.
 
 It says "no cached schema matches the current configuration", not "the cache was cleared": `cached: false` has several causes and nothing on the page can tell them apart. The rows were cleared, or reclaimed after the project went unused for `SCHEMA_CACHE_IDLE_RETENTION` — or they were built for a configuration the project has since left, in which case they still exist and the schema editor can still show them.
 
-On a multi-warehouse project the banner therefore tracks the **primary** — the one whose absence stops a run — and each secondary is reported on **its own line in the panel's per-datasource roll-up**, which asks per data source: that line says "no usable cached schema" instead of a table count. (The Data Warehouse settings panel shows the per-datasource indexing history for the primary only, so the roll-up is the surface that covers a secondary.)
+On a multi-warehouse project the banner therefore tracks the **primary** — the one a run cannot do without — and each secondary is reported on **its own line in the panel's per-datasource roll-up**, which asks per data source: that line says "no usable cached schema" instead of a table count. (The Data Warehouse settings panel shows the per-datasource indexing history for the primary only, so the roll-up is the surface that covers a secondary.)
 
 ## What a re-index costs, and when it costs nothing
 
@@ -189,6 +202,8 @@ Five ways a run cannot vouch for what it built, all with the same answer:
 - a **description failed**, so the index is missing tables that *are* in the cache (the description generator has a failure budget, so the build succeeds without them) and the completeness check, which compares the cache, cannot see them;
 - the source's **business definitions could not be read, embedded or stored**. The run carries on without them, because the tables are the index and the definitions enrich it — but nothing a later run compares can tell they are missing. The tables, the columns, the credential, the models and the cached keys all match, and the point count is read back from an index that does not hold the definitions either, so it matches too. A source with no definitions, or none whose tables are all indexed, has nothing missing and is vouched for normally.
 
+A discovery run that [repairs the cache](#when-a-discovery-run-repairs-the-cache) retires the record too, before it writes anything: it rewrites cached tables without writing their descriptions or vectors, so nothing may vouch for the index as a whole afterwards. It keeps the structure it saw separately, for its own weekly check only.
+
 A datasource in any of those states never reuses its index until a run covers it completely — which is what it did before any of this existed, and the re-index is how its missing tables get another attempt. The alternative was tried and is worse: recording the tables a run had missed, so the check could excuse them, made a **transient** failure permanent. One run later, a table missed because a read timed out is indistinguishable from one that is permanently unreadable, and every later run then reported "unchanged" while that table stayed unsearchable.
 
 ### What the check does NOT cover
@@ -207,7 +222,7 @@ The button is the answer to what just happened. **Re-index** is what you see on 
 
 ### Detected changes are recorded
 
-When the structure has moved, the run appends one immutable record to `project_schema_changes`: the tables added, the tables removed, and for each table whose columns changed, which columns were added, removed or retyped (with the types). The previous columns come from the schema cache, so when the cache is gone the tables are still named and their columns are reported as unknown rather than as unchanged.
+When the structure has moved, the run that finds it — an index run, or a [discovery run's check](#when-a-discovery-run-repairs-the-cache) — appends one immutable record to `project_schema_changes`: the tables added, the tables removed, and for each table whose columns changed, which columns were added, removed or retyped (with the types). The previous columns come from the schema cache, so when the cache is gone the tables are still named and their columns are reported as unknown rather than as unchanged.
 
 The record is written at the moment the change is detected, before the rebuild starts — so it survives whatever the rebuild comes out like, a rebuild that fails outright included. A change that was detected happened, and the previous structure has already been retired by then, so a run that stopped halfway and left no record of the change would leave the next one with nothing to compare and nothing to report: the history would simply be missing it.
 
@@ -294,6 +309,8 @@ tables and columns) that an unchanged warehouse config would otherwise hide.
 **Clear schema cache** (Settings → Advanced) discards the same edits — it deletes
 the cache + Qdrant data and marks the project `needs_reindex` — but it does *not*
 contact the warehouse itself; the re-discovery happens on the next re-index.
+
+A discovery run that [repairs the cache](#when-a-discovery-run-repairs-the-cache) leaves edits alone as long as the cache is there: a table you edited keeps your version even when it has changed at the warehouse, until the next re-index. An **empty** cache has no edits left in it, so rebuilding it brings every column and table back as the warehouse has them.
 
 There is deliberately **no durable overrides layer**: a re-index always returns
 to the warehouse's real schema. To make that non-destructive, every manual edit

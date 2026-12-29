@@ -386,9 +386,8 @@ func TestSchemaIndex_GetStatus_ScopesTheCacheToOneDatasource(t *testing.T) {
 // between a fact nobody acts on and the one that decides whether a run can
 // proceed. "Is anything cached" is true as soon as ONE datasource has rows —
 // so a project whose primary has gone cold while a secondary is still warm
-// would answer `true` and show a green banner, and its next run would fail:
-// discoverSchemas and buildDatasourceContext both treat a cold primary as
-// fatal, and a cold secondary as a datasource to skip with a warning.
+// would answer `true` and show a green banner, while its next run has to read
+// the primary's schema from the warehouse again and fails if it cannot.
 func TestSchemaIndex_GetStatus_UnscopedAnswersForThePrimary(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	fresh := time.Date(2026, 4, 25, 10, 30, 0, 0, time.UTC)
@@ -417,7 +416,7 @@ func TestSchemaIndex_GetStatus_UnscopedAnswersForThePrimary(t *testing.T) {
 		w := httptest.NewRecorder()
 		h.GetStatus(w, newReq("GET", "/schema-index/status", p.ID, ""))
 		if got := decodeStatus(t, w); got.Cached {
-			t.Error("cached = true over a cold primary; that project's next run fails")
+			t.Error("cached = true over a cold primary; that project's next run has to rebuild it first")
 		}
 		if len(ci.configsAsked) != 1 || len(ci.configsAsked[0]) != 1 || ci.configsAsked[0][0].WarehouseID != "wh_primary" {
 			t.Errorf("asked about %v, want the primary alone", ci.configsAsked)

@@ -188,10 +188,12 @@ export default function SchemaIndexHistory({ projectId, datasourceId, datasource
       if (status?.cached === false) {
         return (
           <Group gap="xs" wrap="nowrap">
-            <Badge color="yellow" variant="light" size="sm" styles={{ label: { overflow: 'visible' } }}>Ready, no usable cache</Badge>
+            <Badge color="yellow" variant="light" size="sm" style={{ flexShrink: 0 }} styles={{ label: { overflow: 'visible' } }}>Ready, no usable cache</Badge>
             <Text size="xs" c="orange">
               No cached schema matches this data source&apos;s current configuration — it expired, was
-              cleared, or the configuration changed. Re-index to rebuild it.
+              cleared, or the configuration changed. The next discovery run reads it from the
+              warehouse again, which can take a while on a large one. Re-index now to avoid that
+              wait inside a run.
             </Text>
           </Group>
         );

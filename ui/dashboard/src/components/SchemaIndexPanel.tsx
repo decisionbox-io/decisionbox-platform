@@ -611,8 +611,8 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
             <Stack gap={2}>
               {latestByDatasource.map((run) => {
                 // A datasource whose run succeeded but whose cache no longer
-                // matches its configuration is not usable, and a run will
-                // skip it. Its own line is the only place that can say so.
+                // matches its configuration is one a run has to rebuild
+                // first. Its own line is the only place that can say so.
                 const rowCacheGone = cachedByDatasource[run.datasource_id] === false;
                 return (
                 <Group key={run.datasource_id} gap={6} wrap="nowrap">
@@ -662,16 +662,15 @@ export function SchemaIndexPanel({ projectId, onStatusChange, title, hideWhenRea
               built for a warehouse configuration the project has since left —
               in which case they still exist and the schema editor can still
               show them. Saying they were "cleared or expired" would be the
-              next contradictory status, right after a configuration edit.
-              It also does not promise that the next run will heal the cache by
-              itself: whether it can depends on the release, and a panel that
-              over-promises is the same defect as one that over-reassures. */}
+              next contradictory status, right after a configuration edit. */}
           {cacheGone && (
             <Text size="xs">
               The index is marked ready
               {updatedDate ? ` (last built ${updatedDate})` : ''}, but no cached schema matches this
               project&apos;s current data-source configuration — it expired, was cleared, or the
-              configuration changed since it was built. Re-index to rebuild it.
+              configuration changed since it was built. The next discovery run reads it from the
+              warehouse again, which can take a while on a large one. Re-index now to avoid that
+              wait inside a run.
             </Text>
           )}
           {status.status === 'failed' && status.error && (
