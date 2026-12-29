@@ -90,7 +90,7 @@ MongoDB removes those rows one at a time, so an interrupted sweep can leave part
 
 ### When a discovery run repairs the cache
 
-A discovery run works from the cached schema and does not normally read the warehouse for it. There are two exceptions. The run stays in its schema discovery phase during either, and its `phase_detail` ([run status API](../reference/api.md)) says which one:
+A discovery run works from the cached schema and does not normally read the warehouse for it. There are two exceptions. The run stays in its schema discovery phase during either, and the project page says which one, as does the run's `phase_detail` in the [run status API](../reference/api.md):
 
 - **The cache is empty** — *Rebuilding the cached schemas…* The run reads every table again: its columns, row count and sample rows, one table at a time, which on a warehouse with over a thousand tables can take the best part of an hour. If the warehouse cannot be read either, the run fails and gives both reasons. A **secondary** data source that cannot be read is skipped with a warning instead, and the run goes on without it.
 - **The structure was last checked more than 7 days ago** — *Checking the warehouse for schema changes…* The run reads the structure, one query per dataset for a source that can list its columns in bulk and one per table for one that cannot. If nothing changed it carries on. If something did, it re-reads only the tables that were added or changed, drops the ones that are gone, [records the change](#what-a-re-index-costs-and-when-it-costs-nothing), and carries on with the current schema. A check that fails is a warning, and the next run tries again.

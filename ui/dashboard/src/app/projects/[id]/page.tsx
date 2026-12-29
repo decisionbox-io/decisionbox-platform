@@ -996,10 +996,10 @@ function LiveRunPanel({ run, onPause, onCancel, onDismiss, onResume, onDiscard }
     && lapsedDeadline === run.pause_deadline_at;
   const pausing = pauseRequested && !pauseLapsed;
   const phaseLabel: Record<string, string> = {
-    init: 'Initializing', schema_discovery: 'schema_discovery',
-    exploration: 'exploration', analysis: 'analysis',
-    validation: 'validation', recommendations: 'recommendations',
-    saving: 'saving', complete: 'complete',
+    init: 'Initializing', schema_discovery: 'Discovering schema',
+    exploration: 'Exploring data', analysis: 'Analyzing patterns',
+    validation: 'Validating insights', recommendations: 'Generating recommendations',
+    saving: 'Saving results', embed_index: 'Indexing insights', complete: 'Complete',
   };
 
   // Elapsed time has three cases once a run can be resumed, and the naive
@@ -1245,6 +1245,17 @@ function LiveRunPanel({ run, onPause, onCancel, onDismiss, onResume, onDiscard }
           )}
         </div>
       </div>
+
+      {/* Before the first step there is nothing else to say what a run is
+          doing, and rebuilding an empty schema cache can keep it there long. */}
+      {steps.length === 0 && !isDone && !isPaused && run.phase_detail && (
+        <div style={{
+          borderTop: '1px solid var(--db-border-default)', padding: '12px 20px',
+          fontSize: 13, color: 'var(--db-text-secondary)',
+        }}>
+          {run.phase_detail}
+        </div>
+      )}
 
       {/* Step list */}
       {steps.length > 0 && (

@@ -299,6 +299,33 @@ describe('Resume affordance on a failed run (#438)', () => {
     await waitFor(() => expect(screen.getByText(/Resume from step 42/)).toBeInTheDocument());
   });
 
+  it('says what a run is doing until its first step is listed', async () => {
+    getProjectStatus.mockResolvedValue(status(makeRun({
+      status: 'running', phase: 'schema_discovery', phase_detail: 'Rebuilding the cached schemas...',
+    })));
+    listRunSteps.mockResolvedValue([]);
+    const { unmount } = renderPage();
+    await waitFor(() => expect(screen.getByText('Rebuilding the cached schemas...')).toBeInTheDocument());
+    expect(screen.getByText('Discovering schema')).toBeInTheDocument();
+    expect(screen.queryByText('schema_discovery')).not.toBeInTheDocument();
+    unmount();
+
+    listRunSteps.mockResolvedValue([{ id: 's1', step_num: 1, type: 'query', message: 'first step' }]);
+    renderPage();
+    await waitFor(() => expect(screen.getByText('first step')).toBeInTheDocument());
+    expect(screen.queryByText('Rebuilding the cached schemas...')).not.toBeInTheDocument();
+  });
+
+  it.each(['failed', 'cancelled', 'paused'])('shows no phase detail on a %s run', async (runStatus) => {
+    getProjectStatus.mockResolvedValue(status(makeRun({
+      status: runStatus, phase: 'schema_discovery', phase_detail: 'Rebuilding the cached schemas...',
+    })));
+    listRunSteps.mockResolvedValue([]);
+    renderPage();
+    await waitFor(() => expect(screen.getByText('Discovering schema')).toBeInTheDocument());
+    expect(screen.queryByText('Rebuilding the cached schemas...')).not.toBeInTheDocument();
+  });
+
   it('rebuilds the live step feed from the head of the new attempt rather than appending to the old one', async () => {
     // The live feed is attempt-scoped server-side, and a resume re-emits the
     // replayed prefix under the new attempt. The panel used to be keyed on
