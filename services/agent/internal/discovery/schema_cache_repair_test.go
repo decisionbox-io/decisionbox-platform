@@ -12,6 +12,7 @@ import (
 
 	gowarehouse "github.com/decisionbox-io/decisionbox/libs/go-common/warehouse"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai"
+	"github.com/decisionbox-io/decisionbox/services/agent/internal/ai/schema_retrieve"
 	"github.com/decisionbox-io/decisionbox/services/agent/internal/models"
 )
 
@@ -579,6 +580,46 @@ func TestRepair_AReapedCatalogIsReadAgain(t *testing.T) {
 	}
 }
 
+// Beside a warehouse, which is where such a source always is.
+func TestRepair_AReapedSecondaryCatalogIsReadAgain(t *testing.T) {
+	r := newRepairRun(t, time.Hour)
+	delete(r.cache.rows, r.wh)
+	src := &repairCatalog{items: []gowarehouse.CatalogItem{
+		{Ref: "sessions", Kind: gowarehouse.ItemKindMetric, Text: "Sessions"},
+		{Ref: "country", Kind: gowarehouse.ItemKindDimension, Text: "Country"},
+	}}
+	src.down = errors.New("this source has no tables")
+	want := []string{"sessions", "country"}
+
+	for run := 1; run <= 2; run++ {
+		o := multiRun(r, src)
+		dc, err := o.buildDatasourceContext(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(dc.schemasByDS["wh_a"]) != 3 || len(dc.descriptors) != 2 {
+			t.Errorf("run %d: primary has %d tables, %d datasources; want 3 and 2", run, len(dc.schemasByDS["wh_a"]), len(dc.descriptors))
+		}
+		// Without its refs here, search drops every hit from the source.
+		if got := o.catalogRefsByDatasource(dc)["wh_b"]; !reflect.DeepEqual(got, want) {
+			t.Errorf("run %d: search admits %v from the catalog source, want %v", run, got, want)
+		}
+		if src.calls != 1 {
+			t.Errorf("run %d: catalog read %d times, want 1", run, src.calls)
+		}
+	}
+	if !reflect.DeepEqual(r.cache.refs["wh_b"], want) || !reflect.DeepEqual(r.cache.dims, []string{"country"}) {
+		t.Errorf("cached refs = %v dimensions = %v", r.cache.refs["wh_b"], r.cache.dims)
+	}
+
+	delete(r.cache.refs, "wh_b")
+	src.err = errors.New("403: no access to the property")
+	dc, err := multiRun(r, src).buildDatasourceContext(context.Background())
+	if err != nil || len(dc.descriptors) != 1 || dc.descriptors[0].id != "wh_a" {
+		t.Errorf("an unreadable catalog source must be skipped: %+v, %v", dc, err)
+	}
+}
+
 func TestRepair_ACatalogThatCannotBeReadFails(t *testing.T) {
 	for name, src := range map[string]*repairCatalog{
 		"read fails":        {err: errors.New("quota exceeded")},
@@ -705,9 +746,21 @@ func TestRepair_ReReadsOnlyWhatChangedAndRecordsItOnce(t *testing.T) {
 	}
 	r.noFingerprint()
 
-	provider, err := NewCacheSchemaProvider(CacheSchemaProviderOptions{Schemas: got})
+	// A repair leaves the vectors as they were, the dropped table's included.
+	hit := func(table string) schema_retrieve.Hit {
+		return schema_retrieve.Hit{Blurb: schema_retrieve.TableBlurb{Table: table, Kind: gowarehouse.ItemKindTable}}
+	}
+	provider, err := NewCacheSchemaProvider(CacheSchemaProviderOptions{Schemas: got, Embedder: &fakeEmbedder{dim: 4}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	provider.searcher = &fakeVectorSearcher{hits: []schema_retrieve.Hit{hit("sales.items"), hit("sales.orders")}}
+	if hits, err := provider.Search(context.Background(), "sales", 5); err != nil || len(hits) != 1 || hits[0].Table != "sales.orders" {
+		t.Errorf("search = %+v (%v), want the dropped table left out", hits, err)
+	}
+	catalog := (&SchemaContextBuilder{Schemas: got}).BuildCatalog(nil).Catalog
+	if !strings.Contains(catalog, "sales.refunds") || strings.Contains(catalog, "sales.items") {
+		t.Errorf("catalog = %q, want the added table and not the dropped one", catalog)
 	}
 	found, err := provider.Lookup(context.Background(), []string{"sales.refunds", "sales.items"})
 	if err != nil || len(found.Tables) != 1 || !reflect.DeepEqual(found.NotFound, []string{"sales.items"}) {
