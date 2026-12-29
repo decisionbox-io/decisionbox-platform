@@ -780,20 +780,32 @@ func indexableCatalogItems(items []gowarehouse.CatalogItem) (kept []gowarehouse.
 // run checking only that SOME refs exist would reuse that mismatched catalog
 // indefinitely.
 func (si *SchemaIndexer) saveCatalogCache(ctx context.Context, projectID string, catalog, indexed []gowarehouse.CatalogItem) bool {
-	cc, ok := si.Cache.(CatalogCache)
-	if !ok || si.WarehouseHash == "" {
-		// No catalog cache to write, so there is nothing that can be stale.
+	if si.WarehouseHash == "" {
 		return true
 	}
-	refs := make([]string, 0, len(indexed))
-	for _, it := range indexed {
-		refs = append(refs, it.Ref)
-	}
-	if err := cc.SaveCatalog(ctx, projectID, si.WarehouseID, si.WarehouseHash, refs, dimensionRefs(catalog, indexed)); err != nil {
+	if err := saveCatalogRefs(ctx, si.Cache, projectID, si.WarehouseID, si.WarehouseHash, catalog, indexed); err != nil {
 		applog.WithError(err).Warn("schema_indexer: catalog cache save failed; consumers will treat this datasource as unindexed until the next run, and this index will not be recorded as reusable")
 		return false
 	}
 	return true
+}
+
+// saveCatalogRefs writes a catalog's refs to the cache. A cache that holds no
+// catalogs has nothing that can be stale, so that is not an error.
+func saveCatalogRefs(ctx context.Context, cache SchemaCache, projectID, warehouseID, warehouseHash string, catalog, indexed []gowarehouse.CatalogItem) error {
+	cc, ok := cache.(CatalogCache)
+	if !ok {
+		return nil
+	}
+	return cc.SaveCatalog(ctx, projectID, warehouseID, warehouseHash, catalogRefsOf(indexed), dimensionRefs(catalog, indexed))
+}
+
+func catalogRefsOf(items []gowarehouse.CatalogItem) []string {
+	refs := make([]string, 0, len(items))
+	for _, it := range items {
+		refs = append(refs, it.Ref)
+	}
+	return refs
 }
 
 // dimensionRefs is the subset of indexed refs that identify or group rows.
@@ -1616,69 +1628,66 @@ func cappedNames(names []string) []string {
 	return names
 }
 
-// recordChange appends the record of a structural change, with the
-// column-level detail for each table whose columns moved.
-//
-// The previous columns come from the schema cache, which holds them for this
-// same configuration — the stored structure holds hashes only. They are read
-// for the changed tables alone, and only up to the cap the record itself
-// applies, so a configuration change that moved thousands of tables does not
-// turn into thousands of column comparisons for a record that cannot carry
-// them.
+// recordChange appends the record of the structural change this run found.
 func (si *SchemaIndexer) recordChange(ctx context.Context, opts IndexOptions, pass structurePass) {
 	if si.Changes == nil {
 		return
 	}
-	d, read := pass.Decision, pass.Read
-
-	changed := d.Delta.Changed
-	if len(changed) > maxRecordedChangeTables {
-		changed = changed[:maxRecordedChangeTables]
-	}
-
-	previous := pass.PreviousColumns
-	current := read.ColumnsByKey()
-	// The per-table hashes the record was compared against. A cached column
-	// list is only the PREVIOUS structure if it hashes to the one recorded for
-	// that table — and it does not always, because a rebuild saves the newly
-	// discovered columns BEFORE the descriptions and embeddings that can fail
-	// after them. A later successful run would then compare the new cached
-	// columns against themselves and record a changed table with no column
-	// changes, which is a false statement rather than an incomplete one.
-	storedHashes := map[string]string{}
+	var baseline []models.TableHash
 	if pass.Stored != nil {
-		for _, th := range pass.Stored.TableHashes {
-			storedHashes[th.Key] = th.Hash
-		}
+		baseline = pass.Stored.TableHashes
 	}
-
-	retyped := make([]models.TableColumnChange, 0, len(changed))
-	for _, key := range changed {
-		prev, known := previous[key]
-		if !known || hashTable(key, columnStructuresFrom(prev)) != storedHashes[key] {
-			retyped = append(retyped, models.TableColumnChange{Table: key, ColumnsUnknown: true})
-			continue
-		}
-		retyped = append(retyped, columnChange(key, prev, current[key]))
-	}
-
-	rec := &models.SchemaChangeRecord{
-		ProjectID:       opts.ProjectID,
-		WarehouseID:     si.WarehouseID,
-		WarehouseHash:   si.WarehouseHash,
-		AddedTables:     d.Delta.Added,
-		RemovedTables:   d.Delta.Removed,
-		RetypedTables:   retyped,
-		RetypedDropped:  len(d.Delta.Changed) - len(changed),
-		CurrentHash:     pass.Current.Overall,
-		DetectedByRunID: opts.RunID,
-	}
+	rec := newChangeRecord(pass.Decision.Delta, baseline, pass.PreviousColumns, pass.Read.ColumnsByKey())
+	rec.ProjectID = opts.ProjectID
+	rec.WarehouseID = si.WarehouseID
+	rec.WarehouseHash = si.WarehouseHash
+	rec.CurrentHash = pass.Current.Overall
+	rec.DetectedByRunID = opts.RunID
 	if pass.Stored != nil {
 		rec.PreviousHash = pass.Stored.OverallHash
 		rec.PreviousComputedAt = pass.Stored.ComputedAt
 	}
 	if err := si.Changes.Record(ctx, rec); err != nil {
 		applog.WithError(err).Warn("schema_indexer: could not record the structural change this run found; the index is rebuilt either way")
+	}
+}
+
+// newChangeRecord describes a structural change, with the column-level detail
+// for each table whose columns moved. The caller fills in whose change it is.
+//
+// previous comes from the schema cache, which holds the columns for this same
+// configuration — the stored structure holds hashes only. Only the changed
+// tables are compared, up to the cap the record itself applies, so a
+// configuration change that moved thousands of tables does not turn into
+// thousands of column comparisons for a record that cannot carry them.
+//
+// A cached column list is only the PREVIOUS structure if it hashes to the one
+// recorded for that table, and it does not always: a rebuild saves the new
+// columns before the descriptions and embeddings that can fail after them, and
+// a table can be edited by hand. Comparing such a list would record a changed
+// table with the wrong column changes, which is a false statement rather than
+// an incomplete one.
+func newChangeRecord(delta StructureDelta, baseline []models.TableHash, previous map[string][]models.ColumnInfo, current map[string][]ColumnStructure) *models.SchemaChangeRecord {
+	changed := delta.Changed
+	if len(changed) > maxRecordedChangeTables {
+		changed = changed[:maxRecordedChangeTables]
+	}
+	baselineHashes := hashesByKey(baseline)
+
+	retyped := make([]models.TableColumnChange, 0, len(changed))
+	for _, key := range changed {
+		prev, known := previous[key]
+		if !known || hashTable(key, columnStructuresFrom(prev)) != baselineHashes[key] {
+			retyped = append(retyped, models.TableColumnChange{Table: key, ColumnsUnknown: true})
+			continue
+		}
+		retyped = append(retyped, columnChange(key, prev, current[key]))
+	}
+	return &models.SchemaChangeRecord{
+		AddedTables:    delta.Added,
+		RemovedTables:  delta.Removed,
+		RetypedTables:  retyped,
+		RetypedDropped: len(delta.Changed) - len(changed),
 	}
 }
 

@@ -249,7 +249,7 @@ func runIndexSchema(cfg *config.Config, projectID, runID string, force bool) (re
 			Executor:          executor,
 			ProjectID:         projectID,
 			Datasets:          wh.GetDatasets(),
-			Filter:            buildFilterClause(wh.FilterField, wh.FilterValue),
+			Filter:            discovery.SampleFilterClause(wh.FilterField, wh.FilterValue),
 			OnTablesListed:    onListed,
 			OnTableDiscovered: onDiscovered,
 		})
@@ -735,18 +735,6 @@ func newSchemaRetriever(cfg *config.Config) (*schema_retrieve.Retriever, error) 
 		return nil, fmt.Errorf("connect schema qdrant: %w", err)
 	}
 	return r, nil
-}
-
-func buildFilterClause(field, value string) string {
-	field = strings.TrimSpace(field)
-	value = strings.TrimSpace(value)
-	if field == "" || value == "" {
-		return ""
-	}
-	// Escape single quotes so filter values containing them don't break
-	// the sample query builder's string interpolation.
-	value = strings.ReplaceAll(value, "'", "''")
-	return fmt.Sprintf("WHERE %s = '%s'", field, value)
 }
 
 func firstNonEmpty(values ...string) string {

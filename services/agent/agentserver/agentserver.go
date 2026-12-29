@@ -1099,8 +1099,8 @@ func runDiscovery(cfg *config.Config, projectID string, runID string, selectedAr
 	datasets := primaryWH.GetDatasets()
 
 	// Schema-retrieval wiring (required — discovery is gated on
-	// schema_index_status == "ready", so the cache + Qdrant collection
-	// are guaranteed to exist by the time we get here).
+	// schema_index_status == "ready", so both have been built; the cache may
+	// have been reclaimed since, and the run then rebuilds it).
 	schemaCache := database.NewSchemaCacheRepository(db)
 	warehouseHash := discovery.WarehouseConfigHash(primaryWH)
 
@@ -1252,6 +1252,8 @@ func runDiscovery(cfg *config.Config, projectID string, runID string, selectedAr
 		DiscoveryRecommendationCheckpointRepo: discoveryRecommendationCheckpointRepo,
 		SchemaRetriever:                       schemaRetriever,
 		SchemaCache:                           schemaCache,
+		Fingerprints:                          database.NewSchemaFingerprintRepository(db),
+		SchemaChanges:                         database.NewSchemaChangeRepository(db),
 		WarehouseHash:                         warehouseHash,
 		WarehouseID:                           warehouseIDOrDefault(primaryWH),
 		WarehouseProviders:                    warehouseProviders,

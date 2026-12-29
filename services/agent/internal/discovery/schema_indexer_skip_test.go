@@ -158,6 +158,14 @@ func (s *stubFingerprints) Clear(context.Context, string, string, string) error 
 	return nil
 }
 
+func (s *stubFingerprints) Retire(context.Context, string, string, string, string, models.SchemaCheck) (bool, error) {
+	return true, nil
+}
+
+func (s *stubFingerprints) SaveCheck(context.Context, string, string, string, models.SchemaCheck) error {
+	return nil
+}
+
 // stubChanges records appended change records.
 type stubChanges struct{ records []*models.SchemaChangeRecord }
 

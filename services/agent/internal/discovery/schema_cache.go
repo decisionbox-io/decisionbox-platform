@@ -28,6 +28,11 @@ type SchemaCache interface {
 	// the completeness check impossible, and the skip would fire over a cache
 	// nobody had checked.
 	CachedKeys(ctx context.Context, projectID, warehouseID, warehouseHash string) (map[string]struct{}, error)
+	// UpsertTables and DeleteTables change individual tables and leave the
+	// rest: Save replaces the whole datasource, so a repair that re-read three
+	// tables would delete every other one.
+	UpsertTables(ctx context.Context, projectID, warehouseID, warehouseHash string, schemas map[string]models.TableSchema) error
+	DeleteTables(ctx context.Context, projectID, warehouseID, warehouseHash string, keys []string) error
 }
 
 // SchemaColumnReader is optionally implemented by a SchemaCache that can also
@@ -63,10 +68,11 @@ type Fingerprinter interface {
 }
 
 // FingerprintStore persists what a datasource's structure was as of its last
-// successful index. Satisfied by database.SchemaFingerprintRepository.
+// successful index, or its last check by a discovery run. Satisfied by
+// database.SchemaFingerprintRepository.
 //
-// A nil store disables the mechanism and every index run rebuilds, which is
-// the right default for a caller that has not wired it.
+// A nil store disables the mechanism: every index run rebuilds, and discovery
+// runs do not check for staleness.
 type FingerprintStore interface {
 	Find(ctx context.Context, projectID, warehouseID, warehouseHash string) (*models.SchemaFingerprintEntry, error)
 	Save(ctx context.Context, entry *models.SchemaFingerprintEntry) error
@@ -76,6 +82,12 @@ type FingerprintStore interface {
 	// record describing an index that no longer exists, and a later run whose
 	// warehouse happens to match it skips over the wrong index.
 	Clear(ctx context.Context, projectID, warehouseID, warehouseHash string) error
+	// Retire removes the fingerprint, keeping lastCheck, before a discovery run
+	// repairs the cache. False when it is no longer the one expected.
+	Retire(ctx context.Context, projectID, warehouseID, warehouseHash, expectedHash string, lastCheck models.SchemaCheck) (bool, error)
+	// SaveCheck records what a discovery run found, and does nothing where a
+	// fingerprint exists.
+	SaveCheck(ctx context.Context, projectID, warehouseID, warehouseHash string, check models.SchemaCheck) error
 }
 
 // ChangeRecorder appends the record of a detected structural change.

@@ -125,6 +125,8 @@ func (f *SchemaFingerprinter) bulkDataset(ctx context.Context, lister gowarehous
 		}
 		out = append(out, TableStructure{
 			Key:     f.keyFor(dataset, tc.Table),
+			Dataset: dataset,
+			Name:    tc.Table,
 			Columns: columnStructures(tc.Columns),
 		})
 	}
@@ -160,6 +162,8 @@ func (f *SchemaFingerprinter) walkDataset(ctx context.Context, dataset string) (
 		}
 		out = append(out, TableStructure{
 			Key:     f.keyFor(dataset, name),
+			Dataset: dataset,
+			Name:    name,
 			Columns: columnStructures(schema.Columns),
 		})
 	}

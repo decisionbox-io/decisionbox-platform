@@ -442,6 +442,12 @@ type Orchestrator struct {
 	// agentserver/index_schema.go) and indexed by WarehouseConfigHash so
 	// any warehouse-config change self-invalidates the cache.
 	schemaCache SchemaCache
+	// fingerprints and schemaChanges are what the staleness check compares
+	// against and where it records what it finds.
+	fingerprints  FingerprintStore
+	schemaChanges ChangeRecorder
+	// loadedDatasources is what this run has loaded, by datasource id.
+	loadedDatasources map[string]*loadedDatasource
 	// catalogRefs holds the items a catalog-shaped datasource offers, loaded
 	// alongside the schemas map. Nil for a table-shaped source. The schema
 	// provider needs them: without them its staleness filter rejects every
@@ -598,17 +604,21 @@ type OrchestratorOptions struct {
 
 	// SchemaCache is the per-project schema cache populated by the
 	// schema indexer (see agentserver/index_schema.go). Required for the
-	// same reason as SchemaRetriever — without it the orchestrator would
-	// re-issue ~one SELECT per warehouse table to rebuild the schemas
-	// map, which is exactly the behavior the schema-retrieval feature
-	// replaces.
+	// same reason as SchemaRetriever — without it every run would re-issue
+	// ~one SELECT per warehouse table to rebuild the schemas map, which a
+	// run does only when the cache is gone or out of date.
 	SchemaCache SchemaCache
+
+	// Fingerprints and SchemaChanges drive the staleness check. Without
+	// Fingerprints a run does not check; an empty cache is rebuilt either way.
+	Fingerprints  FingerprintStore
+	SchemaChanges ChangeRecorder
 
 	// WarehouseHash is the hash that keys the SchemaCache lookup. Caller
 	// computes it once from the project's WarehouseConfig (matches what
 	// the indexer wrote with) so a config change naturally misses the
-	// cache and surfaces the "re-index required" error rather than
-	// returning stale schemas.
+	// cache and is read from the source again rather than returning stale
+	// schemas.
 	WarehouseHash string
 
 	// WarehouseID scopes the SchemaCache lookup to one warehouse so a
@@ -834,6 +844,8 @@ func NewOrchestrator(opts OrchestratorOptions) *Orchestrator {
 		embedder:                     opts.EmbeddingProvider, // same interface, named differently to avoid ambiguity
 		schemaRetriever:              opts.SchemaRetriever,
 		schemaCache:                  opts.SchemaCache,
+		fingerprints:                 opts.Fingerprints,
+		schemaChanges:                opts.SchemaChanges,
 		warehouseHash:                opts.WarehouseHash,
 		warehouseID:                  opts.WarehouseID,
 		warehouseProviders:           opts.WarehouseProviders,
@@ -1095,13 +1107,6 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 		o.validationAgent = va
 	}
 
-	// Note: live SchemaDiscovery is intentionally NOT constructed here.
-	// Discovery runs require a ready schema index (API gates on
-	// schema_index_status == "ready"), so o.schemaCache.Find returns
-	// the full schemas map without touching the warehouse. The indexer
-	// owns live discovery; the run loop never re-issues per-table
-	// SELECTs during a discovery.
-
 	// Phase 1: Load project context + previous discoveries + feedback
 	applog.Info("Phase 1: Loading project context")
 	o.statusReporter.SetPhase(ctx, models.PhaseInit, "Loading project context...", 5)
@@ -1123,16 +1128,15 @@ func (o *Orchestrator) RunDiscovery(ctx context.Context, opts DiscoveryOptions) 
 	// RANKED findings-with-substance, the coverage map, and the open next-task
 	// queue. Empty for legacy projects / community builds, in which case
 	// buildPreviousContext falls back to the older capped insight dump.
-	// Phase 2: Load schemas from the per-project schema cache.
-	// (Discovery is gated on schema_index_status == "ready"; the indexer
-	// has already populated the cache and the Qdrant collection.)
+	// Phase 2: Load schemas from the per-project schema cache, repairing it
+	// from the warehouse when it is gone or out of date.
 	applog.Info("Phase 2: Loading schemas from cache")
 	o.statusReporter.SetPhase(ctx, models.PhaseSchemaDiscovery, "Loading cached warehouse schemas...", 8)
 	schemas, err := o.discoverSchemas(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("schema cache lookup failed: %w", err)
+		return nil, fmt.Errorf("load schemas: %w", err)
 	}
-	applog.WithField("tables", len(schemas)).Info("Schemas loaded from cache")
+	applog.WithField("tables", len(schemas)).Info("Schemas loaded")
 
 	// Build the catalog the LLM sees in its system prompt: one line per
 	// table. We DO NOT pre-populate per-table column / sample detail —
@@ -4541,20 +4545,6 @@ const (
 	feedbackRatingDislike = "dislike"
 )
 
-// discoverSchemas loads the schemas map from the project's schema cache
-// and returns it as-is. The cache is the single source of truth — there
-// is no live-warehouse fallback, by design:
-//   - The discovery API gates on schema_index_status == "ready", so the
-//     cache is guaranteed to be populated by the time we run.
-//   - Falling back to live re-discovery would issue ~one SELECT per
-//     table (the legacy SchemaDiscovery path), which on a 1,400-table
-//     warehouse takes ~50 minutes and is exactly what the
-//     schema-retrieval feature replaces.
-//
-// A cache miss here means an invariant has been violated upstream
-// (warehouse config changed without a re-index, the indexer wrote
-// nothing, the cache was cleared) — surface it as a hard error so the
-// user reaches for /reindex rather than silently waiting an hour.
 // catalogRefsByDatasource assembles the catalog authority the schema provider
 // filters hits against, keyed by owning datasource.
 //
@@ -4572,27 +4562,13 @@ func (o *Orchestrator) catalogRefsByDatasource(dc *datasourceContext) map[string
 	return map[string][]string{normDatasourceID(o.warehouseID): o.catalogRefs}
 }
 
-// indexedCatalogRefs returns the items this datasource offers, or nil when it
-// has no indexed catalog — which is what distinguishes "has no tables, by
-// nature" from "was never indexed".
+// discoverSchemas returns the primary datasource's schemas, narrowed by the
+// registered cached-schema filters.
 //
-// Best-effort: a cache that cannot answer, or one that does not support
-// catalogs at all, returns nil, which preserves the pre-existing re-index
-// error for every source that had it before. Guessing "catalog" on a failed
-// lookup would silently swallow a genuinely missing index.
-func (o *Orchestrator) indexedCatalogRefs(ctx context.Context) []string {
-	cc, ok := o.schemaCache.(CatalogCache)
-	if !ok {
-		return nil
-	}
-	refs, err := cc.FindCatalog(ctx, o.projectID, o.warehouseID, o.warehouseHash)
-	if err != nil {
-		applog.WithError(err).Debug("catalog cache lookup failed while checking for an indexed catalog")
-		return nil
-	}
-	return refs
-}
-
+// They come from the schema cache. A run does not routinely read the warehouse
+// for them, because that costs a query or more per table and an ERP-scale
+// warehouse has over a thousand; it does so only to repair a cache that is gone
+// or out of date — see loadDatasource.
 func (o *Orchestrator) discoverSchemas(ctx context.Context) (map[string]models.TableSchema, error) {
 	if o.schemaCache == nil {
 		return nil, fmt.Errorf("schema cache not wired into orchestrator (programmer error)")
@@ -4600,35 +4576,31 @@ func (o *Orchestrator) discoverSchemas(ctx context.Context) (map[string]models.T
 	if o.warehouseHash == "" {
 		return nil, fmt.Errorf("warehouse hash not set on orchestrator (programmer error)")
 	}
-	schemas, err := o.schemaCache.Find(ctx, o.projectID, o.warehouseID, o.warehouseHash)
+	loaded, err := o.loadDatasource(ctx, datasourceTarget{
+		id:           normDatasourceID(o.warehouseID),
+		hash:         o.warehouseHash,
+		provider:     o.warehouse,
+		providerSlug: o.warehouseProviderSlug,
+		datasets:     o.datasets,
+		filterField:  o.filterField,
+		filterValue:  o.filterValue,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("read schema cache: %w", err)
+		return nil, err
 	}
-	if len(schemas) == 0 {
-		// A catalog source has no tables, so an empty table cache is its
-		// normal state rather than evidence of a missing index. Reporting
-		// "re-index required" for one would send the operator to re-run an
-		// index that already succeeded, and would do it every time.
-		if refs := o.indexedCatalogRefs(ctx); len(refs) > 0 {
-			// Keep them: the schema provider built later filters catalog hits
-			// against exactly this list, so discarding them here would let
-			// discovery start and then return nothing from every search.
-			o.catalogRefs = refs
-			// This run needs the catalog row, so its retention slides too —
-			// a catalog-shaped datasource has no table rows to speak for it.
-			TouchCache(ctx, o.schemaCache, o.projectID, o.warehouseID, o.warehouseHash)
-			applog.WithFields(applog.Fields{
-				"warehouse_id":  o.warehouseID,
-				"catalog_items": len(refs),
-			}).Info("Datasource has no tables but an indexed catalog; continuing with an empty table map")
-			return map[string]models.TableSchema{}, nil
-		}
-		return nil, fmt.Errorf("schema cache is empty for this project — re-index required (POST /api/v1/projects/%s/reindex)", o.projectID)
+	schemas := loaded.schemas
+	if len(loaded.catalogRefs) > 0 {
+		// Kept because the schema provider built later filters catalog hits
+		// against exactly this list: without it discovery would start and then
+		// get nothing back from every search.
+		o.catalogRefs = loaded.catalogRefs
+		applog.WithFields(applog.Fields{
+			"warehouse_id":  o.warehouseID,
+			"catalog_items": len(loaded.catalogRefs),
+		}).Info("Datasource has no tables but an indexed catalog; continuing with an empty table map")
+		return schemas, nil
 	}
-	// The run is about to be built on these rows, so the retention runs from
-	// here rather than from whenever they were indexed.
-	TouchCache(ctx, o.schemaCache, o.projectID, o.warehouseID, o.warehouseHash)
-	applog.WithField("cached_tables", len(schemas)).Info("Loaded schemas from cache")
+	applog.WithField("cached_tables", len(schemas)).Info("Loaded schemas")
 
 	// Run any registered cached-schema filters (e.g. discovery-scope)
 	// so per-project allow / deny lists shrink the catalog the LLM
