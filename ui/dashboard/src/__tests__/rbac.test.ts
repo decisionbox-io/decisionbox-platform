@@ -1,54 +1,44 @@
-import { canPerform, hasMinRole, hasPermission } from '@/lib/rbac';
+import { hasMinRole, hasPermission, shouldBlockByRole } from '@/lib/rbac';
 
 describe('hasMinRole', () => {
-  it('admin meets every tier', () => {
-    expect(hasMinRole(['admin'], 'viewer')).toBe(true);
-    expect(hasMinRole(['admin'], 'admin')).toBe(true);
-  });
-  it('viewer does not meet admin', () => {
-    expect(hasMinRole(['viewer'], 'admin')).toBe(false);
-  });
-  it('owner is admin-equivalent', () => {
+  it('accepts a role at or above the minimum', () => {
+    expect(hasMinRole(['admin'], 'member')).toBe(true);
+    expect(hasMinRole(['member'], 'member')).toBe(true);
     expect(hasMinRole(['owner'], 'admin')).toBe(true);
   });
-  it('highest of multiple roles wins', () => {
-    expect(hasMinRole(['viewer', 'admin'], 'member')).toBe(true);
+  it('rejects a role below the minimum', () => {
+    expect(hasMinRole(['viewer'], 'member')).toBe(false);
   });
-  it('unknown role scores zero', () => {
-    expect(hasMinRole(['hr-analyst'], 'viewer')).toBe(false);
+  it('ignores unknown custom roles (they carry no built-in level)', () => {
+    expect(hasMinRole(['hr-analyst'], 'member')).toBe(false);
   });
 });
 
 describe('hasPermission', () => {
-  it('grants when the resolved set includes the permission', () => {
-    expect(hasPermission(['project.view', 'ask.query'], ['hr-analyst'], 'ask.query')).toBe(true);
-    // admin resolves to the full permission set server-side, so /me carries it.
-    expect(hasPermission(['roles.manage', 'project.delete'], ['admin'], 'roles.manage')).toBe(true);
-  });
-  it('denies when the permission is absent (no admin-role short-circuit)', () => {
-    expect(hasPermission(['project.view'], ['hr-analyst'], 'roles.manage')).toBe(false);
-    // honors an edited built-in: an admin whose /me omits roles.manage is denied.
+  it('gates purely on the resolved permission set (no admin short-circuit)', () => {
+    expect(hasPermission(['project.edit'], ['admin'], 'project.edit')).toBe(true);
     expect(hasPermission(['project.view'], ['admin'], 'roles.manage')).toBe(false);
-  });
-  it('denies with no permissions resolved', () => {
-    expect(hasPermission(undefined, ['viewer'], 'project.view')).toBe(false);
+    expect(hasPermission(undefined, ['admin'], 'project.view')).toBe(false);
   });
 });
 
-describe('canPerform', () => {
-  it('reads the permission when the server enforces permissions', () => {
-    expect(canPerform(true, ['feedback.give'], ['viewer'], 'feedback.give', 'admin')).toBe(true);
-    // A tier above the fallback does not help once permissions decide.
-    expect(canPerform(true, ['project.view'], ['admin'], 'feedback.give', 'viewer')).toBe(false);
+describe('shouldBlockByRole (advanced RBAC #321)', () => {
+  it('does not block a role that clearly meets the minimum', () => {
+    expect(shouldBlockByRole(['admin'], 'member')).toBe(false);
+    expect(shouldBlockByRole(['member'], 'member')).toBe(false);
   });
-  it('reads the fallback tier when the server does not enforce permissions', () => {
-    expect(canPerform(false, [], ['viewer'], 'feedback.give', 'viewer')).toBe(true);
-    expect(canPerform(false, [], ['viewer'], 'project.edit', 'member')).toBe(false);
-    // A permission without a resolver is not an authority.
-    expect(canPerform(false, ['project.edit'], ['viewer'], 'project.edit', 'member')).toBe(false);
+  it('blocks a known built-in that is clearly below the minimum', () => {
+    expect(shouldBlockByRole(['viewer'], 'member')).toBe(true);
+    expect(shouldBlockByRole(['viewer'], 'admin')).toBe(true);
   });
-  it('tolerates missing roles and permissions', () => {
-    expect(canPerform(false, undefined, undefined, 'ask.query', 'viewer')).toBe(false);
-    expect(canPerform(true, undefined, ['admin'], 'ask.query', 'viewer')).toBe(false);
+  it('blocks a caller with no roles at all', () => {
+    expect(shouldBlockByRole([], 'member')).toBe(true);
+  });
+  it('does NOT block a custom role — it may resolve server-side to a sufficient tier', () => {
+    // The edge middleware can't call /me; a custom "editor" might map to member.
+    expect(shouldBlockByRole(['editor'], 'member')).toBe(false);
+    // Even when mixed with a known-insufficient built-in, the unknown role wins
+    // the benefit of the doubt (defer to /me + the API).
+    expect(shouldBlockByRole(['viewer', 'hr-analyst'], 'admin')).toBe(false);
   });
 });

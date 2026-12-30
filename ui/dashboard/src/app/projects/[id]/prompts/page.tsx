@@ -1,18 +1,31 @@
 'use client';
 
-import { CSSProperties, useEffect, useState } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+// Enterprise overlay of the Prompt Editor. Adds a DATASOURCE selector: the
+// project-level page only ever edited the primary's prompts (project.prompts),
+// but each secondary datasource can have its own domain pack + discovery
+// prompts. Selecting a datasource loads/saves ITS prompts — the primary through
+// the community /projects/{id}/prompts endpoint (which lazy-seeds), a secondary
+// through the enterprise /data-sources/{id}/{whid}/prompts endpoint. On a
+// single-warehouse project the selector is hidden and this behaves exactly like
+// the community page.
+
+import { CSSProperties, useEffect, useRef, useState } from 'react';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import dynamic from 'next/dynamic';
 import {
-  ActionIcon, Alert, Badge, Button, Card, Divider, Group, Loader, Modal, NavLink, ScrollArea, Stack, Switch,
-  Text, TextInput, Title, Tooltip,
+  ActionIcon, Alert, Anchor, Badge, Button, Card, Divider, Group, Loader, Modal, NavLink, ScrollArea, Select, Stack,
+  Switch, Text, TextInput, Title, Tooltip,
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
-import { IconAlertCircle, IconArrowLeft, IconCheck, IconPlus, IconTrash } from '@tabler/icons-react';
+import { IconAlertCircle, IconArrowLeft, IconCheck, IconDatabase, IconMessageCircle, IconPlus, IconTrash } from '@tabler/icons-react';
 import Shell from '@/components/layout/AppShell';
 import { AreaRiskConfig } from '@/components/scoring/AreaRiskConfig';
 import { useScoringEngines, engineFor } from '@/components/scoring/useScoringEngines';
 import { api, ProjectPrompts, AnalysisAreaConfig } from '@/lib/api';
+import { warehousesApi, Warehouse, normId } from '@/lib/warehouses-api';
+import { useCategoryWeightOverrides } from '@/lib/insight-scoring-api';
+import { useFeatureEnabled } from '@/components/providers/CapabilitiesProvider';
+import { usePermissions } from '@/components/PermissionProvider';
 
 // Dynamic import to avoid SSR issues with the markdown editor
 const MDEditor = dynamic(() => import('@uiw/react-md-editor'), { ssr: false });
@@ -25,38 +38,74 @@ const PAGE_TITLE = 'Playbook';
 // the editor stretches down instead of leaving dead space; editorFillStyle lets
 // the MDEditor (height="100%") fill the remaining space under the header/inputs.
 //
-// `overflowY: auto` and the editor's own floor are what make that safe on a
-// short window. The page itself does not scroll — the row is pinned to the
-// viewport and the area list has its own scroller — so when the fields above
-// the editor grow past the available height, a card that only clips has no
-// way back: measured at 1280x700 the card held 663px of content in 548px and
-// the editor, free to shrink, was rendered ONE pixel tall. The floor keeps it
-// usable and the card scrolls to reach it; on a tall window nothing changes,
-// because the content fits and `flex: 1` still stretches the editor.
-const detailCardStyle: CSSProperties = { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflowY: 'auto' };
-const editorFillStyle: CSSProperties = { flex: 1, minHeight: 240 };
+// It also SCROLLS. The card's fixed parts — an analysis area's header, three
+// inputs and two label blocks — come to roughly 400px before the editor gets
+// anything, so on a short window, or with anything else sharing the page's
+// height, they overflowed a card with no scrollbar: the fields were clipped
+// and the editor collapsed toward nothing, because minHeight: 0 let it.
+//
+// So the editor keeps a floor rather than a zero, and the card scrolls when
+// the sum does not fit. On a tall window nothing changes — flex still hands
+// the editor everything left over.
+const detailCardStyle: CSSProperties = {
+  flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflowY: 'auto',
+};
+const editorFillStyle: CSSProperties = { flex: 1, minHeight: 420 };
 
 export default function PromptsPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
+  const searchParams = useSearchParams();
   const [prompts, setPrompts] = useState<ProjectPrompts | null>(null);
   const [loading, setLoading] = useState(true);
+  const [switching, setSwitching] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<string>('base_context');
   const [addModalOpen, setAddModalOpen] = useState(false);
 
-  // The engine's own weight contract — the cross-cutting risk category ids
-  // and the top of the legal range — read from the calibration the API serves
-  // rather than restated here. Undefined while it loads or against an older
-  // API, which costs the global ids and the ceiling and leaves the rest of
-  // the editor working.
-  // The project's own category-weight overrides, which win over the
-  // taxonomy's declared weights.
-  const [categoryWeights, setCategoryWeights] = useState<Record<string, number> | undefined>();
+  // Datasource dimension.
+  const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
+  const [primaryId, setPrimaryId] = useState('');
+  const [selectedWhid, setSelectedWhid] = useState('');
 
+  // pristine is the prompts document as it was last loaded or saved. The page
+  // edits `prompts` in place and Save writes the whole document, so leaving
+  // with unsaved edits, approving a change in the chat, and coming back to
+  // Save would overwrite the approved change with this stale copy. Comparing
+  // against it is what lets the chat entry point refuse while that is true.
+  const pristine = useRef('');
+  // The composite capability, not pack-gen alone: editing by chat also needs
+  // agentic Ask, and with that off the request reaches the community handler,
+  // which knows nothing about surfaces and answers it as an ordinary insights
+  // question. A button that quietly does something else is worse than none.
+  const { enabled: chatEditEnabled } = useFeatureEnabled('playbook-chat');
+  // Saving here, and applying what the chat proposes, both change the
+  // Playbook, which the API takes playbook.edit for — so the editing controls
+  // and the chat entry point are offered only to a role that holds it.
+  const { can, resolved: permissionsResolved } = usePermissions();
+  const mayEditPlaybook = permissionsResolved && can('playbook.edit', 'member');
+  // The chat is an Ask conversation, whose routes take ask.query.
+  const mayEditByChat = mayEditPlaybook && can('ask.query', 'viewer');
+
+  // Monotonic token for datasource-switch fetches: only the latest switch's
+  // response may apply, so a slow earlier fetch can't overwrite the prompts of
+  // a datasource the user has since moved on from (which Save would then write
+  // to the wrong place).
+  const reqSeq = useRef(0);
+
+  // The engine's weight contract — the cross-cutting risk category ids and
+  // the top of the legal range — from the calibration the API serves rather
+  // than restated here. Undefined while it loads or against an older API,
+  // which costs those two things and leaves the editor working.
   const engines = useScoringEngines();
   const severityCfg = engineFor(engines, engines?.current_version)?.severity;
+
+  // The category weights that win over the taxonomy's: the deployment
+  // default and the project's own (Insight Scoring). A label that ignored
+  // them would advertise a weight the scorer does not use. Project-scoped,
+  // so the same weights apply whichever datasource is selected above.
+  const categoryWeights = useCategoryWeightOverrides(id);
 
   // New area form
   const [newAreaId, setNewAreaId] = useState('');
@@ -64,26 +113,78 @@ export default function PromptsPage() {
   const [newAreaDesc, setNewAreaDesc] = useState('');
   const [newAreaKeywords, setNewAreaKeywords] = useState('');
 
+  // fetchPrompts routes to the right endpoint: the primary uses the community
+  // prompts endpoint (lazy-seeds from the pack); a secondary uses its own.
+  const fetchPrompts = (whid: string, primary: string) =>
+    whid === primary ? api.getPrompts(id) : warehousesApi.getPrompts(id, whid);
+
   useEffect(() => {
-    // The project is KEPT, not just used as an existence check: its
-    // category_weights override what the taxonomy declares, and the editor
-    // below labels each category with the weight the scorer will actually
-    // apply.
-    api.getProject(id)
-      .then((p) => {
-        setCategoryWeights(p.category_weights);
-        return api.getPrompts(id);
-      })
-      .then(setPrompts)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
+    (async () => {
+      const seq = ++reqSeq.current;
+      try {
+        // getProject gates existence; the warehouse list drives the selector.
+        const [, list] = await Promise.all([api.getProject(id), warehousesApi.list(id)]);
+        const whs = list.warehouses || [];
+        const prim = list.primary_warehouse_id || (whs[0] ? normId(whs[0].id) : '');
+        // ?datasource= opens on the one the link meant — the change-history
+        // page hands back the one it was showing, so a review of a secondary
+        // Playbook does not return to the primary's. Anything this project
+        // does not have falls back to the primary rather than to nothing.
+        const asked = searchParams.get('datasource') || '';
+        const want = whs.some(wh => normId(wh.id) === asked) ? asked : prim;
+        const pr = await fetchPrompts(want, prim);
+        if (reqSeq.current !== seq) return; // superseded by a datasource switch
+        setWarehouses(whs);
+        setPrimaryId(prim);
+        setSelectedWhid(want);
+        setPrompts(pr);
+        pristine.current = JSON.stringify(pr);
+      } catch (e) {
+        if (reqSeq.current === seq) setError((e as Error).message);
+      } finally {
+        if (reqSeq.current === seq) setLoading(false);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  const selectDatasource = async (whid: string) => {
+    if (!whid || whid === selectedWhid) return;
+    const seq = ++reqSeq.current;
+    const previous = selectedWhid;
+    setSelectedWhid(whid);
+    setActiveTab('base_context');
+    setSwitching(true);
+    try {
+      const pr = await fetchPrompts(whid, primaryId);
+      if (reqSeq.current === seq) {
+        setPrompts(pr); // only apply if still the latest switch
+        pristine.current = JSON.stringify(pr);
+      }
+    } catch (e) {
+      if (reqSeq.current === seq) {
+        // The switch did not happen, so put the selector back. Save writes the
+        // WHOLE document to whatever is selected: leaving the new selection
+        // with the old data source's prompts still in the form means one
+        // Playbook's areas written onto another's by a single click.
+        setSelectedWhid(previous);
+        notifications.show({ title: 'Could not load prompts', message: (e as Error).message, color: 'red' });
+      }
+    } finally {
+      if (reqSeq.current === seq) setSwitching(false);
+    }
+  };
 
   const handleSave = async () => {
     if (!prompts) return;
     setSaving(true);
     try {
-      await api.updatePrompts(id, prompts);
+      if (selectedWhid === primaryId) {
+        await api.updatePrompts(id, prompts);
+      } else {
+        await warehousesApi.updatePrompts(id, selectedWhid, prompts);
+      }
+      pristine.current = JSON.stringify(prompts);
       notifications.show({ title: 'Saved', message: 'Prompts updated', color: 'green' });
     } catch (e: unknown) {
       notifications.show({ title: 'Error', message: (e as Error).message, color: 'red' });
@@ -150,6 +251,19 @@ export default function PromptsPage() {
   const areas = Object.entries(prompts.analysis_areas)
     .sort(([, a], [, b]) => a.priority - b.priority);
 
+  // dirty is "this form has edits that are not saved". Compared against the
+  // document as loaded rather than tracked per field, so every edit path —
+  // the editors, the switches, the add/remove buttons — counts without each
+  // one having to remember to say so.
+  const dirty = JSON.stringify(prompts) !== pristine.current;
+
+  const multiWarehouse = warehouses.length > 1;
+  const dsOptions = warehouses.map((wh) => {
+    const wid = normId(wh.id);
+    return { value: wid, label: `${wh.label || wid}${wid === primaryId ? ' (primary)' : ''}` };
+  });
+  const isSecondary = selectedWhid !== primaryId;
+
   return (
     <Shell fullWidth>
       <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - var(--db-topbar-height))', margin: '-24px', padding: 24, overflow: 'hidden' }}>
@@ -158,15 +272,121 @@ export default function PromptsPage() {
             <Button variant="subtle" leftSection={<IconArrowLeft size={16} />}
               onClick={() => router.push(`/projects/${id}`)}>Back</Button>
             <Title order={2}>{PAGE_TITLE}</Title>
+            {/* The change history lives on its own page and is deliberately
+                quiet: a subtle link here, and no navigation entry. It is a
+                technical record — revisions, diffs, actor subjects — that
+                matters when something looks wrong and is noise otherwise. */}
+            <Tooltip
+              label={dirty
+                ? 'Save or discard your edits first — leaving this page re-reads them'
+                : 'Every change to this Playbook, what it changed, and an undo'}
+            >
+              {/* Not a disabled control: leaving with unsaved edits loses
+                  them, and the reason has to be readable. A tooltip on a
+                  disabled element never opens — the browser swallows the
+                  pointer events — so while the form is dirty this is plain
+                  text that still answers why. */}
+              {dirty ? (
+                <Text size="xs" c="dimmed" data-testid="change-history-blocked" style={{ cursor: 'not-allowed' }}>
+                  Change history
+                </Text>
+              ) : (
+                <Anchor
+                  component="button"
+                  type="button"
+                  size="xs"
+                  c="dimmed"
+                  data-testid="change-history-link"
+                  onClick={() => router.push(
+                    `/projects/${id}/prompts/history?datasource=${encodeURIComponent(selectedWhid)}`,
+                  )}
+                >
+                  Change history
+                </Anchor>
+              )}
+            </Tooltip>
           </Group>
           <Group>
-            <Button variant="light" leftSection={<IconPlus size={16} />}
-              onClick={() => setAddModalOpen(true)}>Add Analysis Area</Button>
-            <Button onClick={handleSave} loading={saving} leftSection={<IconCheck size={16} />}>
-              Save All
-            </Button>
+            {/* Edit by chat. The conversation lives on the Ask screen in
+                playbook mode — one chat implementation, one chat screen — and
+                carries the datasource selected here, so it edits the Playbook
+                the user was looking at.
+
+                Refused while this form has unsaved edits: Save writes the
+                WHOLE prompts document from in-memory state, so leaving with
+                edits, approving a change there, and coming back to Save would
+                silently overwrite the approved change with this stale copy.
+                One condition on one button is the whole of that hazard, now
+                that the chat is not beside this list. */}
+            {chatEditEnabled && mayEditByChat && (
+              <Tooltip
+                label={dirty
+                  ? 'Save or discard your edits first — the chat writes to the same Playbook'
+                  : 'Describe what to watch and the assistant writes the analysis area'}
+              >
+                <Button
+                  variant="light"
+                  leftSection={<IconMessageCircle size={16} />}
+                  // data-disabled, not disabled: it reads and styles as
+                  // refused but still takes a hover, so the tooltip that says
+                  // WHY can open. A tooltip on a truly disabled button never
+                  // does, which left the one case needing an explanation as
+                  // the one case without one. The click is guarded here
+                  // instead.
+                  data-disabled={dirty || switching || loading ? true : undefined}
+                  data-testid="edit-by-chat"
+                  onClick={e => {
+                    if (dirty || switching || loading) { e.preventDefault(); return; }
+                    router.push(`/projects/${id}/ask?surface=playbook&datasource=${encodeURIComponent(selectedWhid)}`);
+                  }}
+                >
+                  Edit by chat
+                </Button>
+              </Tooltip>
+            )}
+            {mayEditPlaybook && (
+              <>
+                <Button variant="light" leftSection={<IconPlus size={16} />}
+                  onClick={() => setAddModalOpen(true)}>Add Analysis Area</Button>
+                <Button onClick={handleSave} loading={saving} disabled={switching} leftSection={<IconCheck size={16} />}>
+                  Save All
+                </Button>
+              </>
+            )}
           </Group>
         </Group>
+
+        {permissionsResolved && !mayEditPlaybook && (
+          <Alert color="gray" mb="md" style={{ flexShrink: 0 }} data-testid="playbook-read-only">
+            You can read this playbook. Changing it needs the Change playbooks permission.
+          </Alert>
+        )}
+
+        {multiWarehouse && (
+          <Card withBorder p="md" mb="md" style={{ flexShrink: 0 }}>
+            <Group align="flex-end" justify="space-between" wrap="nowrap">
+              <Select
+                label="Data source"
+                description="Each data source has its own playbook prompts. Discovery for a data source uses these."
+                leftSection={<IconDatabase size={16} />}
+                data={dsOptions}
+                value={selectedWhid}
+                onChange={(v) => v && selectDatasource(v)}
+                allowDeselect={false}
+                disabled={switching}
+                data-testid="prompts-datasource-select"
+                w={360}
+              />
+              {switching && <Loader size="sm" />}
+            </Group>
+            {isSecondary && (
+              <Text size="xs" c="dimmed" mt="xs">
+                Editing this data source&apos;s own prompts. If it has none yet, the primary&apos;s
+                prompts are shown as a starting point — saving creates this data source&apos;s own.
+              </Text>
+            )}
+          </Card>
+        )}
 
         {/* Master–detail: sections + analysis areas on the left, the selected
             prompt's editor on the right — fills the remaining height. */}
@@ -192,11 +412,13 @@ export default function PromptsPage() {
                 <Text size="xs" fw={700} c="dimmed" tt="uppercase">Analysis areas</Text>
                 <Badge size="xs" variant="light" color="gray">{areas.length}</Badge>
               </Group>
-              <Tooltip label="Add analysis area">
-                <ActionIcon size="sm" variant="subtle" onClick={() => setAddModalOpen(true)}>
-                  <IconPlus size={14} />
-                </ActionIcon>
-              </Tooltip>
+              {mayEditPlaybook && (
+                <Tooltip label="Add analysis area">
+                  <ActionIcon size="sm" variant="subtle" onClick={() => setAddModalOpen(true)}>
+                    <IconPlus size={14} />
+                  </ActionIcon>
+                </Tooltip>
+              )}
             </Group>
 
             <Divider />
@@ -220,8 +442,14 @@ export default function PromptsPage() {
             </ScrollArea>
           </Card>
 
-          {/* RIGHT — detail for the selected item, fills width + height */}
-          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+          {/* RIGHT — detail for the selected item, fills width + height. A
+              role without playbook.edit reads it: the fieldset disables every
+              control inside, so nothing can be changed that could not be saved. */}
+          <fieldset
+            disabled={!mayEditPlaybook}
+            data-testid="playbook-editor"
+            style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', border: 0, padding: 0, margin: 0 }}
+          >
             {activeTab === 'base_context' && (
               <Card withBorder p="lg" style={detailCardStyle}>
                 <Title order={4} mb="sm">Base Context (Shared)</Title>
@@ -287,9 +515,15 @@ export default function PromptsPage() {
                   <Group>
                     <Switch label="Enabled" checked={area.enabled}
                       onChange={(e) => updateArea(areaId, { enabled: e.currentTarget.checked })} />
-                    {area.is_custom && (
+                    {/* A base area can now carry is_custom too — an approved
+                        chat change marks the area it touched, which is what
+                        the badge has always meant. Removing one from the
+                        project's prompts is a different thing entirely, and
+                        only ever applied to areas the user created, so the bin
+                        stays bound to exactly those. */}
+                    {area.is_custom && !area.is_base && (
                       <Tooltip label="Remove custom area">
-                        <ActionIcon color="red" variant="light"
+                        <ActionIcon color="red" variant="light" data-testid="remove-area"
                           onClick={() => { removeArea(areaId); setActiveTab('base_context'); }}>
                           <IconTrash size={16} />
                         </ActionIcon>
@@ -309,18 +543,31 @@ export default function PromptsPage() {
                       keywords: e.target.value.split(',').map((k) => k.trim()).filter(Boolean),
                     })} />
                   {/* What kind of risk a finding here is, and what that is
-                      worth. The categories are the normal control: a weight
-                      attaches to a category, so it reaches every area mapped
-                      to it including one a pack update adds later. The
-                      override is for this area alone. */}
+                      worth. On this page it lands INSIDE the datasource
+                      selector above, which is what makes the per-warehouse
+                      half of the configuration reachable: the taxonomy and
+                      the area mappings are warehouse-scoped (each datasource
+                      can be bound to a different pack), while a category's
+                      weight is project-wide. Selecting a datasource and
+                      editing an area here edits that datasource's copy. */}
                   <AreaRiskConfig
                     area={area}
                     taxonomy={prompts.risk_taxonomy}
                     globalCategories={severityCfg?.global_risk_categories}
                     maxWeight={severityCfg?.max_weight}
-                    categoryWeights={categoryWeights}
+                    categoryWeights={categoryWeights ?? undefined}
                     onChange={(updates) => updateArea(areaId, updates)}
                   />
+                  {categoryWeights === null && (
+                    <Text size="xs" c="orange" data-testid="area-overrides-unavailable">
+                      Insight Scoring weights could not be read; the weights shown are the pack&apos;s own.
+                    </Text>
+                  )}
+                  {categoryWeights === undefined && (
+                    <Text size="xs" c="dimmed" data-testid="area-overrides-loading">
+                      Loading Insight Scoring weights; until then the weights shown are the pack&apos;s own.
+                    </Text>
+                  )}
                 </Stack>
 
                 <Text size="sm" fw={600} mb="xs">Analysis Prompt</Text>
@@ -337,7 +584,7 @@ export default function PromptsPage() {
                 </div>
               </Card>
             ))}
-          </div>
+          </fieldset>
         </Group>
       </div>
 

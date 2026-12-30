@@ -16,12 +16,37 @@ import Link from 'next/link';
 import Shell from '@/components/layout/AppShell';
 import { SchemaIndexPanel } from '@/components/SchemaIndexPanel';
 import { RunErrorIndicator } from '@/components/common/RunErrorIndicator';
+import PackGenStatusPanel from '@/components/projects/PackGenStatusPanel';
 import { UpcomingInvestigation } from '@/components/projects/UpcomingInvestigation';
+import { DatasourceBadge } from '@/components/common/UIComponents';
 import {
   api, ApiError, DebugLogEntry, DiscoveryResult, DiscoveryRunStatus, Insight, Project, RunStep, SchemaIndexStatus,
-  PROJECT_STATE_READY, enabledAnalysisAreas, resolvePrimaryDatasourceId,
+  PROJECT_STATE_READY, enabledAnalysisAreas,
 } from '@/lib/api';
 import { runLabels } from '@/lib/run-labels';
+import {
+  packGenApi,
+  PackGenProjectFields,
+  PROJECT_STATE_PACK_GENERATION_PENDING,
+  PROJECT_STATE_PACK_GENERATION,
+  PROJECT_STATE_PACK_GENERATION_DONE,
+} from '@/lib/packgen-api';
+
+type PackGenProject = Project & PackGenProjectFields;
+
+function isPackGenState(state?: string): boolean {
+  return state === PROJECT_STATE_PACK_GENERATION_PENDING
+    || state === PROJECT_STATE_PACK_GENERATION
+    || state === PROJECT_STATE_PACK_GENERATION_DONE;
+}
+
+// isReadyState is the one definition of "discovery may run on this project":
+// the ready state, or no state at all on a project that predates the field.
+// Both the area lookup and the render guard below read it, so they cannot
+// disagree about when a project has a playbook to offer.
+function isReadyState(state?: string): boolean {
+  return !state || state === PROJECT_STATE_READY;
+}
 
 // pollQuestionsNudge polls for clarifying questions after a run completes and
 // toasts once when some appear. Question generation runs after the status flip
@@ -37,7 +62,7 @@ async function pollQuestionsNudge(projectId: string) {
       if (n > 0) {
         notifications.show({
           title: `${n} question${n > 1 ? 's' : ''} await you`,
-          message: 'Answer them to sharpen the next discovery run.',
+          message: runLabels.sharpen,
           color: 'blue',
         });
         return;
@@ -109,6 +134,7 @@ export default function ProjectPage() {
     writeRun(next);
   }, [writeRun]);
   const [loading, setLoading] = useState(true);
+  const [triggering, setTriggering] = useState(false);
   const [analysisAreas, setAnalysisAreas] = useState<{ id: string; name: string }[]>([]);
   const [selectedAreas, setSelectedAreas] = useState<string[]>([]);
   const [maxSteps, setMaxSteps] = useState(100);
@@ -131,25 +157,54 @@ export default function ProjectPage() {
   // resume it, and this page showed nothing live until a reload.
   const [dismissedRunId, setDismissedRunId] = useState<string | null>(null);
 
+  // Pulled out as scalars so the area lookup below re-runs on the project's
+  // state TRANSITION rather than on every fresh project object.
+  const projectLoaded = project !== null;
+  const projectState = project?.state;
+
   useEffect(() => {
+    // Use the pack-gen-aware fetch so generate_pack /
+    // pack_gen_last_error / pack_gen_request land for projects
+    // mid-generation (the community endpoint drops those fields).
+    // For ready projects the extra fields are absent in the doc and
+    // the cast is a no-op.
     Promise.all([
-      api.getProject(id).then(setProject),
-      // The area picker reads the project's OWN playbook, not its domain
-      // pack's areas. The pack seeds them at creation and the two diverge
-      // afterwards, so the pack's list both offers areas this project has
-      // switched off or deleted and hides the custom ones it has added —
-      // which left a custom area runnable only through the API.
-      // enabledAnalysisAreas keeps the entries a run can execute.
-      //
-      // No domain/category guard is needed here any more: this is addressed
-      // by project id, so there is no empty path segment for the Go mux to
-      // 301 into a non-JSON body.
-      api.getPrompts(id).then((p) => setAnalysisAreas(enabledAnalysisAreas(p))),
+      packGenApi.getProject<Project>(id).then((p) => {
+        setProject(p);
+      }).catch(() => api.getProject(id).then(setProject)),
       api.listDiscoveries(id).then((d) => setDiscoveries(d || [])).catch(() => setDiscoveries([])),
     ])
       .catch((e) => notifications.show({ title: 'Error', message: e.message, color: 'red' }))
       .finally(() => setLoading(false));
   }, [id]);
+
+  // The area picker reads the project's OWN playbook, not its domain pack's
+  // areas (platform #573). The pack seeds a project's areas once, at creation,
+  // and the two diverge from then on — so the pack's list hid every custom
+  // area the project had added, and still offered ones it had switched off or
+  // deleted. enabledAnalysisAreas keeps the entries a run can execute.
+  //
+  // Keyed on the project's STATE, and not on its domain and category: pack
+  // generation sets those, and it sets them well before there is a playbook to
+  // read. A pack-gen project is created with no prompts at all, and AcceptPack
+  // writes them as it flips the project to ready — so that transition is what
+  // means the areas now exist, and it is also the only state in which this
+  // picker renders. Keyed on domain/category instead, accepting a draft never
+  // re-ran this: the list stayed as it was at mount, so a regenerated pack's
+  // areas were missing and its removed ones still selectable until a reload.
+  //
+  // This replaces the earlier domain/category trigger, which was there for the
+  // same reason — a pack-gen project populating its area menu without a page
+  // refresh — and still does that, one transition later.
+  useEffect(() => {
+    if (!projectLoaded || !isReadyState(projectState)) {
+      setAnalysisAreas([]);
+      return;
+    }
+    api.getPrompts(id)
+      .then((p) => setAnalysisAreas(enabledAnalysisAreas(p)))
+      .catch(() => { /* non-fatal — areas menu shows empty */ });
+  }, [id, projectLoaded, projectState]);
 
   const pollStatus = useCallback(async () => {
     try {
@@ -200,7 +255,6 @@ export default function ProjectPage() {
       // polled, so a stale one would sit there offering Resume and Discard
       // for ever. Only on a SUCCESSFUL read; a failed one is handled by the
       // catch below, which deliberately keeps what is on screen.
-      //
       // Two fences, because there are two different ways an empty answer can
       // be wrong, and each catches what the other cannot:
       //
@@ -287,16 +341,16 @@ export default function ProjectPage() {
         const nowDone = newRun.status === 'completed' || newRun.status === 'failed';
         // Only replace `run` when something we render actually changed. The
         // status endpoint answers as fast as we ask and `newRun` is freshly
-        // parsed JSON — never reference-equal — so an unconditional setRun
-        // would flip `run`'s identity on every response, which used to feed
-        // the unbounded request loop in #405 (re-render → new pollStatus →
-        // fetch → setRun → …). pollStatus no longer depends on `run`, so
-        // that loop cannot form either way; this stays because re-rendering
-        // the panel on every no-op response is still waste.
+        // parsed JSON — never reference-equal to `run` — so an unconditional
+        // setRun would flip `run`'s identity on every response. Because
+        // pollStatus used to list `run` as a dependency and an effect below
+        // calls pollStatus, that turned every response into re-render → new
+        // pollStatus → fetch → setRun → …, an unbounded request loop (#405).
+        // It no longer does, so the loop cannot form either way; this stays
+        // because re-rendering the panel on every no-op response is waste.
         // `updated_at` is bumped server-side on every write to the run doc,
         // so comparing it (with id/status) keeps the live progress header
         // ticking during a run while skipping the no-op responses.
-        //
         // Compared against the installed run, this is also what stops a
         // superseded run staying on screen: two dismissed-run polls both
         // capture A, the first installs a newer failed B, and the second
@@ -323,12 +377,11 @@ export default function ProjectPage() {
       }
     } catch { /* ignore */ }
     // No `run` dependency: every read of it in here now goes through runRef,
-    // so this callback is stable — writeRun is itself a useCallback with no
-    // dependencies. That closes #405 at the root rather than by comparison:
-    // the loop was re-render → new pollStatus → fetch → setRun →
-    // re-render, and a pollStatus that does not change identity when `run`
-    // does cannot enter it. The interval effect below still re-arms on
-    // `run`, because the cadence depends on its status.
+    // so this callback is stable. That closes #405 at the root rather than
+    // by comparison — the loop was re-render → new pollStatus → fetch →
+    // setRun → re-render, and a pollStatus that does not change identity
+    // when `run` does cannot enter it. The interval effect below still
+    // re-arms on `run`, because the cadence depends on its status.
   }, [id, writeRun]);
 
   // The 2s poll is gated on an in-flight run, plus one case that is not in
@@ -367,6 +420,7 @@ export default function ProjectPage() {
   useEffect(() => { pollStatus(); }, [id]);
 
   const handleTrigger = async (areas?: string[]) => {
+    setTriggering(true);
     try {
       const opts: { areas?: string[]; max_steps?: number; min_steps?: number } = {};
       if (areas && areas.length > 0) opts.areas = areas;
@@ -390,6 +444,7 @@ export default function ProjectPage() {
     } catch (e: unknown) {
       notifications.show({ title: 'Error', message: (e as Error).message, color: 'red' });
     } finally {
+      setTriggering(false);
       setSelectedAreas([]);
     }
   };
@@ -397,11 +452,29 @@ export default function ProjectPage() {
   if (loading) return <Shell><Loader /></Shell>;
   if (!project) return <Shell><Text>Project not found</Text></Shell>;
 
-  // Projects in any non-"ready" plugin-managed state hide the
-  // discovery UI and show a placeholder. A plugin dashboard overlay
-  // that owns the state can replace this whole page with its own
-  // implementation.
-  const projectReady = !project.state || project.state === PROJECT_STATE_READY;
+  // Pack-gen-managed states render the lifecycle panel (polling +
+  // draft preview + section regeneration + accept / retry). The
+  // panel calls back here on every state transition so the parent
+  // re-renders to discovery once the user accepts the pack.
+  if (isPackGenState(project.state)) {
+    const breadcrumbPg = [
+      { label: 'Projects', href: '/' },
+      { label: project.name },
+    ];
+    return (
+      <Shell breadcrumb={breadcrumbPg}>
+        <PackGenStatusPanel
+          project={project as PackGenProject}
+          onProjectChanged={(next) => setProject(next)}
+        />
+      </Shell>
+    );
+  }
+
+  // Any other non-"ready" plugin-managed state hides discovery with
+  // a generic placeholder. A different plugin's overlay can replace
+  // this whole page with its own implementation.
+  const projectReady = isReadyState(project.state);
   if (!projectReady) {
     const breadcrumbPg = [
       { label: 'Projects', href: '/' },
@@ -428,6 +501,13 @@ export default function ProjectPage() {
     ? schemaIndexStatus.status === 'ready'
     : (project.schema_index_status === 'ready' || project.schema_index_status === undefined);
   const triggerDisabled = !!isRunning || !schemaReady;
+  // Whether SchemaIndexPanel actually renders anything. It returns null in
+  // two cases under hideWhenReady — before the first poll lands, and once
+  // the status is 'ready' — and this mirrors both. Deliberately NOT derived
+  // from schemaReady: that one falls back to project.schema_index_status
+  // when the poll has not landed, which is the right answer for gating the
+  // Run button and the wrong one for "is the panel on screen".
+  const schemaPanelVisible = !!schemaIndexStatus && schemaIndexStatus.status !== 'ready';
   const justFinished = run && (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled');
   // Hidden while dismissed AND still finished. The moment the run is live
   // again — a resume re-enters the same id — justFinished goes false and the
@@ -462,92 +542,115 @@ export default function ProjectPage() {
     { label: project.name },
   ];
 
+  // One button starts a learning session over every area, as "Run All Areas"
+  // did. The step budget and the choice of areas are still there, behind
+  // "Advanced", for the admin who wants them.
   const topBarActions = (
-    // A project can have dozens of analysis areas. The size middleware caps
-    // the dropdown at the space left below the button, so the area list
-    // scrolls inside it and "Run Selected" stays on screen without zooming out.
-    <Menu shadow="md" width={280} disabled={triggerDisabled}
-      middlewares={{ flip: true, shift: true, size: { padding: 12 } }}>
-      <Menu.Target>
-        <button style={{
+    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 12 }}>
+      {/* A project can have dozens of analysis areas. The size middleware caps
+          the dropdown at the space left below the link, so the area list
+          scrolls inside it and "Run selected" stays on screen. */}
+      <Menu shadow="md" width={280} disabled={triggerDisabled} position="bottom-end"
+        middlewares={{ flip: true, shift: true, size: { padding: 12 } }}>
+        <Menu.Target>
+          <button type="button" data-testid="run-advanced" style={{
+            background: 'none', border: 'none', padding: '6px 2px',
+            color: 'var(--db-text-secondary)', fontSize: 13, fontWeight: 500,
+            fontFamily: 'inherit', textDecoration: 'underline', textUnderlineOffset: 3,
+            cursor: triggerDisabled ? 'default' : 'pointer', opacity: triggerDisabled ? 0.5 : 1,
+          }}>
+            {runLabels.pickerTrigger}
+          </button>
+        </Menu.Target>
+        <Menu.Dropdown style={{ display: 'flex', flexDirection: 'column', overflowY: 'auto' }}>
+          <Menu.Label>Exploration steps</Menu.Label>
+          <div style={{ padding: '4px 12px 8px' }}>
+            <NumberInput size="xs" value={maxSteps}
+              onChange={(v) => {
+                const next = Number(v) || 100;
+                setMaxSteps(next);
+                // Auto-track 60% of max_steps until the user customises the floor.
+                if (!minStepsTouched) setMinSteps(Math.floor(next * 0.6));
+              }}
+              min={5} max={500} step={5} description="More steps go deeper" />
+          </div>
+          <Menu.Label>Minimum steps</Menu.Label>
+          <div style={{ padding: '4px 12px 8px' }}>
+            <NumberInput size="xs" value={minSteps}
+              onChange={(v) => {
+                const next = Number(v);
+                setMinSteps(Number.isFinite(next) && next >= 0 ? next : 0);
+                setMinStepsTouched(true);
+              }}
+              min={0} max={maxSteps} step={5}
+              error={minSteps > maxSteps ? `Cannot exceed ${maxSteps}` : undefined}
+              description={minStepsTouched
+                ? 'Stops the session ending early. 0 turns it off.'
+                : `Default: 60% of the maximum (${Math.floor(maxSteps * 0.6)})`} />
+          </div>
+          <Menu.Item onClick={() => handleTrigger()}>Run All Areas</Menu.Item>
+          <Menu.Divider />
+          <Menu.Label>Select areas</Menu.Label>
+          <div data-testid="run-discovery-area-list"
+            style={{ flex: '1 1 auto', minHeight: 120, overflowY: 'auto' }}>
+            {analysisAreas.map((area) => (
+              <Menu.Item key={area.id} closeMenuOnClick={false}>
+                <Checkbox label={area.name} checked={selectedAreas.includes(area.id)}
+                  onChange={(e) => {
+                    if (e.currentTarget.checked) setSelectedAreas([...selectedAreas, area.id]);
+                    else setSelectedAreas(selectedAreas.filter((a) => a !== area.id));
+                  }} />
+              </Menu.Item>
+            ))}
+          </div>
+          {selectedAreas.length > 0 && (
+            <>
+              <Menu.Divider />
+              <Menu.Item color="blue" onClick={() => handleTrigger(selectedAreas)}>
+                Run Selected ({selectedAreas.length})
+              </Menu.Item>
+            </>
+          )}
+        </Menu.Dropdown>
+      </Menu>
+      <button type="button" data-testid="start-learning-session"
+        disabled={triggerDisabled}
+        onClick={() => handleTrigger()}
+        style={{
           display: 'inline-flex', alignItems: 'center', gap: 6,
           background: 'var(--db-text-primary)', color: '#fff',
           border: 'none', borderRadius: 6, padding: '6px 14px',
-          fontSize: 13, fontWeight: 500, cursor: 'pointer',
+          fontSize: 13, fontWeight: 500, cursor: triggerDisabled ? 'default' : 'pointer',
           fontFamily: 'inherit', opacity: triggerDisabled ? 0.5 : 1,
           transition: 'background 120ms ease',
         }}
         onMouseEnter={e => { if (!triggerDisabled) e.currentTarget.style.background = '#333'; }}
         onMouseLeave={e => { e.currentTarget.style.background = 'var(--db-text-primary)'; }}
-        title={!schemaReady ? 'Schema index is not ready — see the banner above.' : undefined}
-        >
-          <IconPlayerPlay size={14} />
-          {isRunning ? runLabels.inFlight : !schemaReady ? 'Waiting for schema index...' : runLabels.start}
-        </button>
-      </Menu.Target>
-      <Menu.Dropdown style={{ display: 'flex', flexDirection: 'column', overflowY: 'auto' }}>
-        <Menu.Label>Exploration steps</Menu.Label>
-        <div style={{ padding: '4px 12px 8px' }}>
-          <NumberInput size="xs" value={maxSteps}
-            onChange={(v) => {
-              const next = Number(v) || 100;
-              setMaxSteps(next);
-              // Auto-track 60% of max_steps until the user customises the floor.
-              if (!minStepsTouched) setMinSteps(Math.floor(next * 0.6));
-            }}
-            min={5} max={500} step={5} description="More steps = more comprehensive" />
-        </div>
-        <Menu.Label>Minimum steps</Menu.Label>
-        <div style={{ padding: '4px 12px 8px' }}>
-          <NumberInput size="xs" value={minSteps}
-            onChange={(v) => {
-              const next = Number(v);
-              setMinSteps(Number.isFinite(next) && next >= 0 ? next : 0);
-              setMinStepsTouched(true);
-            }}
-            min={0} max={maxSteps} step={5}
-            error={minSteps > maxSteps ? `Cannot exceed ${maxSteps}` : undefined}
-            description={minStepsTouched
-              ? "Rejects premature done — 0 disables"
-              : `Default: 60% of max (${Math.floor(maxSteps * 0.6)})`} />
-        </div>
-        <Menu.Divider />
-        <Menu.Item onClick={() => handleTrigger()}>Run All Areas</Menu.Item>
-        <Menu.Divider />
-        <Menu.Label>Select areas</Menu.Label>
-        <div data-testid="run-discovery-area-list"
-          style={{ flex: '1 1 auto', minHeight: 120, overflowY: 'auto' }}>
-          {analysisAreas.map((area) => (
-            <Menu.Item key={area.id} closeMenuOnClick={false}>
-              <Checkbox label={area.name} checked={selectedAreas.includes(area.id)}
-                onChange={(e) => {
-                  if (e.currentTarget.checked) setSelectedAreas([...selectedAreas, area.id]);
-                  else setSelectedAreas(selectedAreas.filter((a) => a !== area.id));
-                }} />
-            </Menu.Item>
-          ))}
-        </div>
-        {selectedAreas.length > 0 && (
-          <>
-            <Menu.Divider />
-            <Menu.Item color="blue" onClick={() => handleTrigger(selectedAreas)}>
-              Run Selected ({selectedAreas.length})
-            </Menu.Item>
-          </>
-        )}
-      </Menu.Dropdown>
-    </Menu>
+        title={!schemaReady ? 'The schema index is not ready yet. See the banner above.' : undefined}
+      >
+        <IconPlayerPlay size={14} />
+        {isRunning ? runLabels.inFlight : !schemaReady ? 'Waiting for schema index...' : runLabels.start}
+      </button>
+    </div>
   );
 
   return (
     <Shell breadcrumb={breadcrumb} actions={topBarActions}>
-      {/* Schema-index status banner — polls every 2s while indexing, then
-          settles into a persistent per-datasource status roll-up (latest run
-          per datasource: objects indexed, time, link to the full history on the
-          Data Warehouse settings tab). Always visible, so a successful re-index
-          leaves a durable record on the hub rather than only a toast. */}
-      <div style={{ marginBottom: 16 }}>
-        <SchemaIndexPanel projectId={id} onStatusChange={setSchemaIndexStatus} primaryDatasourceId={resolvePrimaryDatasourceId(project)} />
+      {/* Schema-index status banner — polls every 2s while indexing.
+          hideWhenReady keeps the banner invisible on the discovery
+          steady state (status=ready), since the panel only adds value
+          when there's something to act on (indexing in flight,
+          needs_reindex after Settings → Clear cache, failed /
+          cancelled recovery). The Re-index entry point on the panel
+          re-appears the moment status flips back to non-ready. */}
+      {/* The panel stays mounted even when it renders nothing: it owns the
+          poll that feeds onStatusChange, so rendering the wrapper
+          conditionally would unmount the only thing that can report a
+          status change and the panel could never come back. Only the
+          margin is conditional, or the empty wrapper keeps spending 16px
+          above the stats row in the steady state. */}
+      <div style={{ marginBottom: schemaPanelVisible ? 16 : 0 }}>
+        <SchemaIndexPanel projectId={id} onStatusChange={setSchemaIndexStatus} hideWhenReady />
       </div>
 
       {/* Aggregate Stats Row */}
@@ -737,12 +840,16 @@ export default function ProjectPage() {
         }}>
           <IconChartBar size={32} style={{ opacity: 0.3, marginBottom: 8 }} />
           <div style={{ fontSize: 15, fontWeight: 500, color: 'var(--db-text-secondary)', marginBottom: 4 }}>
-            No discoveries yet
+            {runLabels.none}
           </div>
           <div style={{ fontSize: 13, color: 'var(--db-text-tertiary)', marginBottom: 16 }}>
-            Run your first discovery to see insights.
+            {!schemaReady
+              ? runLabels.waitingHint
+              : runLabels.firstHint}
           </div>
-          <PrimaryButton onClick={() => handleTrigger()}>Run your first discovery</PrimaryButton>
+          <PrimaryButton onClick={() => handleTrigger()} disabled={triggerDisabled}>
+            {!schemaReady ? 'Waiting for schema index...' : runLabels.first}
+          </PrimaryButton>
         </div>
       )}
     </Shell>
@@ -801,6 +908,10 @@ function SectionHeader({ title, count }: { title: string; count?: number }) {
 // whole history: `critical` was the top severity word before severity was
 // derived and is the top priority tier now, so a count that read only one of
 // them would be silently wrong on half the runs.
+//
+// Mirrors the community page this file overlays. The overlay replaces that
+// file wholesale in the image build, so a change there that is not made here
+// is a change the built dashboard does not have.
 function isActNow(insight: Insight): boolean {
   if (insight.evidence_scoring?.priority_tier) {
     return insight.evidence_scoring.priority_tier === 'critical';
@@ -815,8 +926,7 @@ function DiscoveryRunCard({ discovery: d, projectId }: { discovery: DiscoveryRes
   const criticalCount = insights.filter(isActNow).length;
   // The investigate TIER, not severity `high`. A confirmed high-severity
   // finding is in the critical tier, so counting the severity word here put
-  // the same finding in both counters -- one run with one such finding read
-  // "1 to act on now" and "1 to investigate".
+  // the same finding in both counters.
   const highCount = insights.filter(
     i => i.evidence_scoring?.priority_tier === 'investigate',
   ).length;
@@ -1038,9 +1148,7 @@ function LiveRunPanel({ run, onPause, onCancel, onDismiss, onResume, onDiscard }
     // resumed attempt that finished normally, because active_ms already
     // includes those. Nothing on the document distinguishes the two without
     // inferring it from the lifecycle log, which is a coupling the display
-    // layer should not carry for a bounded, one-attempt discrepancy. The
-    // run document says as much (DiscoveryRun.ActiveMs): a dead attempt's
-    // compute is not worth counting.
+    // layer should not carry for a bounded, one-attempt discrepancy.
     if (isTerminal && priorActive > 0) return priorActive;
 
     // Anything else about a resumed run measures from THIS attempt, never
@@ -1048,8 +1156,7 @@ function LiveRunPanel({ run, onPause, onCancel, onDismiss, onResume, onDiscard }
     // booked yet) and for one that reached a terminal state without booking
     // any — an OOM, a pod eviction, a startup failure right after the
     // resume. Falling back to started_at there would report all the downtime
-    // before the resume as work, which is the overcount this whole branch
-    // exists to avoid.
+    // before the resume as work.
     if (run.last_resumed_at) return priorActive + since(run.last_resumed_at);
 
     if (priorActive > 0) return priorActive;
@@ -1095,6 +1202,9 @@ function LiveRunPanel({ run, onPause, onCancel, onDismiss, onResume, onDiscard }
   // the fallback was a branch no test could reach. Were one ever absent at
   // runtime, `includes(undefined)` is false and the label goes plain, which
   // is the direction this already fails in.
+  //
+  // Kept byte-identical to the community copy this file replaces, so the
+  // composed dashboard suite exercises the same logic it tests upstream.
   const resumeKnowsItsStep = ['', 'init', 'schema_discovery', 'exploration'].includes(run.phase);
 
   // Pause is offered while the run is live and no request is already pending.
@@ -1572,7 +1682,7 @@ function DebugLogRow({ entry }: { entry: DebugLogEntry }) {
           {entry.sql_query && (
             <details open style={{ marginBottom: 6 }}>
               <summary style={{ cursor: 'pointer', color: 'var(--db-text-tertiary)', fontSize: 10, marginBottom: 2 }}>
-                {entry.sql_query_fixed ? 'SQL — original (rewritten on retry)' : 'SQL'}
+                {entry.sql_query_fixed ? 'Query — original (rewritten on retry)' : 'Query'}
               </summary>
               <div style={{ background: 'var(--db-bg-white)', padding: 6, borderRadius: 3, border: '1px solid var(--db-border-default)' }}>
                 {entry.sql_query}
@@ -1709,7 +1819,9 @@ function StepRow({ step, index, isLast, isActive }: {
         </span>
 
         {/* Right badges */}
-        <div style={{ display: 'flex', gap: 4, marginLeft: 'auto', flexShrink: 0 }}>
+        <div style={{ display: 'flex', gap: 4, marginLeft: 'auto', flexShrink: 0, alignItems: 'center' }}>
+          {/* Datasource this step ran against (multi-warehouse; hidden for the primary). */}
+          <DatasourceBadge warehouseId={step.warehouse_id} />
           {isActive && <ResultBadge type="running">Running…</ResultBadge>}
           {isDone && step.row_count > 0 && <ResultBadge type="rows">{step.row_count} rows</ResultBadge>}
           {isDone && step.query_time_ms > 0 && <ResultBadge type="duration">{(step.query_time_ms / 1000).toFixed(2)}s</ResultBadge>}

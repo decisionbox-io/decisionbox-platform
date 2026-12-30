@@ -1,22 +1,27 @@
-// The words the project page uses for a discovery run.
-//
-// A build that layers its own dashboard over this one can put its own file at
-// this path to call a run something else; the page reads every one of these
-// from here, and so do its tests, so the tests hold for either wording.
+// The project page's words for a run, in the enterprise dashboard: a
+// discovery run is a learning session here. This file replaces the community
+// one at the same path; the page and the community tests read every label from
+// it, so both hold for this wording.
 export const runLabels = {
-  /** The button that starts a run. */
-  start: 'Run discovery',
-  /** The control that opens the step budget and the area picker. Here it is
-   *  the same button: it opens a menu. */
-  pickerTrigger: 'Run discovery',
-  /** The button while a run is in flight. */
-  inFlight: 'Running...',
-  started: 'Discovery started',
-  running: 'Discovery running',
-  paused: 'Discovery paused',
-  complete: 'Discovery complete',
-  failed: 'Discovery failed',
-  cancelled: 'Discovery cancelled',
-  runError: 'Discovery run error',
-  runs: 'Discovery runs',
+  /** The button that starts a learning session over every area. */
+  start: 'Start learning session',
+  /** The step budget and the area picker are behind "Advanced". */
+  pickerTrigger: 'Advanced',
+  /** The button while a session is in flight. */
+  inFlight: 'Learning...',
+  started: 'Learning session started',
+  running: 'Learning session in progress',
+  paused: 'Learning session paused',
+  complete: 'Learning session complete',
+  failed: 'Learning session failed',
+  cancelled: 'Learning session cancelled',
+  runError: 'Learning session error',
+  runs: 'Learning sessions',
+  /** A project with no session yet. */
+  none: 'No learning sessions yet',
+  first: 'Start the first learning session',
+  firstHint: 'Start the first learning session to see insights.',
+  waitingHint: 'The schema index is not ready yet. Once indexing finishes, you can start the first learning session.',
+  /** Under the count of open questions. */
+  sharpen: 'Answer them to sharpen the next learning session.',
 };

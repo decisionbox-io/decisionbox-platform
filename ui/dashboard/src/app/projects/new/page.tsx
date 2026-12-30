@@ -1,29 +1,68 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
-  Alert, Button, Card, Group, Loader, Select, Stack, Stepper, Text, TextInput, Textarea, Title,
+  Alert, Button, Card, Group, Loader, SegmentedControl, Select, Stack, Stepper, Text, TextInput, Textarea, Title,
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
-import { IconAlertCircle } from '@tabler/icons-react';
+import { IconAlertCircle, IconDatabase, IconLock, IconWand } from '@tabler/icons-react';
 import Shell from '@/components/layout/AppShell';
+import { usePermissions } from '@/components/PermissionProvider';
 import { EmbeddingEditor, EmbeddingState, emptyEmbeddingState } from '@/components/EmbeddingEditor';
 import { WarehouseFormFields, WarehouseFormState, emptyWarehouseFormState, buildDefaults } from '@/components/projects/WarehouseFormFields';
 import { LLMFormFields, LLMFormState, emptyLLMFormState, AIPhase } from '@/components/projects/LLMFormFields';
 import { api, Domain, Category, ProviderMeta, EmbeddingProviderMeta, LiveModel } from '@/lib/api';
+import { packGenApi } from '@/lib/packgen-api';
+import { useFeatureEnabled } from '@/components/providers/CapabilitiesProvider';
+
+// Mirrors the API's slug regex (^[a-z][a-z0-9-]*$).
+const SLUG_RE = /^[a-z][a-z0-9-]*$/;
+function slugify(input: string): string {
+  return input.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+function slugIsValid(slug: string): boolean {
+  return SLUG_RE.test(slug);
+}
+
+type Mode = 'builtin' | 'generate' | 'files';
 
 export default function NewProjectPage() {
   const router = useRouter();
+  // Creating a project needs the Create projects permission. This page-level /me-based gate
+  // (advanced RBAC #321) is the downstream check the edge middleware defers to:
+  // the middleware can't resolve a custom role's tier, so it lets custom roles
+  // through and this gate makes the fine-grained decision (member+ — including a
+  // custom role the resolver mapped to the member tier).
+  const { can, loading: roleLoading } = usePermissions();
+  // Setting the new project up (its data source, its files) goes through the
+  // project-edit routes, so the wizard needs both rather than strand someone
+  // with a half-made project.
+  const mayCreate = can('project.create', 'member') && can('project.edit', 'member');
+  const [mode, setMode] = useState<Mode>('builtin');
   const [active, setActive] = useState(0);
   const [loading, setLoading] = useState(false);
 
   // Managed-inference deployments preset AI config server-side, so the AI,
-  // Embedding, and Blurb wizard steps are skipped entirely. Default false
-  // (self-hosted); fetched with the rest of the config before the stepper
-  // renders, so the step set is fixed for the whole flow (no flash, no
-  // shifting indices mid-wizard).
+  // Embedding steps of the built-in wizard are skipped. Default
+  // false (self-hosted); resolved with the rest of the config before the
+  // stepper renders, so the step set is fixed for the whole flow.
   const [aiConfigManaged, setAiConfigManaged] = useState(false);
+
+  // Whether file ingestion is available on this deployment (env flag on AND
+  // license entitled), from the shared capability map. The "Upload files" mode
+  // is always offered; when unavailable it routes to the feature's upgrade page
+  // instead of a flow that dead-ends at the ingestion routes.
+  const { enabled: fileIngestionAvailable } = useFeatureEnabled('file-ingestion');
+
+  // Generate-mode state: name + LLM provider/model + the pack the
+  // orchestrator will produce. The chosen LLM gets persisted on
+  // the draft project so Generate has it ready at synth time.
+  const [genPackName, setGenPackName] = useState('');
+  const [genPackSlug, setGenPackSlug] = useState('');
+  const [genPackSlugTouched, setGenPackSlugTouched] = useState(false);
+  const [genPackDescription, setGenPackDescription] = useState('');
 
   // Data from API (dynamic)
   const [domains, setDomains] = useState<Domain[]>([]);
@@ -132,23 +171,10 @@ export default function NewProjectPage() {
     (f) => f.type === 'credential' || f.key === 'api_key'
   ) ?? false;
 
-  // LLM credential requirement for the selected auth method. The normal
-  // flow gates this via the "Load models" button; the endpoint branch
-  // below has no such step, so it checks the same condition directly.
-  const llmAuthMethods = selectedLLM?.auth_methods || [];
-  const llmSelectedAuthMethod = llmAuthMethods.find((m) => m.id === llm.authMethod);
-  const llmNeedsCredential = (llmSelectedAuthMethod?.fields || []).some((f) => f.type === 'credential');
-
-  // Wizard steps, in order. In managed-inference mode the AI and Embedding
-  // steps drop out — their config is preset server-side. The set is fixed at
-  // load (aiConfigManaged is resolved before the stepper renders), so
-  // `active` indexes a stable list for the whole flow.
-  //
-  // There is no blurb step any more: the table-description model is one of
-  // the project's LLM layers (#407), set alongside the others in Settings →
-  // Models. The create call seeds EVERY layer from the model chosen here, so
-  // a new project is configured and runnable from birth, and tuning an
-  // individual layer is a visit to a page the user is taken to anyway.
+  // Built-in wizard steps, in order. In managed-inference mode the AI,
+  // Embedding steps drop out — their config is preset
+  // server-side. The set is fixed at load (aiConfigManaged is resolved
+  // before the stepper renders), so `active` indexes a stable list.
   const stepIds = aiConfigManaged
     ? ['basics', 'warehouse']
     : ['basics', 'warehouse', 'ai', 'embedding'];
@@ -161,14 +187,8 @@ export default function NewProjectPage() {
     warehouse: () => Boolean(warehouse.provider && warehouse.config['dataset'] && (whAuthMethods.length === 0 || warehouse.authMethod) && (!authNeedsCredential || warehouse.credential)),
     // AI step: must be in the "model" phase (models loaded) and have a
     // model selected. The credentials phase uses its own "Load models"
-    // button instead of Next. A user-deployed endpoint is the exception:
-    // it has no model picker, so the credentials phase alone is complete
-    // once the endpoint ID is filled.
-    ai: () => Boolean(llm.provider && (
-      llm.config['endpoint_id']?.trim()
-        ? ((llmAuthMethods.length === 0 || llm.authMethod) && (!llmNeedsCredential || llm.apiKey))
-        : (aiPhase === 'model' && llm.config['model'])
-    )),
+    // button instead of Next.
+    ai: () => Boolean(aiPhase === 'model' && llm.provider && llm.config['model']),
     // Embedding step: mandatory — schema indexing won't start without
     // a provider + model. API key required when the provider asks for
     // one (OpenAI, Voyage, etc); cloud-creds providers (Bedrock,
@@ -231,25 +251,16 @@ export default function NewProjectPage() {
             ...(warehouse.authMethod ? { auth_method: warehouse.authMethod } : {}),
           },
         },
-        // In managed mode the server presets llm/embedding/blurb_llm from
+        // In managed mode the server presets every layer + embedding from
         // the gateway config and ignores anything sent here, so omit them
         // entirely — the wizard never collected them.
         ...(aiConfigManaged ? {} : {
         llm: {
           provider: llm.provider,
-          // A user-deployed endpoint identifies its own model, so persist
-          // an empty model — the hidden picker's catalog default must not
-          // leak into the saved config.
-          model: llm.config['endpoint_id']?.trim() ? '' : (llm.config['model'] || ''),
+          model: llm.config['model'] || '',
           config: {
             ...Object.fromEntries(
-              // Drop wire_override in endpoint mode: it is hidden in the
-              // form but a stale value would be rejected by the provider
-              // (an endpoint always uses the OpenAI chat-completions wire).
-              Object.entries(llm.config).filter(([k]) =>
-                k !== 'model' && k !== 'api_key' &&
-                !(k === 'wire_override' && llm.config['endpoint_id']?.trim())
-              )
+              Object.entries(llm.config).filter(([k]) => k !== 'model' && k !== 'api_key')
             ),
             ...(llm.authMethod ? { auth_method: llm.authMethod } : {}),
           },
@@ -286,9 +297,6 @@ export default function NewProjectPage() {
         // per-project AI credential writes anyway.
         if (!aiConfigManaged) {
           if (llm.apiKey) writes.push(api.setSecret(project.id, 'llm-credentials', llm.apiKey));
-          // Blurb-LLM credentials are stored separately. Only written when
-          // the user supplied one — otherwise the agent falls back to
-          // `llm-credentials`.
           // Embedding credentials — required by the worker pre-flight if
           // the provider exposes a credential field. Safe to save
           // conditionally on user input (empty → skip, preserves an
@@ -307,6 +315,43 @@ export default function NewProjectPage() {
     }
   };
 
+  // Create a pack-generation draft, then continue to the generate wizard.
+  // Shared by "Generate one for me" (connect a warehouse there) and "Upload
+  // files" (source='files' seeds the wizard's data-source step to file upload).
+  const handleCreateDraft = async (source?: 'files') => {
+    if (!name || !genPackName || !genPackSlug) return;
+    setLoading(true);
+    try {
+      const draft = (await packGenApi.createDraft({
+        name,
+        description,
+        llm: { provider: '', model: '' },
+        pack_name: genPackName,
+        pack_slug: genPackSlug,
+        pack_description: genPackDescription,
+      })) as { id: string };
+      notifications.show({ title: 'Draft created', message: 'Continue to the wizard', color: 'green' });
+      router.push(`/projects/${draft.id}/generate${source === 'files' ? '?source=files' : ''}`);
+    } catch (e: unknown) {
+      notifications.show({ title: 'Error', message: (e as Error).message, color: 'red' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (roleLoading) {
+    return <Shell><Group><Loader size="sm" /><Text size="sm" c="dimmed">Loading…</Text></Group></Shell>;
+  }
+  if (!mayCreate) {
+    return (
+      <Shell>
+        <Alert color="red" icon={<IconLock size={16} />} title="Access denied">
+          Creating a project needs the Create projects and Edit projects permissions.
+        </Alert>
+      </Shell>
+    );
+  }
+
   return (
     <Shell>
       <Stack gap="lg" maw={700}>
@@ -321,6 +366,125 @@ export default function NewProjectPage() {
         )}
 
         {!dataLoading && !dataError && (
+          <SegmentedControl
+            value={mode}
+            onChange={(v) => setMode(v as Mode)}
+            data={[
+              { value: 'builtin', label: 'Use a built-in pack' },
+              { value: 'generate', label: 'Generate one for me' },
+              { value: 'files', label: 'Upload files' },
+            ]}
+            fullWidth
+          />
+        )}
+
+        {!dataLoading && !dataError && mode === 'generate' && (
+          <Card withBorder p="lg">
+            <Stack>
+              <Group gap={6}>
+                <IconWand size={18} />
+                <Title order={4}>Generate a playbook</Title>
+              </Group>
+              <Text size="sm" c="dimmed">
+                We&apos;ll create a draft project, then walk you through uploading knowledge sources and connecting your warehouse. The agent reads everything and synthesises the full pack — categories, profile, analysis areas, and prompts — for you.
+              </Text>
+              <TextInput label="Project Name" required value={name} onChange={(e) => setName(e.target.value)} placeholder="My Domain Discovery" />
+              <Textarea label="Project Description" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional" />
+              <TextInput label="Pack Name" required value={genPackName}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setGenPackName(v);
+                  if (!genPackSlugTouched) setGenPackSlug(slugify(v));
+                }}
+                placeholder="Acme Marketplace" />
+              <TextInput label="Pack Slug" required value={genPackSlug}
+                onChange={(e) => { setGenPackSlug(e.target.value); setGenPackSlugTouched(true); }}
+                description="Lowercase, hyphen-separated. Used as the pack&apos;s identifier."
+                placeholder="acme-marketplace" />
+              <Textarea label="Description (optional)" value={genPackDescription}
+                onChange={(e) => setGenPackDescription(e.target.value)}
+                placeholder="One or two sentences about the business — anything you want the LLM to weight heavily." />
+              <Text size="xs" c="dimmed">
+                You&apos;ll pick the LLM provider, knowledge sources, and warehouse in the next step.
+              </Text>
+              <Group justify="flex-end">
+                <Button
+                  onClick={() => handleCreateDraft()}
+                  loading={loading}
+                  disabled={!name || !genPackName || !slugIsValid(genPackSlug)}
+                >
+                  Create draft and continue
+                </Button>
+              </Group>
+            </Stack>
+          </Card>
+        )}
+
+        {!dataLoading && !dataError && mode === 'files' && !fileIngestionAvailable && (
+          <Card withBorder p="lg">
+            <Stack>
+              <Group gap={6}>
+                <IconDatabase size={18} />
+                <Title order={4}>Upload files</Title>
+              </Group>
+              <Text size="sm" c="dimmed">
+                File Ingestion — upload spreadsheets and let an agent build the warehouse — isn&apos;t
+                available on this plan.
+              </Text>
+              <Group justify="flex-end">
+                <Button component={Link} href="/features/file-ingestion" variant="light">
+                  Learn more
+                </Button>
+              </Group>
+            </Stack>
+          </Card>
+        )}
+
+        {!dataLoading && !dataError && mode === 'files' && fileIngestionAvailable && (
+          <Card withBorder p="lg">
+            <Stack>
+              <Group gap={6}>
+                <IconDatabase size={18} />
+                <Title order={4}>Upload files</Title>
+              </Group>
+              <Text size="sm" c="dimmed">
+                Give us spreadsheets (xlsx, csv) and optional context documents — DecisionBox designs a
+                warehouse, loads and reconciles your data, indexes it, and synthesises a playbook. You&apos;ll
+                upload the files in the next step.
+              </Text>
+              <TextInput label="Project Name" required value={name} onChange={(e) => setName(e.target.value)} placeholder="My Data Project" />
+              <Textarea label="Project Description" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional" />
+              <TextInput label="Pack Name" required value={genPackName}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setGenPackName(v);
+                  if (!genPackSlugTouched) setGenPackSlug(slugify(v));
+                }}
+                placeholder="Acme Marketplace" />
+              <TextInput label="Pack Slug" required value={genPackSlug}
+                onChange={(e) => { setGenPackSlug(e.target.value); setGenPackSlugTouched(true); }}
+                description="Lowercase, hyphen-separated. Used as the pack&apos;s identifier."
+                placeholder="acme-marketplace" />
+              <Textarea label="Description (optional)" value={genPackDescription}
+                onChange={(e) => setGenPackDescription(e.target.value)}
+                placeholder="One or two sentences about the business — anything you want the LLM to weight heavily." />
+              <Text size="xs" c="dimmed">
+                You&apos;ll pick the LLM provider next, then upload your files.
+              </Text>
+              <Group justify="flex-end">
+                <Button
+                  onClick={() => handleCreateDraft('files')}
+                  loading={loading}
+                  disabled={!name || !genPackName || !slugIsValid(genPackSlug)}
+                >
+                  Create draft and continue
+                </Button>
+              </Group>
+            </Stack>
+          </Card>
+        )}
+
+        {!dataLoading && !dataError && mode === 'builtin' && (
           <>
             <Stepper active={active} onStepClick={setActive}>
               <Stepper.Step label="Basics" description="Name and domain">
@@ -347,10 +511,15 @@ export default function NewProjectPage() {
                     value={warehouse}
                     onChange={setWarehouse}
                   />
+                  <Text size="xs" c="dimmed" mt="md">
+                    This is the project&apos;s primary data source. You can connect additional SQL
+                    warehouses after creation from <strong>Data Sources</strong> — the agent then
+                    routes each question to the right one.
+                  </Text>
                 </Card>
               </Stepper.Step>
 
-              {/* AI / Embedding / Blurb steps are hidden in managed-inference
+              {/* AI / Embedding steps are hidden in managed-inference
                   mode — their config is preset server-side. Mantine's Stepper
                   filters out these `false` children, so the remaining step
                   indices collapse cleanly. */}
@@ -407,7 +576,7 @@ export default function NewProjectPage() {
                       <Text c="dimmed"><strong>AI:</strong> managed by DecisionBox (every layer and the embedding model are preset)</Text>
                     ) : (
                       <>
-                        <Text><strong>LLM:</strong> {selectedLLM?.name} / {llm.config['endpoint_id']?.trim() ? `endpoint ${llm.config['endpoint_id']}` : llm.config['model']}</Text>
+                        <Text><strong>LLM:</strong> {selectedLLM?.name} / {llm.config['model']}</Text>
                         <Text>
                           <strong>Embedding:</strong>{' '}
                           {embProviderMeta?.name || embedding.provider} / {embedding.model}
@@ -416,7 +585,7 @@ export default function NewProjectPage() {
                           This model is used for every layer — exploration,
                           analysis, validation, Ask, table descriptions and the
                           rest. Give any layer its own model afterwards in
-                          Settings → Models.
+                          Settings &rarr; Models.
                         </Text>
                       </>
                     )}
