@@ -1,0 +1,196 @@
+/* A bot's face and what it is doing (the Box family, second version, Can
+   22 Dec). Drawn on a 20 x 20 grid, so 1px here is one grid unit. In a list
+   only a busy bot moves (`still` leaves a ready one without a state class).
+   Every state also has words or a count beside it, and anyone who asked for
+   reduced motion gets still poses. */
+
+.face * {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.face .body {
+  transform-origin: 50% 100%;
+}
+
+/* Hidden until a state shows them: data at the notch, the unread dot. */
+.input,
+.dot,
+.ring {
+  opacity: 0;
+}
+
+.dot {
+  fill: var(--dbx-ink);
+  stroke: var(--dbx-surface);
+  stroke-width: 1.2;
+}
+
+.ring {
+  fill: none;
+  stroke: var(--dbx-ink);
+  stroke-width: 0.8;
+}
+
+/* Ready: it breathes, blinks and glances now and then, staggered per bot by
+   --dbx-face-delay. */
+.idle .body {
+  animation: breathe 4s var(--dbx-face-delay, 0s) ease-in-out infinite;
+}
+
+.idle .look {
+  animation: glance 7s var(--dbx-face-delay, 0s) infinite;
+}
+
+.idle .eye,
+.found .eye,
+.ask .eye,
+.work .eye,
+.draft .eye {
+  animation: blink 4.6s var(--dbx-face-delay, 0s) infinite;
+}
+
+/* Working: data feeds in at the notch, the eyes scan, the body chews. */
+.work .look {
+  animation: scan 1.4s ease-in-out infinite;
+}
+
+.work .input {
+  animation: feed 0.9s linear infinite;
+}
+
+.work .body {
+  animation: chew 0.9s ease-in-out infinite;
+}
+
+/* A new finding: a hop, and a dot at the top right until it is read. */
+.found .body {
+  animation: hop 3s infinite;
+}
+
+.found .dot {
+  opacity: 1;
+}
+
+/* An alert: it leans in, wide-eyed, and the dot pulses. */
+.alert .body {
+  animation: lean 0.9s ease-in-out infinite;
+}
+
+.alert .eye {
+  transform: scale(1.15, 1.2);
+}
+
+.alert .dot {
+  opacity: 1;
+}
+
+.alert .ring {
+  animation: ping 1.2s ease-out infinite;
+}
+
+/* A question: a tilt, looking up. */
+.ask .body {
+  animation: tilt 3s ease-in-out infinite;
+}
+
+.ask .look {
+  transform: translate(1px, -1.5px);
+}
+
+/* Can't reach the data: grey, looking back at the notch, eyes narrowed, and
+   data bouncing off the input. */
+.stuck .look {
+  transform: translateX(-1px);
+}
+
+.stuck .eye {
+  transform: scaleY(0.45);
+}
+
+.stuck .input {
+  animation: bounce 1.6s infinite;
+}
+
+/* Paused: eyes closed, faded, still. */
+.off .eye {
+  transform: scaleY(0.22);
+}
+
+.off .fill {
+  opacity: 0.45;
+}
+
+/* Being created: a pale version of itself. */
+.draft .fill {
+  opacity: 0.28;
+}
+
+@keyframes breathe {
+  50% { transform: scale(1.02, 0.96); }
+}
+
+@keyframes glance {
+  0%, 40%, 100% { transform: none; }
+  46%, 58% { transform: translateX(-1.2px); }
+  64%, 78% { transform: translateX(1.2px); }
+}
+
+@keyframes blink {
+  0%, 94%, 100% { transform: none; }
+  97% { transform: scaleY(0.12); }
+}
+
+@keyframes scan {
+  0%, 100% { transform: translateX(-1.4px); }
+  50% { transform: translateX(1.4px); }
+}
+
+@keyframes feed {
+  0% { transform: translateX(-3px); opacity: 0; }
+  25% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { transform: translateX(4px); opacity: 0; }
+}
+
+@keyframes chew {
+  50% { transform: scale(1.04, 0.94); }
+}
+
+@keyframes hop {
+  0%, 30%, 100% { transform: none; }
+  8% { transform: scale(1.06, 0.9); }
+  18% { transform: translateY(-2px); }
+}
+
+@keyframes lean {
+  0%, 100% { transform: rotate(3deg); }
+  50% { transform: rotate(7deg); }
+}
+
+@keyframes ping {
+  0% { opacity: 0.9; transform: scale(0.7); }
+  100% { opacity: 0; transform: scale(2.1); }
+}
+
+@keyframes tilt {
+  0%, 100% { transform: rotate(-12deg); }
+  50% { transform: rotate(-6deg); }
+}
+
+@keyframes bounce {
+  0% { transform: translateX(-4px); opacity: 1; }
+  40% { transform: none; }
+  70%, 100% { transform: translateX(-3px); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .face,
+  .face * {
+    animation: none !important;
+  }
+
+  .work .input {
+    opacity: 1;
+  }
+}
