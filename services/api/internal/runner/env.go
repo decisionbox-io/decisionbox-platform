@@ -126,6 +126,9 @@ var agentForwardedEnvKeys = []string{
 	// both full-discovery validation and manual --mode=validate-doc runs.
 	// Without forwarding here, operators setting these on the API
 	// deployment silently get defaults inside agent containers.
+	// VALIDATION_ENABLED=false turns validation off for every project; the
+	// agent checks it itself, so it must travel with the run.
+	"VALIDATION_ENABLED",
 	"VALIDATION_REFUTER_ENABLED",
 	"VALIDATION_MAX_INSIGHTS_PER_RUN",
 	"VALIDATION_MAX_RECOMMENDATIONS_PER_RUN",

@@ -1,7 +1,9 @@
 package models
 
 import (
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -443,12 +445,34 @@ func (p *Project) EffectiveLanguage() string {
 
 // EffectiveValidationEnabled resolves the per-project validation
 // toggle. Nil pointer → true (default-on for legacy projects). The
-// matching helper on the agent's models.Project must stay in sync.
+// deployment-wide VALIDATION_ENABLED=false switch wins over the project
+// setting. The matching helper on the agent's models.Project must stay in
+// sync.
 func (p *Project) EffectiveValidationEnabled() bool {
+	if ValidationSwitchedOff() {
+		return false
+	}
 	if p.ValidationEnabled == nil {
 		return true
 	}
 	return *p.ValidationEnabled
+}
+
+// ValidationSwitchedOff reports whether the deployment turns validation off
+// for every project (VALIDATION_ENABLED=false). A deployment that sells no
+// validation sets it, so no project can turn it on.
+func ValidationSwitchedOff() bool {
+	on, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("VALIDATION_ENABLED")))
+	return err == nil && !on
+}
+
+// ApplyValidationSwitch stores the deployment-wide switch on the project, so
+// what the API stores and returns says what discovery will do.
+func (p *Project) ApplyValidationSwitch() {
+	if ValidationSwitchedOff() {
+		off := false
+		p.ValidationEnabled = &off
+	}
 }
 
 // EffectiveClarifyingQuestionsEnabled resolves the per-project clarifying-

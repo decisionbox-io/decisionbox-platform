@@ -27,6 +27,36 @@ func TestProject_EffectiveValidationEnabled_PassThrough(t *testing.T) {
 	}
 }
 
+// VALIDATION_ENABLED=false turns validation off for every project, whatever
+// the project says, and ApplyValidationSwitch stores that on the project.
+func TestProject_ValidationSwitchedOffWinsOverTheProject(t *testing.T) {
+	yes := true
+	t.Setenv("VALIDATION_ENABLED", "false")
+	for _, p := range []*Project{{}, {ValidationEnabled: &yes}} {
+		if p.EffectiveValidationEnabled() {
+			t.Errorf("EffectiveValidationEnabled() = true with VALIDATION_ENABLED=false (stored %v)", p.ValidationEnabled)
+		}
+		p.ApplyValidationSwitch()
+		if p.ValidationEnabled == nil || *p.ValidationEnabled {
+			t.Errorf("ApplyValidationSwitch left validation_enabled = %v, want false", p.ValidationEnabled)
+		}
+	}
+}
+
+func TestProject_ValidationSwitchLeavesTheProjectAloneOtherwise(t *testing.T) {
+	for _, v := range []string{"", "true", "not-a-bool"} {
+		t.Setenv("VALIDATION_ENABLED", v)
+		p := &Project{}
+		if !p.EffectiveValidationEnabled() {
+			t.Errorf("VALIDATION_ENABLED=%q: EffectiveValidationEnabled() = false, want true", v)
+		}
+		p.ApplyValidationSwitch()
+		if p.ValidationEnabled != nil {
+			t.Errorf("VALIDATION_ENABLED=%q: ApplyValidationSwitch set %v, want nil", v, *p.ValidationEnabled)
+		}
+	}
+}
+
 // Clarifying-questions is default-on: nil resolves to true, and the stored
 // value (including an explicit opt-out false) passes through. Mirrors the
 // agent-side helper.

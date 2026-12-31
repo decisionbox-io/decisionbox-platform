@@ -323,6 +323,19 @@ func TestProject_EffectiveValidationEnabled_PassThrough(t *testing.T) {
 	}
 }
 
+// VALIDATION_ENABLED=false, forwarded from the API, wins over the project.
+func TestProject_EffectiveValidationEnabled_DeploymentSwitchWins(t *testing.T) {
+	yes := true
+	t.Setenv("VALIDATION_ENABLED", "false")
+	if (&Project{}).EffectiveValidationEnabled() || (&Project{ValidationEnabled: &yes}).EffectiveValidationEnabled() {
+		t.Errorf("EffectiveValidationEnabled() = true with VALIDATION_ENABLED=false")
+	}
+	t.Setenv("VALIDATION_ENABLED", "true")
+	if !(&Project{}).EffectiveValidationEnabled() {
+		t.Errorf("EffectiveValidationEnabled() = false with VALIDATION_ENABLED=true")
+	}
+}
+
 // Default-on contract for the clarifying-questions toggle: nil → true, and the
 // stored value (including an explicit opt-out false) passes through.
 func TestProject_EffectiveClarifyingQuestionsEnabled(t *testing.T) {

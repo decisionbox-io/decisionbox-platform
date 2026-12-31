@@ -256,6 +256,7 @@ func (h *ProjectsHandler) Create(w http.ResponseWriter, r *http.Request) {
 	// and persistence all see the canonical gateway config — a crafted
 	// POST is overridden (200), never rejected.
 	managedai.Apply(&p)
+	p.ApplyValidationSwitch()
 
 	if msg := validateLLMConfig(p.LLM.Provider, p.LLM.Config); msg != "" {
 		writeError(w, http.StatusBadRequest, msg)
@@ -502,6 +503,7 @@ func (h *ProjectsHandler) List(w http.ResponseWriter, r *http.Request) {
 	h.enrichLastRun(r.Context(), projects)
 	for _, p := range projects {
 		h.stampLLMConfigRequired(p)
+		p.ApplyValidationSwitch()
 	}
 
 	writeJSON(w, http.StatusOK, projects)
@@ -524,6 +526,7 @@ func (h *ProjectsHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 	h.enrichLastRun(r.Context(), []*models.Project{p})
 	h.stampLLMConfigRequired(p)
+	p.ApplyValidationSwitch()
 
 	writeJSON(w, http.StatusOK, p)
 }
@@ -775,6 +778,7 @@ func (h *ProjectsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if incoming.ValidationEnabled != nil {
 		existing.ValidationEnabled = incoming.ValidationEnabled
 	}
+	existing.ApplyValidationSwitch()
 
 	// ClarifyingQuestionsEnabled: same nil-means-untouched pointer semantics
 	// (including false — the whole point of the opt-out toggle).

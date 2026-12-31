@@ -65,6 +65,7 @@ The LLM-native verifier + refuter run in Phase 4.5 (insights) and Phase 5.5 (rec
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `VALIDATION_ENABLED` | `true` | When `false`, validation is off for every project, whatever the project setting says: the API stores and returns `validation_enabled: false`, and discovery skips the verifier and refuter. Set it on the API; it is forwarded to agent runs. |
 | `VALIDATION_REFUTER_ENABLED` | `true` | When `false`, only the verifier runs. The refuter side carries no weight in Combine() and every doc is stamped `refuter_disabled: true`. Useful when refuter telemetry shows ≤5% rejection rate and the cost isn't pulling its weight. |
 | `VALIDATION_MAX_INSIGHTS_PER_RUN` | `30` | Run-level cap on validated insights. Insights are ordered by `affected_count` descending; surplus get `combined = "skipped_budget_cap"`. |
 | `VALIDATION_MAX_RECOMMENDATIONS_PER_RUN` | `15` | Run-level cap on validated recommendations. |
