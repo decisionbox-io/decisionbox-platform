@@ -1,6 +1,8 @@
 package models
 
 import (
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -341,7 +343,13 @@ func (p *Project) EffectiveLanguage() string {
 // Returns true when the field is unset (default-on for legacy projects
 // that pre-date the toggle, and for any project the user has not
 // explicitly opted out of). Returns the stored value when set.
+//
+// The deployment-wide VALIDATION_ENABLED=false (forwarded from the API) wins
+// over the project setting; it must match the API's models.ValidationSwitchedOff.
 func (p *Project) EffectiveValidationEnabled() bool {
+	if on, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("VALIDATION_ENABLED"))); err == nil && !on {
+		return false
+	}
 	if p.ValidationEnabled == nil {
 		return true
 	}
