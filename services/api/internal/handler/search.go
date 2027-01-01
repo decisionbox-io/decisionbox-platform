@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	goauth "github.com/decisionbox-io/decisionbox/libs/go-common/auth"
 	goembedding "github.com/decisionbox-io/decisionbox/libs/go-common/embedding"
 	gollm "github.com/decisionbox-io/decisionbox/libs/go-common/llm"
 	llmlayer "github.com/decisionbox-io/decisionbox/libs/go-common/llmlayer"
@@ -215,11 +216,18 @@ func (h *SearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	// Fetch full documents from MongoDB and build response
 	items := h.enrichResults(ctx, searchResults)
 
+	// The history row belongs to the caller. Resolve them here, because the
+	// background context below does not carry the principal.
+	uid, ok := userID(r)
+	if !ok {
+		uid = goauth.AnonymousSubject
+	}
+
 	// Save search history (fire and forget — background context so it survives request cancellation)
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	go func() {
 		defer bgCancel()
-		h.saveSearchHistory(bgCtx, projectID, req, items)
+		h.saveSearchHistory(bgCtx, projectID, uid, req, items)
 	}()
 
 	writeJSON(w, http.StatusOK, searchResponse{
@@ -357,8 +365,8 @@ func boundedSeedText(s string, limit int) string {
 	return s
 }
 
-// saveSearchHistory records the search for analytics.
-func (h *SearchHandler) saveSearchHistory(ctx context.Context, projectID string, req searchRequest, items []searchResultItem) {
+// saveSearchHistory records the search, owned by uid, for analytics.
+func (h *SearchHandler) saveSearchHistory(ctx context.Context, projectID, uid string, req searchRequest, items []searchResultItem) {
 	topIDs := make([]string, 0, len(items))
 	for i, item := range items {
 		if i >= 5 {
@@ -374,7 +382,7 @@ func (h *SearchHandler) saveSearchHistory(ctx context.Context, projectID string,
 
 	entry := &commonmodels.SearchHistory{
 		ID:             uuid.New().String(),
-		UserID:         "anonymous", // NoAuth default — enterprise overrides
+		UserID:         uid,
 		ProjectID:      projectID,
 		Query:          req.Query,
 		Type:           "search",

@@ -409,6 +409,62 @@ func TestSearchHandler_Search(t *testing.T) {
 	}
 }
 
+// recordingSearchHistoryRepo hands every saved entry to the test. The handler
+// saves from a goroutine, so the test has to wait on the channel.
+type recordingSearchHistoryRepo struct {
+	mockSearchHistoryRepo
+	saved chan *commonmodels.SearchHistory
+}
+
+func (m *recordingSearchHistoryRepo) Save(_ context.Context, e *commonmodels.SearchHistory) error {
+	m.saved <- e
+	return nil
+}
+
+// TestSearchHandler_Search_HistoryOwner locks in issue #610: the search history
+// row must carry the signed-in caller, and "anonymous" only when there is none.
+func TestSearchHandler_Search_HistoryOwner(t *testing.T) {
+	tests := []struct {
+		name   string
+		caller string
+		want   string
+	}{
+		{"signed-in caller", "alice", "alice"},
+		{"auth off", goauth.AnonymousSubject, goauth.AnonymousSubject},
+		{"no principal on the request", "", goauth.AnonymousSubject},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			projectRepo := &mockProjectRepoForSearch{
+				project: &models.Project{
+					ID:               "proj-1",
+					Embedding:        goembedding.ProjectConfig{Provider: "test-embedding", Model: "test-model"},
+					LLMConfigVersion: llmlayer.ConfigVersion,
+				},
+			}
+			history := &recordingSearchHistoryRepo{saved: make(chan *commonmodels.SearchHistory, 1)}
+			h := NewSearchHandler(projectRepo, &mockInsightRepo{}, &mockRecommendationRepo{},
+				history, &mockAskSessionRepo{}, &mockSecretProviderForSearch{}, &mockVectorStoreForSearch{})
+
+			req, w := newAuthedRequest("POST", "/api/v1/projects/proj-1/search", `{"query":"churn"}`, tt.caller)
+			req.SetPathValue("id", "proj-1")
+			h.Search(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+
+			select {
+			case got := <-history.saved:
+				if got.UserID != tt.want {
+					t.Errorf("UserID = %q, want %q", got.UserID, tt.want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("search history was not saved")
+			}
+		})
+	}
+}
+
 // TestSearchHandler_Search_IncludesValidation locks in issue #252: the
 // search result item must carry the insight's validation verdict so the
 // dashboard can render the status badge inline. The canonical status is
