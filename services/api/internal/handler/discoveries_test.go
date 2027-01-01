@@ -912,6 +912,193 @@ func TestDiscoveriesHandler_StartRun_SkipIfRunning_EnforcedUnderAdvisoryChecker(
 	}
 }
 
+// #491: with its own reservation the newest matching document (the mock
+// answers newest-first), the handler must still see the run in flight.
+func TestDiscoveriesHandler_StartRun_ExcludesItsOwnReservationFromTheOverlapCheck(t *testing.T) {
+	swapChecker(t, nil)
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, newMockRunner())
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+	runRepo.addRun(&models.DiscoveryRun{
+		ID: "in-flight", ProjectID: p.ID, Status: "running", Phase: "exploration",
+		StartedAt: time.Now().Add(-time.Hour),
+	})
+
+	_, err := h.StartRun(context.Background(), discoverytrigger.Options{ProjectID: p.ID})
+
+	var already *discoverytrigger.AlreadyRunningError
+	if !errors.As(err, &already) {
+		t.Fatalf("err = %v, want *AlreadyRunningError — a run is in flight for this project", err)
+	}
+	if already.RunID != "in-flight" {
+		t.Errorf("RunID = %q, want in-flight — the refusal must name the competing run, not the caller's own", already.RunID)
+	}
+
+	// The exclusion itself: filtering afterwards would pass every assertion
+	// above against a mock and still lose the race against Mongo.
+	if len(runRepo.getOtherRunningExclusions) != 1 {
+		t.Fatalf("overlap reads = %d, want exactly 1", len(runRepo.getOtherRunningExclusions))
+	}
+	if got := runRepo.getOtherRunningExclusions[0]; got == "" {
+		t.Error("the overlap read excluded nothing; the reserved run id has to be excluded in the query")
+	} else if _, ok := runRepo.runs[got]; !ok {
+		t.Errorf("the overlap read excluded %q, which is not a run this handler reserved", got)
+	} else if got == "in-flight" {
+		t.Error("the overlap read excluded the competing run instead of the caller's own reservation")
+	}
+
+	// And the reservation does not outlive the refusal.
+	for id, run := range runRepo.runs {
+		if id == "in-flight" {
+			continue
+		}
+		if run.Status != "cancelled" {
+			t.Errorf("reserved run %s left %q, want cancelled", id, run.Status)
+		}
+	}
+}
+
+// A failed release is logged, not returned: the caller still needs to know
+// which run is in the way, and no agent may start.
+func TestDiscoveriesHandler_StartRun_RefusalStandsWhenTheReservationCannotBeReleased(t *testing.T) {
+	swapChecker(t, nil)
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	runRepo.cancelErr = errors.New("mongo down")
+	runner := newMockRunner()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, runner)
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+	runRepo.addRun(&models.DiscoveryRun{
+		ID: "in-flight", ProjectID: p.ID, Status: "running", Phase: "exploration",
+		StartedAt: time.Now().Add(-time.Hour),
+	})
+
+	_, err := h.StartRun(context.Background(), discoverytrigger.Options{ProjectID: p.ID})
+
+	var already *discoverytrigger.AlreadyRunningError
+	if !errors.As(err, &already) {
+		t.Fatalf("err = %v, want *AlreadyRunningError — a failed cleanup must not replace the refusal", err)
+	}
+	if already.RunID != "in-flight" {
+		t.Errorf("RunID = %q, want in-flight", already.RunID)
+	}
+	if errors.Is(err, runRepo.cancelErr) {
+		t.Error("the cleanup failure reached the caller; it is logged, not returned")
+	}
+	if len(runner.runCalls) != 0 {
+		t.Errorf("the agent was spawned %d time(s) on a project with a run in flight", len(runner.runCalls))
+	}
+}
+
+// The same, down the other path: an advisory checker enforces no per-project
+// concurrency, so a SkipIfRunning caller — the one #491 was reported from —
+// relies on this read alone. Gating fail-closed on isNoop would pass the
+// test above and still let the scheduler run.
+func TestDiscoveriesHandler_StartRun_SkipIfRunning_FailsClosedUnderAdvisoryChecker(t *testing.T) {
+	swapChecker(t, &stubChecker{})
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	runRepo.getRunningErr = errors.New("mongo down")
+	runner := newMockRunner()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, runner)
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+
+	_, err := h.StartRun(context.Background(), discoverytrigger.Options{ProjectID: p.ID, SkipIfRunning: true})
+	if err == nil {
+		t.Fatal("err = nil, want a failure — a trigger that asked to be skipped must not run on an unanswerable check")
+	}
+	if !errors.Is(err, runRepo.getRunningErr) {
+		t.Errorf("err = %v, should wrap the underlying read failure", err)
+	}
+	var already *discoverytrigger.AlreadyRunningError
+	if errors.As(err, &already) {
+		t.Error("a read failure was reported as *AlreadyRunningError; the caller cannot tell a refusal from an outage")
+	}
+	if len(runner.runCalls) != 0 {
+		t.Errorf("the agent was spawned %d time(s) under an advisory checker that enforces nothing", len(runner.runCalls))
+	}
+	for id, run := range runRepo.runs {
+		if run.Status != "cancelled" {
+			t.Errorf("reserved run %s left %q, want cancelled", id, run.Status)
+		}
+	}
+}
+
+// An unanswerable overlap read must stand the run down: under the no-op
+// checker nothing sits behind it. The error used to be discarded into
+// `running, _ :=`.
+func TestDiscoveriesHandler_StartRun_FailsClosedWhenTheOverlapReadFails(t *testing.T) {
+	swapChecker(t, nil)
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	runRepo.getRunningErr = errors.New("mongo down")
+	runner := newMockRunner()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, runner)
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+
+	_, err := h.StartRun(context.Background(), discoverytrigger.Options{ProjectID: p.ID})
+	if err == nil {
+		t.Fatal("err = nil, want a failure — an unanswerable overlap check must not start a run")
+	}
+	if !strings.Contains(err.Error(), "failed to check for a competing run") {
+		t.Errorf("err = %v, should say the overlap check could not be read", err)
+	}
+	if !errors.Is(err, runRepo.getRunningErr) {
+		t.Errorf("err = %v, should wrap the underlying read failure", err)
+	}
+	if len(runner.runCalls) != 0 {
+		t.Errorf("the agent was spawned %d time(s) despite the unanswerable check", len(runner.runCalls))
+	}
+	for id, run := range runRepo.runs {
+		if run.Status != "cancelled" {
+			t.Errorf("reserved run %s left %q, want cancelled", id, run.Status)
+		}
+	}
+}
+
+// A disconnected client must not strand the reservation. net/http cancels
+// the request context, that cancellation is what fails the overlap read, and
+// the release still has to land — CleanupStaleRuns is a startup sweep.
+func TestDiscoveriesHandler_StartRun_ReleasesItsReservationWhenTheRequestIsCancelled(t *testing.T) {
+	swapChecker(t, nil)
+
+	projRepo := newMockProjectRepo()
+	runRepo := newMockRunRepo()
+	h := NewDiscoveriesHandler(newMockDiscoveryRepo(), projRepo, runRepo, nil, nil, nil, newMockRunner())
+
+	p := &models.Project{Name: "Test", Domain: "gaming", Category: "match3", LLMConfigVersion: llmlayer.ConfigVersion}
+	projRepo.Create(context.Background(), p)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := h.StartRun(ctx, discoverytrigger.Options{ProjectID: p.ID}); err == nil {
+		t.Fatal("err = nil, want a failure — the overlap check cannot be read on a cancelled request")
+	}
+
+	if len(runRepo.runs) == 0 {
+		t.Fatal("no run was reserved, so this test is not exercising the cleanup it exists for")
+	}
+	for id, run := range runRepo.runs {
+		if run.Status != "cancelled" {
+			t.Errorf("reserved run %s left %q, want cancelled — the cleanup must not run on the request's own dead context", id, run.Status)
+		}
+	}
+}
+
 func TestDiscoveriesHandler_TriggerDiscovery_RunnerFails_MockRepo(t *testing.T) {
 	projRepo := newMockProjectRepo()
 	discRepo := newMockDiscoveryRepo()

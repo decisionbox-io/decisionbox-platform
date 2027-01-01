@@ -1052,14 +1052,13 @@ func (r *RunRepository) Discard(ctx context.Context, runID string, attempt int) 
 	return nil
 }
 
-// GetOtherRunningByProject returns an active run for the project that is NOT
-// the given one, or nil.
+// GetOtherRunningByProject returns an active run for the project other than
+// excludeRunID, or nil. The project's only overlap reader.
 //
-// Needed because GetRunningByProject returns ONE active run with no ordering,
-// and the caller that matters here — the resume path re-checking concurrency
-// after it has already flipped its own run to `running` — would otherwise get
-// its own run back and conclude there was no competitor. Excluding at the
-// query level is the only way to ask the question it is actually asking.
+// The exclusion must be in the filter: every caller already holds a matching
+// document when it asks, and FindOne has no ordering, so excluding
+// afterwards reads as "nobody else" whenever the read returns the caller's
+// own run (#491).
 func (r *RunRepository) GetOtherRunningByProject(ctx context.Context, projectID, excludeRunID string) (*models.DiscoveryRun, error) {
 	filter := bson.M{
 		"project_id": projectID,
@@ -1079,27 +1078,6 @@ func (r *RunRepository) GetOtherRunningByProject(ctx context.Context, projectID,
 			return nil, fmt.Errorf("invalid run ID: %w", err)
 		}
 		filter["_id"] = bson.M{"$ne": oid}
-	}
-
-	var run models.DiscoveryRun
-	err := r.col.FindOne(ctx, filter).Decode(&run)
-	if err != nil {
-		if err == mongo.ErrNoDocuments {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return &run, nil
-}
-
-// GetRunningByProject checks if there's an active run for a project.
-func (r *RunRepository) GetRunningByProject(ctx context.Context, projectID string) (*models.DiscoveryRun, error) {
-	filter := bson.M{
-		"project_id": projectID,
-		"status":     bson.M{"$in": []string{"pending", "running"}},
-		// Same rule as GetOtherRunningByProject: these two answer the same
-		// question for different callers, so they have to answer it alike.
-		"discarded_at": nil,
 	}
 
 	var run models.DiscoveryRun

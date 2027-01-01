@@ -281,8 +281,8 @@ func TestPausedRunIsNeitherActiveNorTerminal(t *testing.T) {
 
 	// Not active: a paused run holds no agent, so it must not block the
 	// project's next run.
-	if run, err := repo.GetRunningByProject(ctx, "proj-pause"); err != nil {
-		t.Fatalf("GetRunningByProject: %v", err)
+	if run, err := repo.GetOtherRunningByProject(ctx, "proj-pause", ""); err != nil {
+		t.Fatalf("GetOtherRunningByProject(…, \"\"): %v", err)
 	} else if run != nil {
 		t.Errorf("a paused run counted as active (%s); it would block every new run for the project", run.ID)
 	}

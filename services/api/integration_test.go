@@ -21,6 +21,7 @@ import (
 	"github.com/decisionbox-io/decisionbox/services/api/models"
 	tcmongo "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
 )
 
 var testServer *httptest.Server
@@ -497,21 +498,12 @@ func TestInteg_TriggerDiscovery_NoAreas_FullRun(t *testing.T) {
 	}
 }
 
-// TestInteg_TriggerDiscovery_AlreadyRunning previously asserted that a
-// second /discover call returns 409 when a run is in flight. That
-// assertion is non-deterministic against the production handler:
-// TriggerDiscovery creates a fresh "pending" run BEFORE checking for
-// other in-flight runs, then calls runRepo.GetRunningByProject which
-// does a FindOne on {project_id, status: [pending, running]} with no
-// sort. Both the seeded run and the freshly-created pending run match
-// — Mongo may return either, so the same-runID equality check
-// (running.ID != runID) flips by chance.
+// A /discover call must be refused while a run is in flight for the project.
 //
-// Tightening that into a deterministic check is a real bug fix in the
-// handler (e.g. exclude the just-created runID, or sort by started_at
-// asc) but is out of scope for this PR. Until then, this test only
-// exercises the happy path: discovery can be triggered when the
-// schema index is ready.
+// Disabled as non-deterministic until #491: the handler reserved its run id
+// before asking, so two documents matched the overlap predicate and the
+// unordered read could return either. Through the real handler against real
+// Mongo, because the bug was in how the query and the handler fit together.
 func TestInteg_TriggerDiscovery_AlreadyRunning(t *testing.T) {
 	project := models.Project{
 		Name: "Conflict Test", Domain: "gaming", Category: "match3",
@@ -524,9 +516,46 @@ func TestInteg_TriggerDiscovery_AlreadyRunning(t *testing.T) {
 	defer doRequest(t, "DELETE", "/api/v1/projects/"+id, nil)
 	markSchemaIndexReady(t, id)
 
+	inFlight, err := testDB.Collection("discovery_runs").InsertOne(context.Background(), bson.M{
+		"project_id": id,
+		"status":     "running",
+		"phase":      "exploration",
+		"started_at": time.Now().Add(-time.Minute),
+		"updated_at": time.Now().Add(-time.Minute),
+		"attempt":    1,
+	})
+	if err != nil {
+		t.Fatalf("seed in-flight run: %v", err)
+	}
+	inFlightID := inFlight.InsertedID.(primitive.ObjectID).Hex()
+
 	resp = doRequest(t, "POST", "/api/v1/projects/"+id+"/discover", nil)
-	if resp.StatusCode != 202 && resp.StatusCode != 500 {
-		t.Errorf("trigger status = %d, want 202 or 500", resp.StatusCode)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("trigger status = %d, want 409 — a run is in flight for this project", resp.StatusCode)
+	}
+	data, ok := decodeResponse(t, resp).Data.(map[string]interface{})
+	if !ok {
+		t.Fatal("409 body carried no data object")
+	}
+	if data["status"] != "already_running" {
+		t.Errorf("status = %v, want already_running", data["status"])
+	}
+	if data["run_id"] != inFlightID {
+		t.Errorf("run_id = %v, want the in-flight run %s — the refusal has to name the run in the way", data["run_id"], inFlightID)
+	}
+
+	// The refused call reserved a run id of its own before it asked; left
+	// `pending` it would count as active for the next trigger.
+	var leftPending int64
+	leftPending, err = testDB.Collection("discovery_runs").CountDocuments(context.Background(), bson.M{
+		"project_id": id,
+		"status":     bson.M{"$in": []string{"pending", "running"}},
+	})
+	if err != nil {
+		t.Fatalf("count active runs: %v", err)
+	}
+	if leftPending != 1 {
+		t.Errorf("active runs for the project = %d, want 1 — the refused trigger must release the run id it reserved", leftPending)
 	}
 }
 
