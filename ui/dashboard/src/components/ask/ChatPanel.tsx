@@ -1,175 +1,238 @@
+// ENTERPRISE OVERLAY of components/ask/ChatPanel. It keeps the community panel's
+// prop contract EXACTLY ({ projectId, seedContext?, initialQuestion?,
+// showHistory? }) so the shared ChatDrawer / Ask page render this richer variant
+// in the enterprise build, and adds the enterprise-only concerns layered on top:
+//
+//   1. Proposal cards under the assistant message (propose_* tools).
+//   2. The async data-query path (202 → turn_id → durable cursor poll), with
+//      resume-across-reload, inline charts, and the collapsed steps transcript.
+//   3. Context seeding: seed_context is sent on the first turn of a seeded
+//      conversation and a seed chip shows the active context.
+//   4. A `surface` mode. The default is the Ask conversation; `playbook` is the
+//      same chat maintaining the project's Playbook instead of answering
+//      questions about its data. Both props are OPTIONAL, which is what keeps
+//      the community prop contract above intact: the community callers pass
+//      neither and get exactly today's behaviour. There is deliberately no
+//      second panel — message rendering, markdown, the history menu, error
+//      handling and the whole proposal apply flow are the ones already in
+//      production, and a fork is what goes stale.
 'use client';
 
-import { useEffect, useState, useRef } from 'react';
-import { Loader, TextInput, ActionIcon } from '@mantine/core';
-import { IconMessageCircle, IconSend, IconHistory, IconClock, IconPlus, IconTrash, IconBulb, IconStarFilled } from '@tabler/icons-react';
+import { useState } from 'react';
+import { Button, Loader, TextInput, ActionIcon } from '@mantine/core';
+import { IconMessageCircle, IconSend, IconBulb, IconStarFilled, IconHistory, IconClock, IconPlus, IconTrash, IconBook } from '@tabler/icons-react';
+import Link from 'next/link';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import CitationsFooter, { sourceHref } from '@/components/citations/CitationsFooter';
-import { CitationLink } from '@/components/citations/CitationLink';
-import { api, AskSession, SearchResultItem, SeedContext, askErrorMessage } from '@/lib/api';
+import { SeverityBadge } from '@/components/common/UIComponents';
+import { WebCitation } from '@/components/citations/CitationsFooter';
+import { SearchResultItem, SeedContext } from '@/lib/api';
+import ProposalCard from '@/components/projects/ProposalCard';
+import { proposalPermission } from '@/lib/proposal-permissions';
+import StepsPanel from '@/components/projects/StepsPanel';
+import dynamic from 'next/dynamic';
+import { chartEventsOf } from '@/lib/ask-api';
+import { usePermissions } from '@/components/PermissionProvider';
+import StyleReferenceButton from '@/components/ask/StyleReferenceButton';
+import ReportCard from '@/components/ask/ReportCard';
+import AnswerStatusLine from '@/components/ask/AnswerStatus';
+import DidYouKnow from '@/components/ask/DidYouKnow';
+import { reportArtifactsOf } from '@/lib/reports-api';
+import { useFeatureEnabled } from '@/components/providers/CapabilitiesProvider';
+import { businessFindingHref, businessReportsHref, type LinkBase } from '@/lib/business/finding-links';
+import { useAskConversation, type ChatSurface } from '@/components/ask/useAskConversation';
+import { useAttachments } from '@/components/ask/useAttachments';
+import { AttachButton, AttachmentChips, SentFiles, useFileDrop } from '@/components/ask/AttachmentsBar';
+import { useQuestionAssist } from '@/components/ask/useQuestionAssist';
+import { AssistDropdown, SuggestedQuestions } from '@/components/ask/QuestionAssist';
 
-// ChatPanel is the single source of truth for the Ask conversation UI. It is
-// rendered full-bleed by the Ask page (showHistory) and inside the global chat
-// drawer (showHistory={false}); both share this exact component so behaviour and
-// styling never diverge. seedContext, when set, anchors the conversation to one
-// insight / recommendation and is sent on the first turn (then persisted on the
-// session server-side). initialQuestion auto-asks on mount (the /ask ?q= hook
-// and clicked suggested questions both use it).
+// sourceHref stays HERE, with its route literals, for two reasons: the
+// overlay-drift guard reads this file for the routes the community panel
+// reaches, and keeping them in place is what proves the full view's citation
+// links did not move when the business view got its own.
+function sourceHref(projectId: string, src: SearchResultItem, base: LinkBase = 'full'): string | null {
+  // The business view's own address for the same finding, answered elsewhere.
+  if (base === 'business') return businessFindingHref(src);
+  if (src.type === 'source_chunk') {
+    return `/projects/${projectId}/sources`;
+  }
+  const type = src.type === 'insight' ? 'insights' : 'recommendations';
+  if (src.discovery_id) {
+    return `/projects/${projectId}/discoveries/${src.discovery_id}/${type}/${src.id}`;
+  }
+  return `/projects/${projectId}/${type}`;
+}
+
+// Recharts is client-only (ResponsiveContainer needs the DOM); load without SSR.
+const ChartCard = dynamic(() => import('@/components/projects/ChartCard'), { ssr: false });
+
+// ChatSurface — which conversation this panel is holding — is declared with
+// the conversation itself, and re-exported here because every caller imports
+// it from the panel.
+export type { ChatSurface };
+
 export interface ChatPanelProps {
   projectId: string;
   seedContext?: SeedContext;
   initialQuestion?: string;
   showHistory?: boolean;
+  // surface defaults to 'ask'. Optional, so every community caller is
+  // unaffected.
+  surface?: ChatSurface;
+  // datasourceId names the data source a playbook conversation edits, so a
+  // multi-datasource project edits the Playbook the user was looking at
+  // rather than whichever one happens to be primary. Ignored on 'ask'.
+  datasourceId?: string;
+  // initialSessionId opens one existing conversation, which is what gives a
+  // conversation its own URL (the business view's /b/threads/{id}, #519).
+  // Optional: every caller that omits it starts where it always did — on a new
+  // chat, or on the project's resumable in-flight turn.
+  initialSessionId?: string;
+  // linkBase decides where a citation under an answer leads. 'full' is the
+  // dashboard's own finding routes and the default, so nothing changes for
+  // the Ask page or the chat drawer; 'business' keeps the link inside the
+  // business view (#519).
+  linkBase?: LinkBase;
+  // allowProjectWrites defaults to true: a reader whose role holds the
+  // permission applies a proposal and uploads a style reference here. The business view
+  // is read-only, so it passes false — a proposal card becomes a record of
+  // what was proposed, and the style upload is not offered (#519). Asking is
+  // not a project write and is unaffected.
+  allowProjectWrites?: boolean;
+  // resumeInFlightTurn defaults to true, which is what the Ask page and the
+  // drawer want: one screen per project, so the project's running data-query
+  // turn belongs to it. A business "New chat" is explicitly a blank
+  // conversation and passes false, or an unrelated turn would open in its
+  // place and swallow the question just asked.
+  resumeInFlightTurn?: boolean;
+  // onSessionCreated fires when a turn materialises a conversation, so a
+  // caller that keeps its own list of conversations (the business view's
+  // sidebar and Chats screen) can pick the new one up without a reload.
+  onSessionCreated?: (sessionId: string) => void;
 }
 
-interface DisplayMessage {
-  question: string;
-  answer: string;
-  sources: SearchResultItem[];
-  model: string;
-  input_tokens?: number;
-  output_tokens?: number;
-  timestamp: string;
-}
-
-export default function ChatPanel({ projectId, seedContext, initialQuestion, showHistory = true }: ChatPanelProps) {
+// ChatPanel is the full dashboard's Ask conversation UI (page + drawer).
+//
+// It is PRESENTATION: the conversation itself — asking, the async data-query
+// path, resume, hydration, history — is `useAskConversation`, which the
+// business view's own chat screen uses as well. Two screens, two designs, one
+// conversation.
+//
+// seedContext anchors a new conversation to an insight / recommendation and is
+// sent on the first turn; initialQuestion auto-asks on mount.
+export default function ChatPanel({
+  projectId, seedContext, initialQuestion, showHistory = true,
+  surface = 'ask', datasourceId, initialSessionId, linkBase = 'full',
+  allowProjectWrites = true, resumeInFlightTurn = true, onSessionCreated,
+}: ChatPanelProps) {
   const id = projectId;
-  const [question, setQuestion] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [messages, setMessages] = useState<DisplayMessage[]>([]);
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [sessions, setSessions] = useState<AskSession[]>([]);
-  // priorSeedSessions are earlier conversations launched from THIS insight /
-  // recommendation, shown in the seeded empty state so the user can resume one
-  // instead of starting over.
-  const [priorSeedSessions, setPriorSeedSessions] = useState<AskSession[]>([]);
   const [historyOpen, setHistoryOpen] = useState(true);
-  // The seed is sent on the first turn only; after a session exists the server
-  // has persisted it. seededRef guards against re-sending / losing it.
-  const seededRef = useRef(false);
-  const bottomRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (showHistory) loadSessions();
-    if (seedContext) {
-      api.listAskSessions(id, 10, { type: seedContext.type, id: seedContext.id })
-        .then(s => setPriorSeedSessions(s || []))
-        .catch(() => {});
-    }
-    if (initialQuestion) handleAsk(initialQuestion);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
-
-  const loadSessions = () => {
-    api.listAskSessions(id, 30).then(s => setSessions(s || [])).catch(() => {});
+  // styleNotice reports the outcome of a style-reference upload just above the
+  // composer, where the user's attention already is.
+  const [styleNotice, setStyleNotice] = useState<{ message: string; ok: boolean } | null>(null);
+  const { enabled: reportsEnabled } = useFeatureEnabled('reports');
+  const { can, resolved: permissionsResolved } = usePermissions();
+  // A proposal is a write to the project. The permission its change needs
+  // decides it in the full view; the business view withholds it entirely.
+  const canActOnProposal = (type: string) => {
+    const [perm, fallbackRole] = proposalPermission(type);
+    return allowProjectWrites && permissionsResolved && can(perm, fallbackRole);
   };
+  // A style reference goes to a report route, which needs reports.generate and
+  // ask.data_query (a report carries query rows).
+  const mayRestyleReports = permissionsResolved && can('reports.generate', 'viewer') && can('ask.data_query', 'viewer');
 
-  useEffect(() => {
-    if (messages.length > 0) bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, loading]);
+  const {
+    messages,
+    setMessages,
+    sessionId,
+    loading,
+    restoring,
+    sessionError,
+    question,
+    setQuestion,
+    sessions,
+    priorSeedSessions,
+    playbookChip,
+    seedActive,
+    showSeedChip,
+    bottomRef,
+    submit: handleSubmit,
+    startNew: startNewChat,
+    openSession: loadSession,
+    deleteSession,
+    reconnect,
+    isPlaybook,
+    adoptSession,
+    ask: askNow,
+  } = useAskConversation({
+    projectId,
+    seedContext,
+    initialQuestion,
+    surface,
+    datasourceId,
+    initialSessionId,
+    resumeInFlightTurn,
+    trackHistory: showHistory,
+    onSessionCreated,
+  });
 
-  const handleAsk = async (q?: string) => {
-    const text = (q || question).trim();
-    if (!text || loading) return;
-    setLoading(true);
-    setQuestion('');
-    try {
-      // Attach the seed only on the first turn of a fresh, seeded conversation.
-      const sendSeed = !sessionId && !seededRef.current && !!seedContext;
-      const resp = await api.askInsights(id, {
-        question: text,
-        limit: 5,
-        session_id: sessionId || undefined,
-        seed_context: sendSeed
-          ? { type: seedContext!.type, id: seedContext!.id }
-          : undefined,
-      });
-      if (sendSeed) seededRef.current = true;
-      if (!sessionId && resp.session_id) setSessionId(resp.session_id);
-      setMessages(prev => [...prev, {
-        question: text,
-        answer: resp.answer,
-        sources: resp.sources,
-        model: resp.model,
-        input_tokens: resp.input_tokens,
-        output_tokens: resp.output_tokens,
-        timestamp: new Date().toISOString(),
-      }]);
-      if (showHistory) loadSessions();
-    } catch (err) {
-      setMessages(prev => [...prev, {
-        question: text,
-        answer: askErrorMessage(err),
-        sources: [],
-        model: '',
-        timestamp: new Date().toISOString(),
-      }]);
-    } finally {
-      setLoading(false);
-    }
+  // Files attached to this conversation, read by the model on demand. Not on
+  // the playbook surface: that conversation edits the Playbook and has no
+  // tool that reads files.
+  const attachments = useAttachments({
+    projectId,
+    sessionId,
+    enabled: !isPlaybook,
+    revision: messages.length,
+    onSessionStarted: adoptSession,
+  });
+  // The files waiting in the composer go with the question being sent.
+  const submitWithFiles = (e: React.FormEvent) => {
+    if (question.trim()) attachments.markSent(messages.length);
+    handleSubmit(e);
   };
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    handleAsk();
+  // Question help: suggestions, matches while typing, did you mean. Not on
+  // the playbook surface, which is not asking questions of the data.
+  const assist = useQuestionAssist({
+    projectId,
+    sessionId,
+    draft: question,
+    setDraft: setQuestion,
+    turnCount: messages.length,
+    busy: loading || restoring,
+    enabled: !isPlaybook,
+  });
+  const askSuggested = (q: string) => {
+    attachments.markSent(messages.length);
+    void askNow(q);
   };
-
-  const startNewChat = () => {
-    setMessages([]);
-    setSessionId(null);
-    setQuestion('');
-    // A manual new chat drops the seed anchor — a fresh generic conversation.
-    seededRef.current = true;
-  };
-
-  const loadSession = async (session: AskSession) => {
-    try {
-      const full = await api.getAskSession(id, session.id);
-      setSessionId(full.id);
-      seededRef.current = true; // loaded session already carries any seed
-      setMessages(full.messages.map(m => ({
-        question: m.question,
-        answer: m.answer,
-        sources: m.sources.map(s => ({
-          id: s.id, type: s.type as 'insight' | 'recommendation', name: s.name,
-          score: s.score, severity: s.severity, analysis_area: s.analysis_area,
-          description: s.description || '', discovery_id: s.discovery_id,
-          discovered_at: '',
-        })),
-        model: m.model,
-        input_tokens: m.input_tokens,
-        output_tokens: m.output_tokens,
-        timestamp: m.created_at,
-      })));
-    } catch {
-      startNewChat();
-      handleAsk(session.title);
-    }
-  };
-
-  const deleteSession = async (e: React.MouseEvent, sessionToDelete: AskSession) => {
-    e.stopPropagation();
-    try {
-      await api.deleteAskSession(id, sessionToDelete.id);
-      if (sessionId === sessionToDelete.id) startNewChat();
-      loadSessions();
-    } catch { /* ignore */ }
-  };
-
-  // seedActive is true only while the seed still governs the conversation:
-  // after "New chat" (seededRef flipped true) the next turn is unanchored, so
-  // neither the empty-state heading nor the chip should claim the chat is about
-  // the seed. setMessages([]) in startNewChat re-renders, so the ref reads fresh.
-  const seedActive = !!seedContext && !seededRef.current;
-  const showSeedChip = seedActive && messages.length === 0 && !sessionId;
+  const drop = useFileDrop(attachments);
 
   return (
     <div style={{ display: 'flex', gap: 0, height: '100%', minHeight: 0, overflow: 'hidden' }}>
       {/* Left — Chat */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'hidden', padding: '16px 16px 0' }}>
-        {messages.length > 0 && (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', marginBottom: 8 }}>
+      <div {...drop.handlers} style={{ position: 'relative', flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'hidden', padding: '16px 16px 0' }}>
+        {drop.overlay}
+        {(messages.length > 0 || isPlaybook) && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
+            {/* Mode chip. Without it this screen is the Ask screen, and the
+                difference between a conversation that answers questions and
+                one that rewrites the Playbook is not something to leave the
+                user to infer from the replies. */}
+            {isPlaybook ? (
+              <span data-testid="playbook-mode-chip" style={{
+                display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12,
+                color: 'var(--db-purple-text)', background: 'var(--db-purple-bg)',
+                border: '1px solid var(--db-border-default)', borderRadius: 6, padding: '4px 10px',
+              }}>
+                <IconBook size={13} />
+                Editing the Playbook
+                {datasourceId && <strong style={{ fontWeight: 600 }}>· {datasourceId}</strong>}
+                {playbookChip && <span>· {playbookChip.pack}</span>}
+              </span>
+            ) : <span />}
+            {messages.length > 0 ? (
             <button onClick={startNewChat} style={{
               display: 'inline-flex', alignItems: 'center', gap: 4,
               fontSize: 12, color: 'var(--db-text-link)', background: 'none',
@@ -178,6 +241,25 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
             }}>
               <IconPlus size={12} /> New chat
             </button>
+            ) : <span />}
+          </div>
+        )}
+
+        {/* A conversation asked for by id that could not be read (#519). Said
+            where the conversation would have been, with the server's own
+            message: a deleted session and an unreachable API are different
+            answers and the reader can act on the difference. */}
+        {sessionError && (
+          <div
+            role="alert"
+            data-testid="chat-session-error"
+            style={{
+              marginBottom: 12, padding: '10px 12px', fontSize: 13,
+              color: 'var(--db-red-text)', background: 'var(--db-red-bg)',
+              border: '1px solid var(--db-border-default)', borderRadius: 6,
+            }}
+          >
+            {sessionError}
           </div>
         )}
 
@@ -194,10 +276,14 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
               </div>
               <div style={{ textAlign: 'center', maxWidth: 420 }}>
                 <p style={{ fontSize: 15, fontWeight: 500, color: 'var(--db-text-primary)', margin: '0 0 4px' }}>
-                  {seedActive ? 'Ask about this ' + seedContext!.type : 'Ask anything about your insights'}
+                  {isPlaybook
+                    ? 'Edit this project\u2019s Playbook'
+                    : seedActive ? 'Ask about this ' + seedContext!.type : 'Ask anything about your insights'}
                 </p>
                 <p style={{ fontSize: 13, color: 'var(--db-text-tertiary)', margin: 0 }}>
-                  Get answers backed by evidence from your discovery runs. Follow-up questions use conversation context.
+                  {isPlaybook
+                    ? 'Describe what a discovery run should watch and I\u2019ll write the analysis area, grounded in this data source\u2019s real tables. Ask me to review the areas for overlaps, or to rewrite or merge one. Nothing changes until you approve it.'
+                    : 'Get answers backed by evidence from your discovery runs. Follow-up questions use conversation context.'}
                 </p>
               </div>
               {seedActive && priorSeedSessions.length > 0 && (
@@ -227,7 +313,7 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
           )}
 
           {messages.map((entry, i) => (
-            <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div key={`${sessionId ?? 'new'}-${i}`} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <div style={{
                   background: 'var(--db-blue-bg)', color: 'var(--db-blue-text)',
@@ -236,40 +322,164 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
                   {entry.question}
                 </div>
               </div>
+              <SentFiles files={attachments.sentWith(i)} projectId={projectId} sessionId={sessionId} />
 
               <div style={{
                 background: 'var(--db-bg-white)', border: '1px solid var(--db-border-default)',
                 borderRadius: 'var(--db-radius-lg)', padding: 16,
               }}>
-                <AnswerContent answer={entry.answer} sources={entry.sources} projectId={id} />
-                <CitationsFooter projectId={id} sources={entry.sources} />
+                {entry.toolEvents && entry.toolEvents.length > 0 && (
+                  <StepsPanel events={entry.toolEvents} />
+                )}
+
+                {entry.status === 'disconnected' ? (
+                  /* Polling gave up. The turn may still be running on the
+                     server — its record is kept — so this is an offer to
+                     look again, never a resend, which would run the model
+                     twice for one question. */
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', fontSize: 14 }}>
+                    <span style={{ color: 'var(--db-text-secondary)' }}>
+                      Lost track of this answer. It may still be on its way.
+                    </span>
+                    {!loading && (
+                      <Button
+                        size="xs"
+                        variant="default"
+                        data-testid="chat-reconnect"
+                        onClick={() => void reconnect(entry.turnId)}
+                      >
+                        Look again
+                      </Button>
+                    )}
+                  </div>
+                ) : entry.status === 'running' ? (
+                  <AnswerStatusLine
+                    testId="chat-answer-status"
+                    events={entry.toolEvents}
+                    startedAt={Date.parse(entry.timestamp)}
+                    spinner={<Loader size="xs" />}
+                    below={
+                      // Not while the Playbook is being edited: that
+                      // conversation is not a question of the data.
+                      !isPlaybook && entry.question.trim() ? (
+                        <DidYouKnow
+                          projectId={id}
+                          question={entry.question}
+                          sessionId={sessionId}
+                          startedAt={Date.parse(entry.timestamp)}
+                          view={linkBase}
+                        />
+                      ) : undefined
+                    }
+                  />
+                ) : (
+                  <>
+                    <AnswerContent answer={entry.answer} sources={entry.sources} projectId={id} linkBase={linkBase} />
+                    {chartEventsOf(entry.toolEvents).length > 0 && (
+                      <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                        {chartEventsOf(entry.toolEvents).map((spec, ci) => (
+                          <ChartCard key={ci} spec={spec} />
+                        ))}
+                      </div>
+                    )}
+                    {/* Any document this turn produced, offered where it was
+                        asked for. Deliberately NOT gated on the reports
+                        capability: turning Reports off stops new ones being
+                        made, it does not take away one already made. */}
+                    {reportArtifactsOf(entry.toolEvents, id).length > 0 && (
+                      <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {reportArtifactsOf(entry.toolEvents, id).map(a => (
+                          <ReportCard
+                            key={`${a.reportId}-${a.version}`}
+                            projectId={id}
+                            artifact={a}
+                            libraryHref={linkBase === 'business' ? businessReportsHref() : undefined}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {entry.proposals && entry.proposals.length > 0 && (
+                  <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--db-border-default)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {entry.proposals.map((p) => (
+                      <ProposalCard
+                        key={p.id}
+                        projectId={id}
+                        proposal={p}
+                        canActOn={canActOnProposal(p.type)}
+                        onResolved={(updated) => {
+                          setMessages(prev => prev.map((m, idx) => idx !== i ? m : ({
+                            ...m,
+                            proposals: m.proposals.map(q => q.id === updated.id ? updated : q),
+                          })));
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {entry.sources.length > 0 && (
+                  <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--db-border-default)' }}>
+                    <h4 style={{ fontSize: 12, fontWeight: 600, color: 'var(--db-text-tertiary)', marginBottom: 8 }}>Sources</h4>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {entry.sources.map((src, j) => {
+                        // An outside page links out, with its site and the
+                        // date it was read — never into the project.
+                        if (src.type === 'web') {
+                          return <WebCitation key={src.id} src={src} number={j + 1} striped={j % 2 === 0} />;
+                        }
+                        const href = sourceHref(id, src, linkBase);
+                        const rowStyle = {
+                          display: 'flex' as const, alignItems: 'center' as const, gap: 6, fontSize: 12,
+                          color: 'var(--db-text-link)', textDecoration: 'none',
+                          padding: '3px 6px', borderRadius: 4,
+                          background: j % 2 === 0 ? 'var(--db-bg-muted)' : 'transparent',
+                        };
+                        const body = (
+                          <>
+                            {src.type === 'insight' ? <IconBulb size={12} color="var(--db-amber-text)" /> : <IconStarFilled size={12} color="var(--db-purple-text)" />}
+                            <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>[{j + 1}] {src.name || src.title}</span>
+                            {src.severity && <SeverityBadge severity={src.severity} type="severity" />}
+                            <span style={{ fontSize: 10, color: 'var(--db-text-tertiary)' }}>{Math.round(src.score * 100)}%</span>
+                          </>
+                        );
+                        // A citation with nowhere to go inside this view is
+                        // still a source worth naming — it just is not a link.
+                        return href
+                          ? <Link key={src.id} href={href} style={rowStyle}>{body}</Link>
+                          : <span key={src.id} style={rowStyle}>{body}</span>;
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
                   {entry.model && <span style={{ fontSize: 11, color: 'var(--db-text-tertiary)' }}>{entry.model}</span>}
-                  {((entry.input_tokens ?? 0) > 0 || (entry.output_tokens ?? 0) > 0) && (
-                    <span style={{ fontSize: 11, color: 'var(--db-text-tertiary)' }}>
-                      In {entry.input_tokens ?? 0} · Out {entry.output_tokens ?? 0}
-                    </span>
-                  )}
                   {entry.timestamp && <span style={{ fontSize: 11, color: 'var(--db-text-tertiary)' }}>{new Date(entry.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
                 </div>
               </div>
             </div>
           ))}
 
-          {loading && (
+          {/* One status line: a turn on screen and still running shows its
+              own, under its question; this is for the moment before there is
+              a turn to show — a question whose request has not come back, or
+              a conversation being opened. */}
+          {loading && !messages.some(m => m.status === 'running') && (
             <div style={{
               background: 'var(--db-bg-white)', border: '1px solid var(--db-border-default)',
-              borderRadius: 'var(--db-radius-lg)', padding: 24, display: 'flex', alignItems: 'center', gap: 10,
+              borderRadius: 'var(--db-radius-lg)', padding: 24,
             }}>
-              <Loader size="xs" />
-              <span style={{ fontSize: 14, color: 'var(--db-text-secondary)' }}>Thinking...</span>
+              <AnswerStatusLine testId="chat-pending-status" spinner={<Loader size="xs" />} />
             </div>
           )}
 
           <div ref={bottomRef} />
         </div>
 
-        {/* Seed chip — shows the active context above the input on a fresh seeded chat */}
+        {/* Seed chip */}
         {showSeedChip && (
           <div style={{
             display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8,
@@ -282,22 +492,80 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
           </div>
         )}
 
+        {styleNotice && (
+          <div
+            role="status"
+            style={{
+              display: 'flex', alignItems: 'flex-start', gap: 8, padding: '8px 12px',
+              marginBottom: 8, borderRadius: 8, fontSize: 12, lineHeight: 1.5,
+              background: styleNotice.ok ? 'var(--db-blue-bg)' : 'var(--db-red-bg)',
+              color: styleNotice.ok ? 'var(--db-blue-text)' : 'var(--db-red-text)',
+            }}
+          >
+            <span style={{ flex: 1 }}>{styleNotice.message}</span>
+            <button
+              type="button"
+              onClick={() => setStyleNotice(null)}
+              aria-label="Dismiss"
+              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'inherit', padding: 0 }}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
+        <AttachmentChips attachments={attachments} />
+        {!question.trim() && !loading && !restoring && (
+          <SuggestedQuestions
+            assist={assist}
+            onPick={askSuggested}
+            label={messages.length > 0 ? 'Ask next' : 'Suggested questions'}
+          />
+        )}
+
         {/* Input bar */}
-        <form onSubmit={handleSubmit} style={{
+        <form onSubmit={submitWithFiles} style={{
           position: 'sticky', bottom: 0, background: 'var(--db-bg-page)',
           paddingTop: 12, paddingBottom: 12, display: 'flex', gap: 8, alignItems: 'center',
         }}>
+          <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
+          <AssistDropdown assist={assist} onPick={assist.accept} />
           <TextInput
-            placeholder="Ask a question about your insights..."
+            placeholder={restoring
+              ? 'Opening this conversation\u2026'
+              : isPlaybook
+                ? 'Describe an analysis area, or ask me to review the Playbook\u2026'
+                : 'Ask a question about your insights...'}
             value={question}
             onChange={e => setQuestion(e.currentTarget.value)}
-            style={{ flex: 1 }}
+            onKeyDown={e => { assist.onKeyDown(e); }}
             size="md"
-            disabled={loading}
+            // Shut while the conversation named in the URL is still being
+            // read: a follow-up sent before it arrives would start a second
+            // conversation instead of continuing this one. Derived rather
+            // than a flag someone has to remember to clear — it is open
+            // again the moment there is a session, or an answer about why
+            // there is not.
+            disabled={loading || restoring}
           />
-          <ActionIcon type="submit" size="lg" variant="filled" loading={loading} style={{ height: 42, width: 42 }}>
+          </div>
+          <AttachButton attachments={attachments} disabled={loading || restoring} />
+          <ActionIcon type="submit" size="lg" variant="filled" loading={loading} disabled={restoring || attachments.pending.length > 0} style={{ height: 42, width: 42 }}>
             <IconSend size={18} />
           </ActionIcon>
+          {/* Style reference — only once a conversation exists to attach it to,
+              since the resolved profile is stored on the session. Never on the
+              playbook surface: it uploads a reference document for a REPORT,
+              and a Playbook conversation produces none. This one is
+              client-side, so unlike the chart and data-query branches it does
+              not go dead on its own. */}
+          {reportsEnabled && sessionId && !isPlaybook && allowProjectWrites && mayRestyleReports && (
+            <StyleReferenceButton
+              projectId={projectId}
+              sessionId={sessionId}
+              onResult={(message, ok) => setStyleNotice({ message, ok })}
+            />
+          )}
           {showHistory && (
             <ActionIcon
               size="lg"
@@ -395,17 +663,17 @@ export default function ChatPanel({ projectId, seedContext, initialQuestion, sho
 }
 
 /** Renders markdown answer with interactive citation tooltips */
-function AnswerContent({ answer, sources, projectId }: { answer: string; sources: SearchResultItem[]; projectId: string }) {
+function AnswerContent({ answer, sources, projectId, linkBase = 'full' }: { answer: string; sources: SearchResultItem[]; projectId: string; linkBase?: LinkBase }) {
   return (
     <div className="ask-answer">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          p: ({ children }) => <p style={{ margin: '0 0 12px', lineHeight: 1.7 }}>{processChildren(children, sources, projectId)}</p>,
-          li: ({ children }) => <li style={{ marginBottom: 4, lineHeight: 1.6 }}>{processChildren(children, sources, projectId)}</li>,
+          p: ({ children }) => <p style={{ margin: '0 0 12px', lineHeight: 1.7 }}>{processChildren(children, sources, projectId, linkBase)}</p>,
+          li: ({ children }) => <li style={{ marginBottom: 4, lineHeight: 1.6 }}>{processChildren(children, sources, projectId, linkBase)}</li>,
           // An answer's image is shown as its alt text, never loaded: loading it
-          // would send whatever its URL carries, unasked, to a site chosen by
-          // whatever text the agent read.
+          // would send whatever its URL carries, unasked, to a site a web page
+          // the agent read may have chosen.
           img: ({ alt }) => (alt ? <span>{alt}</span> : null),
           h1: ({ children }) => <h3 style={{ fontSize: 16, fontWeight: 600, margin: '16px 0 8px', color: 'var(--db-text-primary)' }}>{children}</h3>,
           h2: ({ children }) => <h3 style={{ fontSize: 15, fontWeight: 600, margin: '14px 0 6px', color: 'var(--db-text-primary)' }}>{children}</h3>,
@@ -438,12 +706,32 @@ function AnswerContent({ answer, sources, projectId }: { answer: string; sources
         .ask-answer { font-size: 14px; color: var(--db-text-primary); }
         .ask-answer > *:first-child { margin-top: 0; }
         .ask-answer > *:last-child { margin-bottom: 0; }
+        .cite-ref { position: relative; display: inline; }
+        .cite-ref .cite-badge {
+          display: inline-flex; align-items: center; justify-content: center;
+          font-size: 10px; font-weight: 700; color: var(--db-blue-text);
+          background: var(--db-blue-bg); border-radius: 4px; padding: 0 4px;
+          min-width: 16px; height: 16px; cursor: pointer; vertical-align: super;
+          line-height: 1; text-decoration: none; transition: background 100ms ease; margin: 0 1px;
+        }
+        .cite-ref .cite-badge:hover { background: var(--db-blue-text); color: white; }
+        .cite-ref .cite-tooltip {
+          display: none; position: absolute; bottom: calc(100% + 6px); left: 50%;
+          transform: translateX(-50%); background: var(--db-text-primary); color: white;
+          padding: 8px 12px; border-radius: 8px; font-size: 12px; line-height: 1.4;
+          width: 280px; z-index: 50; pointer-events: none; box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+        }
+        .cite-ref .cite-tooltip::after {
+          content: ''; position: absolute; top: 100%; left: 50%; transform: translateX(-50%);
+          border: 5px solid transparent; border-top-color: var(--db-text-primary);
+        }
+        .cite-ref:hover .cite-tooltip { display: block; }
       `}</style>
     </div>
   );
 }
 
-function processChildren(children: React.ReactNode, sources: SearchResultItem[], projectId: string): React.ReactNode {
+function processChildren(children: React.ReactNode, sources: SearchResultItem[], projectId: string, linkBase: LinkBase = 'full'): React.ReactNode {
   const process = (child: React.ReactNode): React.ReactNode => {
     if (typeof child === 'string') {
       const parts = child.split(/(\[[\d,\s]+\](?:\[[\d,\s]+\])*)/g);
@@ -456,16 +744,39 @@ function processChildren(children: React.ReactNode, sources: SearchResultItem[],
         return (
           <span key={i}>
             {nums.map((num, j) => {
-              const src = sources[num - 1];
+              const idx = num - 1;
+              const src = sources[idx];
+              if (!src) return <span key={j} className="cite-ref"><span className="cite-badge">{num}</span></span>;
+              const name = src.name || src.title || '';
+              if (src.type === 'web') {
+                return (
+                  <span key={j} className="cite-ref">
+                    <a href={src.url} target="_blank" rel="noopener noreferrer" className="cite-badge">{num}</a>
+                    <span className="cite-tooltip">
+                      <strong>{name.length > 80 ? name.slice(0, 80) + '...' : name}</strong>
+                      <span style={{ display: 'block', marginTop: 4, opacity: 0.8, fontSize: 11 }}>Web · {src.url}</span>
+                    </span>
+                  </span>
+                );
+              }
+              const href = sourceHref(src.project_id || projectId, src, linkBase);
               return (
-                <CitationLink
-                  key={j}
-                  number={num}
-                  href={src ? sourceHref(src.project_id || projectId, src) : undefined}
-                  name={src ? (src.name || src.title || undefined) : undefined}
-                  severity={src?.severity}
-                  description={src?.description}
-                />
+                <span key={j} className="cite-ref">
+                  {/* A citation marker with nowhere to go inside this view
+                      keeps its number and its tooltip, without the link. */}
+                  {href
+                    ? <Link href={href} className="cite-badge">{num}</Link>
+                    : <span className="cite-badge">{num}</span>}
+                  <span className="cite-tooltip">
+                    <strong>{name.length > 80 ? name.slice(0, 80) + '...' : name}</strong>
+                    {src.severity && <span style={{ marginLeft: 6, opacity: 0.7 }}>{src.severity}</span>}
+                    {src.description && (
+                      <span style={{ display: 'block', marginTop: 4, opacity: 0.8, fontSize: 11 }}>
+                        {src.description.slice(0, 120)}{src.description.length > 120 ? '...' : ''}
+                      </span>
+                    )}
+                  </span>
+                </span>
               );
             })}
           </span>

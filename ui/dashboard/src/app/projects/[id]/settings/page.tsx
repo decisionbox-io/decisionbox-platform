@@ -1,5 +1,20 @@
 'use client';
 
+// ENTERPRISE OVERLAY of the community project settings page.
+//
+// It exists for TWO additions: the Advanced tab's links to Insight Scoring
+// and to Web tools, each gated on a capability the community dashboard has no
+// provider for (useFeatureEnabled is an enterprise file), so the links cannot
+// live in the community page at all.
+//
+// Everything else here is the community file verbatim. Keep it that way. When
+// the community settings page changes, this copy has to be re-synced or the
+// change ships dark on every enterprise and cloud deployment -- no merge
+// conflict, no build error. `ui/overlaydrift` catches a community route or
+// component this copy stops reaching; it cannot catch a new toggle inside a
+// panel that is already here. The diff a sync has to read is the two blocks
+// below, marked ENTERPRISE.
+
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import {
@@ -8,7 +23,7 @@ import {
 } from '@mantine/core';
 import Link from 'next/link';
 import { notifications } from '@mantine/notifications';
-import { IconAlertCircle, IconPlus } from '@tabler/icons-react';
+import { IconAlertCircle, IconPlus, IconScale, IconWorld } from '@tabler/icons-react';
 import Shell from '@/components/layout/AppShell';
 import WarehouseConfigPanel from '@/components/projects/WarehouseConfigPanel';
 import ProvidersPanel from '@/components/projects/ProvidersPanel';
@@ -19,6 +34,7 @@ import { LayerModelsPanel } from '@/components/projects/LayerModelsPanel';
 import { useLLMConfig } from '@/components/projects/useLLMConfig';
 import { api, Project } from '@/lib/api';
 import { DEFAULT_LANGUAGE, languageOptionsFor } from '@/lib/languages';
+import { useFeatureEnabled } from '@/components/providers/CapabilitiesProvider';
 
 
 // Validation verdicts that can qualify an insight for recommendation
@@ -664,6 +680,17 @@ export default function ProjectSettingsPage() {
                 The agent caches the discovered warehouse schema so re-runs skip the full catalog pass. Clearing the cache also drops the Qdrant index and resets the project to <strong>needs indexing</strong> — discovery will be blocked until a fresh reindex completes.
               </Text>
               {id && <ClearSchemaCacheButton projectId={id} />}
+              {/* ENTERPRISE: the only addition to this overlaid page. Its
+                  own section -- heading, description and control -- because
+                  every other block on this tab has one, and a bare link
+                  trailing the control above it reads as a footnote to THAT
+                  section rather than as a destination of its own. It renders
+                  its own Divider and heading so the whole section disappears
+                  together when the feature is unavailable; a heading outside
+                  the gate would leave an empty "Insight scoring" on a
+                  deployment that has none. */}
+              {id && <InsightScoringSection projectId={id} />}
+              {id && <WebToolsSection projectId={id} />}
               <Divider my="md" />
               <Text size="sm" fw={500} c="red">Danger zone</Text>
               <Text size="xs" c="dimmed">
@@ -792,6 +819,79 @@ function ClearSchemaCacheButton({ projectId }: { projectId: string }) {
           </Group>
         </Stack>
       </Modal>
+    </>
+  );
+}
+
+// ENTERPRISE: the Insight Scoring section, and the whole reason this page is
+// overlaid. Rendered only when the feature is available, so a deployment
+// without it sees nothing rather than a link to an upgrade page -- the route
+// itself gates again, which is what makes this a convenience rather than the
+// gate.
+//
+// It carries its own Divider and heading rather than taking them from the
+// page, so that the gate removes the whole section. It was first built as a
+// bare dimmed link after the schema-cache control, which put a scoring tool
+// inside the "Schema cache" section and at a size that read as a footnote to
+// the button above it.
+function InsightScoringSection({ projectId }: { projectId: string }) {
+  const { enabled, loading } = useFeatureEnabled('insight-scoring');
+  if (loading || !enabled) return null;
+  return (
+    <>
+      <Divider my="md" />
+      <Text size="sm" fw={500}>Insight scoring</Text>
+      {/* What this section is for and what acting on it costs -- NOT how the
+          scorer works. Three review rounds each found another branch of the
+          magnitude rule this blurb elided (the area multiplier, the baseline,
+          then which figures are eligible at all), because two sentences on a
+          settings tab cannot carry a branchy model and every fix added a
+          clause. The mechanics belong on the page this links to, which has
+          room and already states the rest of them. */}
+      <Text size="xs" c="dimmed">
+        What each business-risk category is worth to this project. Weights apply from the
+        next run, and the page previews what would move before you save.
+      </Text>
+      <Group>
+        <Button
+          component={Link}
+          href={`/projects/${projectId}/settings/insight-scoring`}
+          variant="default"
+          leftSection={<IconScale size={16} />}
+          data-testid="insight-scoring-link"
+        >
+          Open scoring weights
+        </Button>
+      </Group>
+    </>
+  );
+}
+
+// ENTERPRISE: the Web tools section. Rendered only when the deployment offers
+// web tools (switched on with a search backend), so an air-gapped install
+// sees nothing; the route gates again.
+function WebToolsSection({ projectId }: { projectId: string }) {
+  const { enabled, loading } = useFeatureEnabled('web-tools');
+  if (loading || !enabled) return null;
+  return (
+    <>
+      <Divider my="md" />
+      <Text size="sm" fw={500}>Web tools</Text>
+      <Text size="xs" c="dimmed">
+        Let the agent search the web and read pages for outside facts — markets, rates, weather,
+        regulation — in Ask, bots and discovery. Off until an admin switches it on.
+      </Text>
+      <Group>
+        <Button
+          component={Link}
+          href={`/projects/${projectId}/settings/web-tools`}
+          variant="default"
+          leftSection={<IconWorld size={16} />}
+          data-testid="web-tools-link"
+        >
+          Open web tools
+        </Button>
+      </Group>
     </>
   );
 }

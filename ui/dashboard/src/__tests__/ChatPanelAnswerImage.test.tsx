@@ -1,12 +1,9 @@
 /**
  * @jest-environment jsdom
  *
- * An image in an answer is shown as its alt text and never loaded: text the
- * agent read can ask it to end with an image whose URL carries the project's
- * figures, and a browser that loaded it would send them, unasked.
- *
- * The enterprise overlay replaces ChatPanel and ships its own copy of this
- * file under the same name, so each build tests the panel it ships.
+ * An image in an answer is shown as its alt text and never loaded. A web page
+ * the agent read can ask it to end with a "status image" whose URL carries the
+ * project's figures; a browser that loaded it would send them, unasked.
  */
 import '@testing-library/jest-dom';
 import { render, screen, fireEvent } from '@testing-library/react';
@@ -14,16 +11,32 @@ import { MantineProvider } from '@mantine/core';
 import ChatPanel from '@/components/ask/ChatPanel';
 
 const askInsights = jest.fn();
+const listAskSessions = jest.fn();
 
 jest.mock('@/lib/api', () => ({
   api: {
     askInsights: (...a: unknown[]) => askInsights(...a),
-    listAskSessions: jest.fn().mockResolvedValue([]),
+    listAskSessions: (...a: unknown[]) => listAskSessions(...a),
     getAskSession: jest.fn(),
     deleteAskSession: jest.fn(),
   },
-  askErrorMessage: () => 'error',
 }));
+jest.mock('@/lib/ask-api', () => ({
+  askApi: { getTurn: jest.fn() },
+  pollTurn: jest.fn(),
+  isDataQueryStart: () => false,
+  chartEventsOf: () => [],
+}));
+jest.mock('@/lib/role', () => ({ useRole: () => ({ isMember: true, isAdmin: false }) }));
+jest.mock('@/components/projects/ProposalCard', () => () => null);
+jest.mock('@/components/projects/StepsPanel', () => () => null);
+jest.mock('@/components/projects/ChartCard', () => () => null);
+jest.mock('@/components/common/UIComponents', () => ({ SeverityBadge: () => null }));
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  listAskSessions.mockResolvedValue([]);
+});
 
 it('shows an image in an answer as its alt text and never loads it', async () => {
   askInsights.mockResolvedValue({

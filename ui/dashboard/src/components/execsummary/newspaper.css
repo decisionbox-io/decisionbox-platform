@@ -1,0 +1,51 @@
+/*
+ * Newspaper print stylesheet.
+ *
+ * Inline styles in Newspaper.tsx can't target @media queries, so the
+ * print variant lives here. The component sets [data-newspaper] on
+ * its root and we scope every rule under that attribute so a
+ * dashboard print job not on a newspaper page stays unaffected.
+ *
+ * Goal: ⌘P on a newspaper page produces a clean PDF that a CFO can
+ * forward. Hide the nav, drop the page background, force a single
+ * column and let typography do the work.
+ */
+
+@media print {
+  [data-newspaper] {
+    background: white !important;
+    padding: 24px !important;
+    max-width: 100% !important;
+    color: #1a1a1a !important;
+    /* Disable the white-on-near-white sidebar accents that don't
+       carry over to paper. */
+    --db-bg-page: #ffffff;
+    --db-bg-muted: #f5f5f3;
+  }
+
+  [data-newspaper] [data-testid="exec-summary-nav"] {
+    display: none !important;
+  }
+
+  [data-newspaper] a {
+    color: inherit !important;
+    text-decoration: none !important;
+  }
+
+  /* Layout: collapse the lead grid to a single column. The sidebar
+     becomes a block flow above / below the article rather than a
+     squeezed column. */
+  [data-newspaper] [data-newspaper-page="lead"] article + aside,
+  [data-newspaper] aside {
+    margin-top: 24px !important;
+  }
+
+  /* Page break hints — keep cards, stories, and timeframe blocks
+     from splitting awkwardly across pages. The body sections are
+     long enough to break naturally between them. */
+  [data-newspaper] article,
+  [data-newspaper] aside > div,
+  [data-newspaper] section {
+    break-inside: avoid;
+  }
+}

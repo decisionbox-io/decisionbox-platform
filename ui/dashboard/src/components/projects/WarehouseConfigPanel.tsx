@@ -1,13 +1,40 @@
 'use client';
 
+// ENTERPRISE OVERLAY of the community WarehouseConfigPanel.
+//
+// Adds multi-warehouse awareness: once a project is managed through the
+// data-source flow (warehouses[] materialised — see isManaged), the
+// community single-warehouse form would edit the legacy `warehouse`
+// field, which the community API now REJECTS ("use warehouse
+// management"). So for a managed project this panel renders a read-only
+// summary + a link to the Data Sources screen instead of the form.
+//
+// For an unmanaged (single / legacy) project it behaves exactly like
+// the community panel — the new-project wizard, the pack-gen wizard's
+// warehouse step, and the settings "Data Warehouse" tab all keep
+// working unchanged. TestConnectionButton / TestConnectionTarget are
+// re-exported so overlay callers (the Data Sources screen) resolve them
+// from this module.
+//
+// Because this file REPLACES the community one, anything the community
+// panel carries has to be carried here too or it ships dark on every
+// enterprise and cloud deployment — which is what happened to the
+// indexing history and the schema editor's entry point for five
+// releases. ui/overlaydrift is the guard that now fails CI on that.
+
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
-  Alert, Anchor, Button, Divider, Group, Loader, Stack, Text, Title,
+  Alert, Anchor, Badge, Button, Divider, Group, Loader, Stack, Text, Title,
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
-import { IconAlertCircle, IconCheck, IconPencil, IconPlugConnected, IconShieldCheck, IconX } from '@tabler/icons-react';
-import { api, Project, ProviderMeta, resolvePrimaryDatasourceId, SecretEntryResponse, TestConnectionResult } from '@/lib/api';
+import { IconAlertCircle, IconCheck, IconDatabase, IconPencil, IconPlugConnected, IconShieldCheck, IconX } from '@tabler/icons-react';
+import {
+  api, Project, ProviderMeta, resolvePrimaryDatasourceId, SecretEntryResponse, TestConnectionResult,
+} from '@/lib/api';
+import {
+  isManaged, effectiveWarehouses, primaryWarehouseId, normId, MultiWarehouseProject,
+} from '@/lib/warehouses-api';
 import {
   WarehouseFormFields,
   WarehouseFormState,
@@ -24,6 +51,15 @@ export interface WarehouseConfigPanelProps {
   // Fired after a successful save. The wizard uses this to advance to the
   // next step; the settings page can leave it undefined.
   onSaved?: (project: Project) => void;
+  // The business view's new-project setup picks the source in a list of its
+  // own: the form then offers only that one, starting from its defaults.
+  provider?: string;
+  // Fired as the form changes, so a host can follow what is typed (the
+  // setup's script uses the database name).
+  onFormChange?: (form: WarehouseFormState) => void;
+  // The sign-in to start the chosen source on: the setup makes Snowflake's
+  // key pair itself, so its form starts on "Key Pair".
+  authMethod?: string;
 }
 
 function PanelSection({ children }: { children: React.ReactNode }) {
@@ -46,8 +82,8 @@ function PanelSection({ children }: { children: React.ReactNode }) {
 // single source of truth for field layout, defaults, and auth-method
 // rendering. Used by:
 //   - settings/page.tsx          (variant="page")
-//   - plugin-overlaid wizards    (variant="wizard")
-export default function WarehouseConfigPanel({ projectId, variant, onSaved }: WarehouseConfigPanelProps) {
+//   - pack-gen wizard            (variant="wizard")
+export default function WarehouseConfigPanel({ projectId, variant, onSaved, provider, onFormChange, authMethod }: WarehouseConfigPanelProps) {
   const [project, setProject] = useState<Project | null>(null);
   const [providers, setProviders] = useState<ProviderMeta[]>([]);
   const [loading, setLoading] = useState(true);
@@ -71,6 +107,30 @@ export default function WarehouseConfigPanel({ projectId, variant, onSaved }: Wa
       .catch((e) => setError((e as Error).message))
       .finally(() => setLoading(false));
   }, [projectId]);
+
+  // A source chosen by the host: the form shows it alone, from its defaults
+  // unless the project already uses it.
+  const shownProviders = useMemo(
+    () => (provider ? providers.filter((p) => p.id === provider) : providers),
+    [providers, provider],
+  );
+  useEffect(() => {
+    if (!provider || form.provider === provider) return;
+    const prov = providers.find((p) => p.id === provider);
+    if (!prov) return;
+    setForm((prev) => ({
+      ...prev,
+      provider,
+      config: buildDefaults(prov.config_fields),
+      authMethod: authMethod && prov.auth_methods?.some((m) => m.id === authMethod)
+        ? authMethod
+        : prov.auth_methods?.length === 1 ? prov.auth_methods[0].id : '',
+      credential: '',
+    }));
+  }, [provider, providers, form.provider, authMethod]);
+  useEffect(() => {
+    onFormChange?.(form);
+  }, [form, onFormChange]);
 
   const datasetsList = useMemo(
     () => (form.config['dataset'] || '').split(',').map((d) => d.trim()).filter(Boolean),
@@ -130,6 +190,13 @@ export default function WarehouseConfigPanel({ projectId, variant, onSaved }: Wa
   if (error) return <Alert color="red" icon={<IconAlertCircle size={16} />}>{error}</Alert>;
   if (!project) return <Text>Project not found</Text>;
 
+  // Managed (multi-warehouse) project: the community warehouse form
+  // would edit the rejected legacy field. Point the user at the Data
+  // Sources screen instead of showing an edit form that can't save.
+  if (isManaged(project as MultiWarehouseProject)) {
+    return <ManagedWarehouseNotice project={project as MultiWarehouseProject} projectId={projectId} providers={providers} variant={variant} />;
+  }
+
   const header = variant === 'page' ? (
     <Stack gap={2} mb="sm">
       <Title order={4}>Data Warehouse</Title>
@@ -154,7 +221,7 @@ export default function WarehouseConfigPanel({ projectId, variant, onSaved }: Wa
       )}
 
       <WarehouseFormFields
-        providers={providers}
+        providers={shownProviders}
         value={form}
         onChange={setForm}
         hasSavedCredential={hasSavedCredential}
@@ -162,37 +229,121 @@ export default function WarehouseConfigPanel({ projectId, variant, onSaved }: Wa
 
       <TestConnectionButton projectId={projectId} target="warehouse" />
 
+      {/* Once a project has a warehouse, additional SQL data sources are
+          added through the dedicated Data Sources screen (gated on the
+          per-deployment data-source cap). */}
+      {variant === 'page' && (
+        <Text size="xs" c="dimmed">
+          Need more than one data source?{' '}
+          <Anchor component={Link} href={`/projects/${projectId}/data-sources`} size="xs">
+            Manage data sources
+          </Anchor>
+        </Text>
+      )}
+
       <Group justify="flex-end" mt="sm">
         <Button onClick={handleSave} loading={saving} disabled={!isValid}>
           {variant === 'wizard' ? 'Save and continue' : 'Save warehouse'}
         </Button>
       </Group>
 
-      {/* Co-locate the index-run result with the re-index trigger: current
-          status + durable history for the primary datasource this panel edits.
-          resolvePrimaryDatasourceId mirrors the backend's primary resolution
-          (matched primary id → that warehouse; else first warehouse; else the
-          reserved default for a legacy project), so the filter matches the id
-          the agent stamped the primary's runs under and never surfaces another
-          datasource's run. Settings page only — the creation wizard has no
-          index to report yet. */}
       {variant === 'page' && (
-        <>
-          <Divider my="xs" />
-          <SchemaIndexHistory
-            projectId={projectId}
-            datasourceId={resolvePrimaryDatasourceId(project)}
-            datasourceName={project.warehouse.provider || 'this data source'}
-          />
-          {/* Advanced: hand-edit the indexed schema (blurbs, columns, tables).
-              Deliberately understated — a power-user tool, not a primary flow. */}
-          <Anchor component={Link} href={`/projects/${projectId}/settings/schema-editor`} size="xs" c="dimmed">
-            <Group gap={4} wrap="nowrap">
-              <IconPencil size={12} />
-              Advanced: edit indexed schema
-            </Group>
-          </Anchor>
-        </>
+        <IndexingSection
+          projectId={projectId}
+          datasourceId={resolvePrimaryDatasourceId(project)}
+          datasourceName={project.warehouse.provider || 'this data source'}
+        />
+      )}
+    </PanelSection>
+  );
+}
+
+// IndexingSection is the community panel's index-run block: current status +
+// durable history for the datasource this panel acts on, and the understated
+// link to the advanced schema editor. Factored out of the render body because
+// both branches of this overlay need it — the single-warehouse form and the
+// managed-project summary — and the two must not drift from each other.
+//
+// `datasourceId` mirrors the backend's primary resolution, so the filter
+// matches the id the agent stamped the runs under and never surfaces another
+// datasource's run. Settings page only: the creation wizard has no index to
+// report yet, and the schema editor has nothing to edit.
+function IndexingSection({ projectId, datasourceId, datasourceName }: {
+  projectId: string;
+  datasourceId: string;
+  datasourceName: string;
+}) {
+  return (
+    <>
+      <Divider my="xs" />
+      <SchemaIndexHistory
+        projectId={projectId}
+        datasourceId={datasourceId}
+        datasourceName={datasourceName}
+      />
+      {/* Advanced: hand-edit the indexed schema (blurbs, columns, tables).
+          Deliberately understated — a power-user tool, not a primary flow. */}
+      <Anchor component={Link} href={`/projects/${projectId}/settings/schema-editor`} size="xs" c="dimmed">
+        <Group gap={4} wrap="nowrap">
+          <IconPencil size={12} />
+          Advanced: edit indexed schema
+        </Group>
+      </Anchor>
+    </>
+  );
+}
+
+// ManagedWarehouseNotice replaces the single-warehouse form for a
+// project that has multiple data sources, summarising them read-only
+// and linking to the management screen.
+//
+// It carries the indexing block as well. The schema editor and the live
+// index status are both primary-scoped — the editor resolves the primary
+// itself — so this reports the primary's runs, not one section per data
+// source. A secondary's own history is reached from the Data Sources
+// screen, which is where a secondary is managed.
+function ManagedWarehouseNotice({ project, projectId, providers, variant }: {
+  project: MultiWarehouseProject;
+  projectId: string;
+  providers: ProviderMeta[];
+  variant: Variant;
+}) {
+  const warehouses = effectiveWarehouses(project);
+  // isManaged guarantees a materialised warehouses[], where this agrees with
+  // the backend's resolvePrimaryDatasourceId — so one id serves both the
+  // Primary badge below and the index-run filter.
+  const primaryId = primaryWarehouseId(project);
+  const primary = warehouses.find((wh) => normId(wh.id) === primaryId);
+  return (
+    <PanelSection>
+      {variant === 'page' && (
+        <Stack gap={2} mb="sm">
+          <Title order={4}>Data Sources</Title>
+          <Text size="xs" c="dimmed">This project reads from multiple SQL warehouses.</Text>
+        </Stack>
+      )}
+      <Stack gap="xs">
+        {warehouses.map((wh) => (
+          <Group key={wh.id} gap={8}>
+            <IconDatabase size={16} />
+            <Text size="sm" fw={500}>{wh.label?.trim() || wh.provider || wh.id}</Text>
+            {normId(wh.id) === primaryId && <Badge color="blue" variant="light" size="sm">Primary</Badge>}
+            <Text size="xs" c="dimmed">
+              {providers.find((p) => p.id === wh.provider)?.name || wh.provider} · {(wh.datasets || []).join(', ')}
+            </Text>
+          </Group>
+        ))}
+      </Stack>
+      <Button component={Link} href={`/projects/${projectId}/data-sources`} variant="light" leftSection={<IconDatabase size={16} />} style={{ alignSelf: 'flex-start' }}>
+        Manage data sources
+      </Button>
+
+      {variant === 'page' && (
+        <IndexingSection
+          projectId={projectId}
+          datasourceId={primaryId}
+          datasourceName={primary?.label?.trim() || primary?.provider || 'the primary data source'}
+        />
       )}
     </PanelSection>
   );
